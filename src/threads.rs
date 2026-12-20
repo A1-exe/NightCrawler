@@ -5,11 +5,14 @@
 // follows the instruction count, and a sleep moves the clock forward instead of
 // waiting. The same input therefore always produces the same interleaving.
 
-use crate::emu::{EmuExit, Emulator, Register};
+use crate::arch::Arch;
+use crate::emu::{EmuExit, Emulator};
 use crate::files::{EINTR, EINVAL, ETIMEDOUT};
 use crate::mmu::VirtAddr;
-use crate::taint::Taint;
-use crate::vector::{VectorState, VLENB};
+use crate::riscv::vector::VectorState;
+use crate::state::{Taint, CC_OP, EFLAGS, MODE, NEXT_PC, PC, RESERVED};
+use crate::sys::result_slots;
+use crate::x86::x87::X87;
 
 // Instructions that a thread runs before another one gets its turn
 const QUANTUM: u64 = 10_000;
@@ -29,17 +32,34 @@ const SA_NODEFER: u64 = 0x4000_0000;
 const SA_RESETHAND: u64 = 0x8000_0000;
 const SIG_DFL: u64 = 0;
 const SIG_IGN: u64 = 1;
-const SS_DISABLE: u64 = 2;
 
 // Processor state of a thread that waits for its turn
 #[derive(Clone)]
 pub struct Context {
-    registers: [u64; 33],
-    fregs: [u128; 32],
+    registers: Vec<u64>,
     frm: u8,
     fflags: u8,
-    vector: VectorState,
+    // State that only one architecture has
+    vector: Option<VectorState>,
+    x87: Option<X87>,
     taint: Taint,
+}
+
+impl Context {
+    fn set(&mut self, slot: usize, val: u64) {
+        self.registers[slot] = val;
+        self.taint.set(slot, 0, 0);
+    }
+}
+
+// Interrupted state that returns once a signal handler ends
+#[derive(Clone)]
+struct Interrupted {
+    // Stack pointer at the call of rt_sigreturn, and the address of the ucontext
+    // in the handler's frame
+    stack: u64,
+    frame: u64,
+    context: Box<Context>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,6 +88,7 @@ pub struct Thread {
     pub saved_mask: Option<u64>,
     // Alternate signal stack: base and size
     pub alt_stack: Option<(u64, u64)>,
+    handlers: Vec<Interrupted>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -103,7 +124,7 @@ impl Process {
         Self {
             threads: vec![Thread {
                 tid: PID, context: None, waiting: None, clear_tid: 0, mask: 0, pending: 0, saved_mask: None,
-                alt_stack: None,
+                alt_stack: None, handlers: Vec::new(),
             }],
             current: 0,
             next_tid: PID + 1,
@@ -151,15 +172,6 @@ fn bit(signal: i32) -> u64 {
     1 << (signal - 1)
 }
 
-// A siginfo: si_signo, si_errno, si_code (SI_TKILL), si_pid and si_uid
-pub fn signal_info(signal: i32) -> [u8; 128] {
-    let mut out = [0; 128];
-    for (at, val) in [(0, signal), (8, -6), (16, PID), (20, 1000)] {
-        out[at..at + 4].copy_from_slice(&val.to_le_bytes());
-    }
-    out
-}
-
 // Signals that a process ignores unless it installs a handler: SIGCHLD,
 // SIGCONT, SIGURG and SIGWINCH
 fn ignored_by_default(signal: i32) -> bool {
@@ -167,6 +179,18 @@ fn ignored_by_default(signal: i32) -> bool {
 }
 
 impl Emulator {
+    // Write a siginfo: si_signo, si_errno, si_code (SI_TKILL), si_pid, si_uid
+    pub fn write_signal_info(&mut self, addr: u64, signal: i32) -> Result<(), EmuExit> {
+        const SI_TKILL: u64 = -6i64 as u64;
+        // MIPS swaps the error and the code
+        let (second, third) = if self.arch.is_mips() { (SI_TKILL, 0) } else { (0, SI_TKILL) };
+        let pad = self.arch.word() - 4;
+        self.write_fields(addr, &[
+            (4, signal as u64), (4, second), (4, third), (pad, 0), (4, PID as u64), (4, 1000), (4, 0), (8, 0), (8, 0),
+        ])?;
+        Ok(self.memory.write_from(VirtAddr(addr as usize + 40), &[0; 88])?)
+    }
+
     // Nanoseconds since the guest started
     pub fn now(&self) -> u64 {
         self.instret.wrapping_add(self.process.skew)
@@ -202,24 +226,33 @@ impl Emulator {
         Ok(())
     }
 
+    fn context(&self) -> Box<Context> {
+        Box::new(Context {
+            registers: self.regs.save(), frm: self.frm, fflags: self.fflags,
+            vector: self.arch.is_riscv().then(|| self.vector.clone()),
+            x87: self.arch.is_x86().then(|| self.x87.clone()),
+            taint: self.taint.clone(),
+        })
+    }
+
+    fn restore(&mut self, context: Context) {
+        self.regs.load(&context.registers);
+        self.frm = context.frm;
+        self.fflags = context.fflags;
+        if let Some(vector) = context.vector { self.vector = vector; }
+        if let Some(x87) = context.x87 { self.x87 = x87; }
+        self.taint = context.taint;
+        self.regs.set(RESERVED, !0);
+    }
+
     fn save_context(&mut self) {
-        let context = Context {
-            registers: self.registers, fregs: self.fregs, frm: self.frm, fflags: self.fflags,
-            vector: self.vector.clone(), taint: self.taint.clone(),
-        };
-        self.process.thread().context = Some(Box::new(context));
+        self.process.thread().context = Some(self.context());
     }
 
     fn load_context(&mut self, index: usize) {
         self.process.current = index;
         let context = self.process.thread().context.take().expect("The thread has no saved state");
-        self.registers = context.registers;
-        self.fregs = context.fregs;
-        self.frm = context.frm;
-        self.fflags = context.fflags;
-        self.vector = context.vector;
-        self.taint = context.taint;
-        self.reservation = None;
+        self.restore(*context);
         self.process.quantum_end = self.instret + QUANTUM;
     }
 
@@ -260,7 +293,8 @@ impl Emulator {
 
     // Wake threads whose deadline passed, and raise the signals of timers
     fn expire(&mut self) {
-        const SIGNALS: [i32; 3] = [14, 26, 27]; // SIGALRM, SIGVTALRM and SIGPROF
+        // SIGALRM, SIGVTALRM and SIGPROF
+        let signals = [14, 26, 27].map(|signal| self.arch.guest_signal(signal));
         let now = self.now();
         for i in 0..self.process.threads.len() {
             if let Some((wait, Some(deadline))) = self.process.threads[i].waiting {
@@ -278,23 +312,24 @@ impl Emulator {
             if let Some((at, interval)) = self.process.timers[i] {
                 if at <= now {
                     self.process.timers[i] = (interval > 0).then(|| (now + interval, interval));
-                    self.send_signal(None, SIGNALS[i]);
+                    self.send_signal(None, signals[i]);
                 }
             }
         }
     }
 
-    // End a thread's wait, with the result of its system call in a0
+    // End a thread's wait, with the result of its system call
     fn wake(&mut self, index: usize, result: Option<i64>) {
         let running = index == self.process.current;
         let thread = &mut self.process.threads[index];
         thread.waiting = None;
         if let Some(result) = result {
-            let registers = match &mut thread.context {
-                Some(context) if !running => &mut context.registers,
-                _ => &mut self.registers,
-            };
-            registers[Register::A0 as usize] = result as u64;
+            match &mut thread.context {
+                Some(context) if !running => {
+                    for (slot, val) in result_slots(self.arch, result) { context.set(slot, val); }
+                }
+                _ => self.set_syscall_result(result),
+            }
         }
     }
 
@@ -308,10 +343,9 @@ impl Emulator {
     }
 
     // Absolute time of a relative or absolute timespec in guest memory
-    pub fn read_deadline(&self, addr: u64, clock: Option<u64>) -> Result<Option<u64>, EmuExit> {
+    pub fn read_deadline(&self, addr: u64, clock: Option<u64>, wide: bool) -> Result<Option<u64>, EmuExit> {
         if addr == 0 { return Ok(None); }
-        let seconds = self.memory.read::<u64>(VirtAddr(addr as usize))?;
-        let nanos = self.memory.read::<u64>(VirtAddr((addr as usize).wrapping_add(8)))?;
+        let (seconds, nanos) = self.read_time(addr, wide)?;
         let time = seconds.saturating_mul(NANOSECOND).saturating_add(nanos);
         Ok(Some(match clock {
             Some(clock) => time.saturating_sub(Self::clock_base(clock)),
@@ -366,17 +400,16 @@ impl Emulator {
     pub fn spawn(&mut self, stack: u64, tls: Option<u64>, clear_tid: u64) -> i32 {
         let tid = self.process.next_tid;
         self.process.next_tid += 1;
-        self.save_context();
         let mask = self.process.thread().mask;
-        let mut context = self.process.thread().context.take().unwrap();
-        let registers = &mut context.registers;
-        context.taint.set_x(Register::A0 as usize, 0, 0);
-        registers[Register::A0 as usize] = 0;
-        registers[Register::Pc as usize] = registers[Register::Pc as usize].wrapping_add(4);
-        if stack != 0 { registers[Register::Sp as usize] = stack; }
-        if let Some(tls) = tls { registers[Register::Tp as usize] = tls; }
+        let mut context = self.context();
+        for (slot, val) in result_slots(self.arch, 0) { context.set(slot, val); }
+        context.set(PC, self.regs.get(NEXT_PC));
+        let abi = self.arch.abi();
+        if stack != 0 { context.set(abi.stack_pointer, stack); }
+        if let Some(tls) = tls { context.set(abi.thread_pointer, tls); }
         self.process.threads.push(Thread {
             tid, context: Some(context), waiting: None, clear_tid, mask, pending: 0, saved_mask: None, alt_stack: None,
+            handlers: Vec::new(),
         });
         if self.process.threads.len() == 2 {
             self.process.quantum_end = self.instret + QUANTUM;
@@ -438,9 +471,7 @@ impl Emulator {
                     let signal = (pending & set).trailing_zeros() as i32 + 1;
                     self.process.threads[i].pending &= !bit(signal);
                     self.process.pending &= !bit(signal);
-                    if info != 0 {
-                        let _ = self.memory.write_from(VirtAddr(info as usize), &signal_info(signal));
-                    }
+                    if info != 0 { let _ = self.write_signal_info(info, signal); }
                     self.wake(i, Some(signal as i64));
                     continue;
                 }
@@ -457,7 +488,7 @@ impl Emulator {
     fn ignores(&self, signal: i32) -> bool {
         match self.process.actions[signal as usize].handler {
             SIG_IGN => true,
-            SIG_DFL => ignored_by_default(signal),
+            SIG_DFL => ignored_by_default(self.arch.signal(signal)),
             _ => false,
         }
     }
@@ -498,19 +529,17 @@ impl Emulator {
         Ok(())
     }
 
-    // Offsets in the signal frame, which follows the kernel's rt_sigframe
-    const FRAME_CONTEXT: usize = 128;
-    const FRAME_MASK: usize = Self::FRAME_CONTEXT + 40;
-    const FRAME_REGISTERS: usize = Self::FRAME_CONTEXT + 176;
-    const FRAME_FLOATS: usize = Self::FRAME_REGISTERS + 256;
-    const FRAME_VECTOR: usize = Self::FRAME_FLOATS + 520;
-    const VECTOR_SIZE: usize = 8 + 48 + 32 * VLENB;
-    // Upper halves of the quad registers. Linux has no place for them.
-    const FRAME_QUADS: usize = Self::FRAME_VECTOR + Self::VECTOR_SIZE + 8;
-    const FRAME_SIZE: usize = (Self::FRAME_QUADS + 32 * 8).next_multiple_of(16);
+    // Continue at a code address, whose lowest bit selects Thumb code on ARM
+    pub fn enter_code(&mut self, target: u64) {
+        let thumb = self.arch == Arch::Arm && target & 1 != 0;
+        self.set_gpr(PC, target & !(thumb as u64));
+        if self.arch == Arch::Arm { self.regs.set(MODE, thumb as u64); }
+    }
+
+    // Bytes of a siginfo in front of the ucontext
+    const INFO_SIZE: u64 = 128;
 
     fn enter_handler(&mut self, signal: i32, action: Action) -> Result<(), EmuExit> {
-        const VECTOR_MAGIC: u32 = 0x5346_5457;
         let thread = self.process.thread();
         let mask = thread.mask;
         let saved_mask = thread.saved_mask.take().unwrap_or(mask);
@@ -520,80 +549,74 @@ impl Emulator {
             self.process.actions[signal as usize].handler = SIG_DFL;
         }
 
-        let sp = self.reg(Register::Sp);
+        let layout = self.arch.signal_frame();
+        let sp = self.sp();
         let top = match alt_stack {
             Some((base, size)) if action.flags & SA_ONSTACK != 0 && !(base..base + size).contains(&sp) => base + size,
-            _ => sp,
+            _ => sp.wrapping_sub(layout.red_zone),
         };
-        let frame = (top.wrapping_sub(Self::FRAME_SIZE as u64)) & !15;
-
-        let mut image = vec![0u8; Self::FRAME_SIZE];
-        let mut put = |at: usize, bytes: &[u8]| image[at..at + bytes.len()].copy_from_slice(bytes);
-        put(0, &signal_info(signal));
-        // uc_stack
-        let (base, size) = alt_stack.unwrap_or((0, 0));
-        put(Self::FRAME_CONTEXT + 16, &base.to_le_bytes());
-        put(Self::FRAME_CONTEXT + 24, &if alt_stack.is_none() { SS_DISABLE } else { 0 }.to_le_bytes());
-        put(Self::FRAME_CONTEXT + 32, &size.to_le_bytes());
-        put(Self::FRAME_MASK, &saved_mask.to_le_bytes());
-        // The program counter takes the slot of x0
-        put(Self::FRAME_REGISTERS, &self.reg(Register::Pc).to_le_bytes());
-        for i in 1..32 { put(Self::FRAME_REGISTERS + 8 * i, &self.registers[i].to_le_bytes()); }
-        for (i, f) in self.fregs.iter().enumerate() {
-            put(Self::FRAME_FLOATS + 8 * i, &(*f as u64).to_le_bytes());
-            put(Self::FRAME_QUADS + 8 * i, &((*f >> 64) as u64).to_le_bytes());
+        let info = top.wrapping_sub(Self::INFO_SIZE + layout.size as u64) & !15;
+        let frame = info + Self::INFO_SIZE;
+        self.memory.write_from(VirtAddr(frame as usize), &vec![0; layout.size])?;
+        self.write_signal_info(info, signal)?;
+        self.write_stack_info(frame + layout.stack as u64, alt_stack)?;
+        self.write_mask(frame + layout.mask as u64, saved_mask)?;
+        for &(at, slot) in &layout.registers {
+            self.write_fields(frame + at as u64, &[(layout.width, self.regs.get(slot))])?;
         }
-        put(Self::FRAME_FLOATS + 256, &((self.frm as u32) << 5 | self.fflags as u32).to_le_bytes());
-        // The vector extension record: magic, size, vstart, vl, vtype, vcsr,
-        // vlenb, a pointer to the data, and the data
-        put(Self::FRAME_VECTOR, &VECTOR_MAGIC.to_le_bytes());
-        put(Self::FRAME_VECTOR + 4, &(Self::VECTOR_SIZE as u32).to_le_bytes());
-        let data = Self::FRAME_VECTOR + 56;
-        let v = &self.vector;
-        let state = [
-            v.vstart, v.vl, v.vtype, (v.vxrm as u64) << 1 | v.vxsat as u64, VLENB as u64, frame + data as u64,
-        ];
-        for (i, word) in state.iter().enumerate() { put(Self::FRAME_VECTOR + 8 + 8 * i, &word.to_le_bytes()); }
-        put(data, &v.regs);
 
-        self.memory.write_from(VirtAddr(frame as usize), &image)?;
+        let trampoline = self.process.trampoline;
+        let context = self.context();
         // The frame in memory keeps no record of undefined bits
         self.clear_taint();
-        self.set_reg(Register::Sp, frame);
-        self.set_reg(Register::Ra, self.process.trampoline);
-        self.set_reg(Register::A0, signal as u64);
-        self.set_reg(Register::A1, frame);
-        self.set_reg(Register::A2, frame + Self::FRAME_CONTEXT as u64);
-        self.set_reg(Register::Pc, action.handler);
+        let abi = self.arch.abi();
+        let arguments = [signal as u64, info, frame];
+        for (&slot, &val) in abi.call_args.iter().zip(&arguments) { self.set_gpr(slot, val); }
+        // x86 finds the return address on the stack, and the arguments of 32-bit
+        // programs above it
+        let (stack, after) = match self.arch {
+            Arch::X86_64 => {
+                self.write_words(info - 8, &[trampoline])?;
+                (info - 8, info)
+            }
+            Arch::I386 => {
+                self.write_words(info - 20, &[trampoline, arguments[0], arguments[1], arguments[2]])?;
+                (info - 20, info - 16)
+            }
+            _ => (info, info),
+        };
+        if let Some(link) = abi.link { self.set_gpr(link, trampoline); }
+        // Position-independent MIPS code expects its own address in t9
+        if self.arch.is_mips() { self.set_gpr(25, action.handler); }
+        // Handlers start with defined flags, and x86 clears the direction flag
+        self.regs.set(CC_OP, 0);
+        self.regs.set(EFLAGS, 0);
+        self.set_gpr(abi.stack_pointer, stack);
+        self.enter_code(action.handler);
+        self.process.thread().handlers.push(Interrupted { stack: after, frame, context });
         Ok(())
     }
 
     // rt_sigreturn: restore the state that `enter_handler` saved. The handler
     // may have changed it, for example to continue elsewhere.
     pub fn leave_handler(&mut self) -> Result<(), EmuExit> {
-        let frame = VirtAddr(self.reg(Register::Sp) as usize);
-        let mut image = vec![0u8; Self::FRAME_SIZE];
-        self.memory.read_into(frame, &mut image)?;
+        let sp = self.sp();
+        // Handlers that ended with a jump left their entries behind
+        let handlers = &mut self.process.thread().handlers;
+        let Some(at) = handlers.iter().rposition(|h| h.stack == sp) else {
+            return Err(EmuExit::Signal(11));
+        };
+        handlers.truncate(at + 1);
+        let Interrupted { frame, context, .. } = handlers.pop().unwrap();
+        let layout = self.arch.signal_frame();
         self.clear_taint();
-        let word = |at: usize| u64::from_le_bytes(image[at..at + 8].try_into().unwrap());
-
-        self.process.thread().mask = word(Self::FRAME_MASK);
-        self.set_reg(Register::Pc, word(Self::FRAME_REGISTERS));
-        for i in 1..32 { self.registers[i] = word(Self::FRAME_REGISTERS + 8 * i); }
-        for i in 0..32 {
-            self.fregs[i] = (word(Self::FRAME_QUADS + 8 * i) as u128) << 64 | word(Self::FRAME_FLOATS + 8 * i) as u128;
+        self.restore(*context);
+        let mask = self.read_mask(frame + layout.mask as u64)?;
+        self.process.thread().mask = mask;
+        for &(at, slot) in &layout.registers {
+            let val = self.read_uint(frame + at as u64, layout.width)?;
+            if val != self.regs.get(slot) { self.set_gpr(slot, val); }
         }
-        let fcsr = word(Self::FRAME_FLOATS + 256) as u32;
-        self.frm = (fcsr >> 5) as u8 & 0b111;
-        self.fflags = fcsr as u8 & 0b11111;
-        let v = &mut self.vector;
-        let state = |i: usize| word(Self::FRAME_VECTOR + 8 + 8 * i);
-        v.vstart = state(0) % (8 * VLENB as u64);
-        v.set_type(state(2), state(1));
-        v.vxsat = state(3) & 1 != 0;
-        v.vxrm = (state(3) >> 1) as u8 & 0b11;
-        let data = Self::FRAME_VECTOR + 56;
-        v.regs.copy_from_slice(&image[data..data + 32 * VLENB]);
         Ok(())
     }
 
@@ -605,7 +628,7 @@ impl Emulator {
         }
         if signal == 0 { return Ok(0); }
         let signal = signal as i32;
-        if matches!(signal, SIGKILL | SIGSTOP) { return Err(EmuExit::Signal(signal)); }
+        if matches!(self.arch.signal(signal), SIGKILL | SIGSTOP) { return Err(EmuExit::Signal(signal)); }
         self.send_signal(tid, signal);
         Ok(0)
     }

@@ -28,6 +28,7 @@ pub const ENOTTY: i64 = 25;
 pub const ENOSPC: i64 = 28;
 pub const ESPIPE: i64 = 29;
 pub const EPIPE: i64 = 32;
+pub const EDEADLK: i64 = 35;
 pub const ENAMETOOLONG: i64 = 36;
 pub const ENOSYS: i64 = 38;
 pub const ENOTEMPTY: i64 = 39;
@@ -37,13 +38,14 @@ pub const ESRCH: i64 = 3;
 // Flags of openat
 pub const O_WRONLY: u32 = 0o1;
 pub const O_ACCMODE: u32 = 0o3;
-const O_CREAT: u32 = 0o100;
-const O_EXCL: u32 = 0o200;
-const O_TRUNC: u32 = 0o1000;
+pub const O_CREAT: u32 = 0o100;
+pub const O_EXCL: u32 = 0o200;
+pub const O_TRUNC: u32 = 0o1000;
 pub const O_APPEND: u32 = 0o2000;
 pub const O_NONBLOCK: u32 = 0o4000;
-const O_DIRECTORY: u32 = 0o200000;
-const O_TMPFILE: u32 = 0o20000000 | O_DIRECTORY;
+pub const O_DIRECTORY: u32 = 0o200000;
+pub const O_CLOEXEC: u32 = 0o2000000;
+pub const O_TMPFILE: u32 = 0o20000000 | O_DIRECTORY;
 
 const S_IFIFO: u32 = 0o010000;
 const S_IFCHR: u32 = 0o020000;
@@ -448,7 +450,7 @@ impl Files {
     }
 
     // getdents64: directory entries from the cursor on, as the kernel packs them
-    pub fn directory_entries(&mut self, fd: i32, limit: usize) -> Result<Vec<u8>> {
+    pub fn directory_entries(&mut self, fd: i32, limit: usize, big: bool) -> Result<Vec<u8>> {
         let file = *self.get(fd)?;
         if file.r#type != FileType::Directory { return Err(ENOTDIR); }
         let own = (file.node, S_IFDIR);
@@ -462,9 +464,8 @@ impl Files {
             if out.len() + length > limit { break; }
             cursor += 1;
             let end = out.len() + length;
-            out.extend(inode.to_le_bytes());
-            out.extend((cursor as u64).to_le_bytes());
-            out.extend((length as u16).to_le_bytes());
+            for val in [*inode, cursor as u64] { out.extend(if big { val.to_be_bytes() } else { val.to_le_bytes() }); }
+            out.extend(if big { (length as u16).to_be_bytes() } else { (length as u16).to_le_bytes() });
             out.push((mode >> 12) as u8); // d_type uses the file type bits of st_mode
             out.extend(name.as_bytes());
             out.resize(end, 0);

@@ -1,21 +1,25 @@
+pub mod arch;
 pub mod coverage;
-pub mod crypto;
 pub mod emu;
 pub mod files;
-pub mod float;
 pub mod fuzz;
 pub mod heap;
+pub mod host;
+pub mod il;
+pub mod jit;
+pub mod lift;
 pub mod loader;
 pub mod mmu;
 pub mod mutate;
-pub mod rvc;
+pub mod riscv;
 pub mod softfloat;
+pub mod state;
 pub mod sys;
-pub mod taint;
+pub mod syscalls;
 pub mod threads;
-pub mod vector;
+pub mod x86;
 
-use emu::{EmuExit, Emulator, Register};
+use emu::{EmuExit, EngineKind, Emulator};
 use files::FileType;
 use mmu::UninitMode;
 use sys::handle_sys;
@@ -23,7 +27,6 @@ use sys::handle_sys;
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-const DEFAULT_SYSROOT: &str = "/usr/riscv64-linux-gnu";
 const DEFAULT_PROGRAM: &str = "./test_overflow";
 
 const USAGE: &str = "\
@@ -40,8 +43,12 @@ Options:
   --heap <on|off>             Check malloc, free and accesses to the heap
                               (default: on)
   --sysroot <dir>             Root directory for the guest's shared libraries
-                              (default: /usr/riscv64-linux-gnu)
-  --mem <MiB>                 Guest memory (default: 64)
+                              (default: the first that exists of the host's
+                              cross-compiler directories for the architecture)
+  --mem <MiB>                 Guest memory beyond the program (default: 64)
+  --engine <interpreter|jit|vector>
+                              How to run guest code (default: jit for run,
+                              vector for fuzz)
   --max-instrs <n>            Instruction limit per run or case (default:
                               unlimited for run; fuzz allows 50 times as many
                               as its slowest corpus entry needs)
@@ -63,7 +70,8 @@ pub struct Options {
     fuzz: bool,
     uninit: UninitMode,
     check_heap: bool,
-    sysroot: String,
+    sysroot: Option<String>,
+    engine: Option<EngineKind>,
     memory: usize,
     max_instrs: Option<u64>,
     jobs: usize,
@@ -81,7 +89,8 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Options, String>
         fuzz: true,
         uninit: UninitMode::Word,
         check_heap: true,
-        sysroot: DEFAULT_SYSROOT.to_string(),
+        sysroot: None,
+        engine: None,
         memory: 64,
         max_instrs: None,
         jobs: 2,
@@ -125,7 +134,13 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Options, String>
                 "off" => false,
                 _ => return Err(format!("--heap needs 'on' or 'off', got '{val}'")),
             },
-            "--sysroot" => opts.sysroot = val,
+            "--sysroot" => opts.sysroot = Some(val),
+            "--engine" => opts.engine = Some(match val.as_str() {
+                "interpreter" => EngineKind::Interpreter,
+                "jit" => EngineKind::Jit,
+                "vector" => EngineKind::Vector,
+                _ => return Err(format!("unknown engine '{val}'")),
+            }),
             "--mem" => opts.memory = number(&arg, val)? as usize,
             "--max-instrs" => opts.max_instrs = Some(number(&arg, val)?),
             "--jobs" => opts.jobs = number(&arg, val)?.max(1) as usize,
@@ -149,19 +164,24 @@ fn main() {
         std::process::exit(2);
     });
 
-    let mut emu = Emulator::new(opts.memory * 1024 * 1024, opts.uninit);
-    emu.sysroot = opts.sysroot.clone();
-    emu.echo = !opts.fuzz;
-    emu.check_heap = opts.check_heap;
-
     let stdin = if opts.fuzz { FileType::FuzzInput } else { FileType::HostInput };
-    if let Err(e) = emu.load(&opts.command[0], &opts.command, &[], stdin) {
+    let load = || -> Result<Emulator, EmuExit> {
+        let program = loader::inspect(&opts.command[0])?;
+        let mut emu = Emulator::new(program.arch, program.end + opts.memory * 1024 * 1024, opts.uninit);
+        emu.sysroot = opts.sysroot.clone().or_else(|| program.arch.sysroots().into_iter().next()).unwrap_or_default();
+        emu.echo = !opts.fuzz;
+        emu.check_heap = opts.check_heap;
+        emu.engine = opts.engine.unwrap_or(if opts.fuzz { EngineKind::Interpreter } else { EngineKind::Interpreter });
+        emu.load(&opts.command[0], &opts.command, &[], stdin)?;
+        Ok(emu)
+    };
+    let mut emu = load().unwrap_or_else(|e| {
         match e {
             EmuExit::LoadError(message) => eprintln!("nightcrawler: {message}"),
             e => eprintln!("nightcrawler: could not load the program: {e:x?}"),
         }
         std::process::exit(1);
-    }
+    });
 
     if opts.fuzz {
         fuzz::fuzz(emu, &opts);
@@ -202,12 +222,13 @@ fn run_once(emu: &mut Emulator) -> i32 {
     const SIGILL: i32 = 4;
     const SIGTRAP: i32 = 5;
     const SIGBUS: i32 = 7;
+    const SIGFPE: i32 = 8;
     const SIGKILL: i32 = 9;
     const SIGSEGV: i32 = 11;
 
     let mut seen = HashSet::new();
     let exit = run_guest(emu, |_| false, |emu, fault| {
-        let pc = emu.reg(Register::Pc);
+        let pc = emu.pc();
         if seen.insert(pc) {
             eprintln!("nightcrawler: warning: {fault:x?} at pc {}", emu.location());
         }
@@ -217,7 +238,8 @@ fn run_once(emu: &mut Emulator) -> i32 {
         EmuExit::Signal(signal) => signal,
         EmuExit::IllegalInstruction(..) => SIGILL,
         EmuExit::Breakpoint(_) => SIGTRAP,
-        EmuExit::MisalignedAtomic(_) => SIGBUS,
+        EmuExit::Misaligned(_) => SIGBUS,
+        EmuExit::DivideError(_) => SIGFPE,
         EmuExit::Timeout | EmuExit::Deadlock => SIGKILL,
         _ => SIGSEGV,
     };

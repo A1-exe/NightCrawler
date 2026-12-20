@@ -3,20 +3,30 @@
 // Guests see the host's files but never change them (see files.rs). Time and
 // randomness derive from the instruction count, which makes every run of the
 // same input identical.
+//
+// The architectures number their calls differently and disagree about structure
+// layouts, flags and error numbers. `dispatch` sees one set of calls and the
+// constants of asm-generic. The functions before it translate.
 
 use std::io::{Read, Write};
 
-use crate::emu::{EmuExit, Emulator, Register};
+use crate::arch::{Arch, MipsAbi};
+use crate::emu::{EmuExit, Emulator};
 use crate::files::*;
 use crate::heap::heap_symbols;
 use crate::mmu::{page_align, MmuError, Perm, PermBit, VirtAddr, PAGE_SIZE};
-use crate::threads::{signal_info, Action, Wait, EPOCH, NANOSECOND, PID};
+use crate::state::{NEXT_PC, TLS, TLS2};
+use crate::syscalls::{self, Call};
+use crate::threads::{Action, Wait, EPOCH, NANOSECOND, PID};
 use nightcrawler::Rng;
+
+const AT_REMOVEDIR: u64 = 0x200;
+const CWD: u64 = AT_FDCWD as u64;
 
 // Whether the guest is about to read the input that the fuzzer supplies
 pub fn reads_fuzz_input(emu: &Emulator) -> bool {
-    /* read, readv, pread64 */ matches!(emu.reg(Register::A7), 63 | 65 | 67)
-        && emu.files.get(emu.reg(Register::A0) as i32).is_ok_and(|file| file.r#type == FileType::FuzzInput)
+    matches!(emu.system_call().0, Some(Call::Read | Call::Readv | Call::Pread64))
+        && emu.files.get(emu.system_call().1[0] as i32).is_ok_and(|file| file.r#type == FileType::FuzzInput)
 }
 
 // How a system call continues
@@ -46,15 +56,15 @@ impl From<Result<(), i64>> for Outcome {
 }
 
 pub fn handle_sys(emu: &mut Emulator) -> Result<(), EmuExit> {
-    let skip = |emu: &mut Emulator| emu.set_reg(Register::Pc, emu.reg(Register::Pc).wrapping_add(4));
-    match dispatch(emu)? {
+    let outcome = dispatch(emu)?;
+    match outcome {
         Outcome::Value(result) => {
-            emu.set_result(result as u64);
-            skip(emu);
+            emu.set_syscall_result(result);
+            emu.skip_syscall();
         }
         Outcome::Wait(wait, deadline) => {
-            emu.set_result(0);
-            skip(emu);
+            emu.set_syscall_result(0);
+            emu.skip_syscall();
             emu.block(wait, deadline)?;
         }
         Outcome::Retry(wait) => emu.block(wait, None)?,
@@ -63,70 +73,285 @@ pub fn handle_sys(emu: &mut Emulator) -> Result<(), EmuExit> {
     emu.deliver_signal()
 }
 
+// Slots that carry the result of a system call. MIPS reports errors through a
+// register of their own, and both RISC-V and the others through negative values.
+pub fn result_slots(arch: Arch, val: i64) -> [(usize, u64); 2] {
+    const MIPS_A3: usize = 7;
+    let slot = arch.abi().result;
+    if !arch.is_mips() { return [(slot, val as u64); 2]; }
+    match val {
+        -4095..=-1 => [(slot, mips_error(-val) as u64), (MIPS_A3, 1)],
+        _ => [(slot, val as u64), (MIPS_A3, 0)],
+    }
+}
+
+fn mips_error(error: i64) -> i64 {
+    match error {
+        EDEADLK => 45,
+        ENAMETOOLONG => 78,
+        ENOSYS => 89,
+        ENOTEMPTY => 93,
+        ETIMEDOUT => 145,
+        other => other,
+    }
+}
+
+// Translate the flags of open between MIPS or ARM and asm-generic
+fn open_flags(arch: Arch, flags: u32, to_guest: bool) -> u32 {
+    let table: &[(u32, u32)] = match arch {
+        Arch::Mips { .. } => &[
+            (0x8, O_APPEND), (0x80, O_NONBLOCK), (0x100, O_CREAT), (0x200, O_TRUNC), (0x400, O_EXCL),
+            (0x10000, O_DIRECTORY), (0x80000, O_CLOEXEC), (0x400000, O_TMPFILE & !O_DIRECTORY),
+        ],
+        Arch::Aarch64 | Arch::Arm => &[
+            (0o40000, O_DIRECTORY), (O_APPEND, O_APPEND), (O_NONBLOCK, O_NONBLOCK), (O_CREAT, O_CREAT),
+            (O_TRUNC, O_TRUNC), (O_EXCL, O_EXCL), (O_CLOEXEC, O_CLOEXEC),
+            (O_TMPFILE & !O_DIRECTORY, O_TMPFILE & !O_DIRECTORY),
+        ],
+        _ => return flags,
+    };
+    table.iter().fold(flags & O_ACCMODE, |acc, &(guest, generic)| {
+        let (from, to) = if to_guest { (generic, guest) } else { (guest, generic) };
+        acc | if flags & from == from { to } else { 0 }
+    })
+}
+
+impl Emulator {
+    // The system call that the guest is about to make, with its arguments
+    pub fn system_call(&self) -> (Option<Call>, [u64; 6]) {
+        let abi = self.arch.abi();
+        let table = match self.arch {
+            Arch::Riscv64 | Arch::Aarch64 => syscalls::GENERIC64,
+            Arch::Riscv32 => syscalls::GENERIC32,
+            Arch::X86_64 => syscalls::X86_64,
+            Arch::I386 => syscalls::I386,
+            Arch::Arm => syscalls::ARM,
+            Arch::Mips { abi: MipsAbi::O32, .. } => syscalls::O32,
+            Arch::Mips { abi: MipsAbi::N32, .. } => syscalls::N32,
+            Arch::Mips { abi: MipsAbi::N64, .. } => syscalls::N64,
+        };
+        let number = self.regs.get(abi.syscall_number) as u32;
+        let call = table.binary_search_by_key(&number, |&(n, _)| n).ok().map(|at| table[at].1);
+        let mut args = [0; 6];
+        for (i, arg) in args.iter_mut().enumerate() {
+            *arg = match abi.syscall_args.get(i) {
+                Some(&slot) => self.regs.get(slot),
+                // MIPS o32 passes the last arguments on the stack
+                None => self.read_uint(self.sp() + 4 * i as u64, 4).unwrap_or(0),
+            };
+        }
+        (call, args)
+    }
+
+    pub fn set_syscall_result(&mut self, val: i64) {
+        for (slot, val) in result_slots(self.arch, val) { self.set_gpr(slot, val); }
+    }
+
+    // Continue behind the instruction that made the system call
+    pub fn skip_syscall(&mut self) {
+        self.set_pc(self.regs.get(NEXT_PC));
+        self.instret += 1;
+    }
+
+    // Report the first undefined argument of a system call
+    fn require_arguments(&self, count: usize) -> Result<(), EmuExit> {
+        if !self.taint.any() { return Ok(()); }
+        let abi = self.arch.abi();
+        self.require(abi.syscall_number)?;
+        abi.syscall_args.iter().take(count).try_for_each(|&slot| self.require(slot))
+    }
+
+    // Read an integer in the byte order of the guest
+    pub fn read_uint(&self, addr: u64, size: usize) -> Result<u64, EmuExit> {
+        let val = self.memory.read_sized(VirtAddr(addr as usize), size)?;
+        Ok(if self.arch.big_endian() { val.swap_bytes() >> (64 - 8 * size) } else { val })
+    }
+
+    // Integers of the given sizes, one after the other, as the guest lays them out
+    pub fn encode(&self, fields: &[(usize, u64)]) -> Vec<u8> {
+        let big = self.arch.big_endian();
+        fields.iter().flat_map(|&(size, val)| {
+            let mut bytes = val.to_le_bytes()[..size].to_vec();
+            if big { bytes.reverse(); }
+            bytes
+        }).collect()
+    }
+
+    pub fn write_fields(&mut self, addr: u64, fields: &[(usize, u64)]) -> Result<(), EmuExit> {
+        let bytes = self.encode(fields);
+        Ok(self.memory.write_from(VirtAddr(addr as usize), &bytes)?)
+    }
+
+    // Read the pointer-sized integer number `index` of an array
+    pub fn read_word(&self, addr: u64, index: usize) -> Result<u64, EmuExit> {
+        let size = self.arch.word();
+        self.read_uint(addr.wrapping_add((index * size) as u64), size)
+    }
+
+    pub fn write_words(&mut self, addr: u64, words: &[u64]) -> Result<(), EmuExit> {
+        let size = self.arch.word();
+        self.write_fields(addr, &words.iter().map(|&w| (size, w)).collect::<Vec<_>>())
+    }
+
+    // A set of signals is an array of pointer-sized integers
+    pub fn read_mask(&self, addr: u64) -> Result<u64, EmuExit> {
+        match self.arch.word() {
+            8 => self.read_uint(addr, 8),
+            _ => Ok(self.read_uint(addr, 4)? | self.read_uint(addr + 4, 4)? << 32),
+        }
+    }
+
+    pub fn write_mask(&mut self, addr: u64, mask: u64) -> Result<(), EmuExit> {
+        let mut words: Vec<_> = if self.arch.word() == 8 { vec![(8, mask)] } else { vec![(4, mask), (4, mask >> 32)] };
+        // MIPS has room for 128 signals
+        if self.arch.is_mips() { words.extend([(4, 0); 2]); }
+        self.write_fields(addr, &words)
+    }
+
+    // Seconds and a fraction. 32-bit architectures have calls with narrow and
+    // with wide fields.
+    pub fn read_time(&self, addr: u64, wide: bool) -> Result<(u64, u64), EmuExit> {
+        let size = if wide { 8 } else { self.arch.word() };
+        let fraction = self.read_uint(addr + size as u64, size)?;
+        Ok((self.read_uint(addr, size)?, fraction & 0xFFFF_FFFF))
+    }
+
+    fn write_time(&mut self, addr: u64, wide: bool, seconds: u64, fraction: u64) -> Result<(), EmuExit> {
+        let size = if wide { 8 } else { self.arch.word() };
+        self.write_fields(addr, &[(size, seconds), (size, fraction)])
+    }
+
+    // A 64-bit argument that starts at `args[index]`. 32-bit architectures split
+    // it, and ARM and MIPS align the halves to an even register.
+    fn long_argument(&self, args: &[u64; 6], index: usize) -> u64 {
+        if self.arch.word() == 8 || matches!(self.arch, Arch::Mips { abi: MipsAbi::N32, .. }) { return args[index]; }
+        let aligned = matches!(self.arch, Arch::Arm | Arch::Mips { .. });
+        let first = if aligned { index.next_multiple_of(2) } else { index };
+        let (a, b) = (args[first] & 0xFFFF_FFFF, args[first + 1] & 0xFFFF_FFFF);
+        if self.arch.big_endian() { a << 32 | b } else { b << 32 | a }
+    }
+}
+
+// Express older calls through newer ones. The flag says that times have 64-bit
+// fields whatever the size of a pointer.
+fn modernize(emu: &Emulator, call: Call, args: [u64; 6]) -> (Call, [u64; 6], bool) {
+    let [a0, a1, a2, a3, ..] = args;
+    let wide = |call| (call, args, true);
+    let narrow = |call, args: [u64; 6]| (call, args, false);
+    match call {
+        Call::Open => narrow(Call::Openat, [CWD, a0, a1, a2, 0, 0]),
+        Call::Mkdir => narrow(Call::Mkdirat, [CWD, a0, a1, 0, 0, 0]),
+        Call::Rmdir => narrow(Call::Unlinkat, [CWD, a0, AT_REMOVEDIR, 0, 0, 0]),
+        Call::Unlink => narrow(Call::Unlinkat, [CWD, a0, 0, 0, 0, 0]),
+        Call::Rename => narrow(Call::Renameat2, [CWD, a0, CWD, a1, 0, 0]),
+        Call::Renameat => narrow(Call::Renameat2, [a0, a1, a2, a3, 0, 0]),
+        Call::Readlink => narrow(Call::Readlinkat, [CWD, a0, a1, a2, 0, 0]),
+        Call::Chmod => narrow(Call::Fchmodat, [CWD, a0, a1, 0, 0, 0]),
+        Call::Access => narrow(Call::Faccessat, [CWD, a0, a1, 0, 0, 0]),
+        Call::Faccessat2 => narrow(Call::Faccessat, args),
+        Call::Dup2 if a0 != a1 => narrow(Call::Dup3, [a0, a1, 0, 0, 0, 0]),
+        Call::Fstatat64 => narrow(Call::Newfstatat, args),
+        Call::Stat | Call::Stat64 | Call::Lstat | Call::Lstat64 => narrow(Call::Newfstatat, [CWD, a0, a1, 0, 0, 0]),
+        Call::Fstat64 => narrow(Call::Fstat, args),
+        Call::Fcntl64 => narrow(Call::Fcntl, args),
+        Call::Ftruncate64 => {
+            let size = emu.long_argument(&args, 1);
+            narrow(Call::Ftruncate, [a0, size, 0, 0, 0, 0])
+        }
+        Call::Pread64 | Call::Pwrite64 => {
+            let offset = emu.long_argument(&args, 3);
+            narrow(call, [a0, a1, a2, offset, 0, 0])
+        }
+        // This call counts the offset in units of 4096 bytes
+        Call::Mmap2 => narrow(Call::Mmap, [a0, a1, a2, a3, args[4], args[5] << 12]),
+        Call::Getuid32 | Call::Geteuid32 | Call::Getgid32 | Call::Getegid32 => narrow(Call::Getuid, args),
+        Call::Geteuid | Call::Getgid | Call::Getegid => narrow(Call::Getuid, args),
+        Call::Ugetrlimit => narrow(Call::Getrlimit, args),
+        Call::NewSelect => narrow(Call::Select, args),
+        Call::ClockGettime64 => wide(Call::ClockGettime),
+        Call::ClockGetresTime64 => wide(Call::ClockGetres),
+        Call::ClockNanosleepTime64 => wide(Call::ClockNanosleep),
+        Call::Pselect6Time64 => wide(Call::Pselect6),
+        Call::PpollTime64 => wide(Call::Ppoll),
+        Call::RtSigtimedwaitTime64 => wide(Call::RtSigtimedwait),
+        Call::FutexTime64 => wide(Call::Futex),
+        Call::UtimensatTime64 => wide(Call::Utimensat),
+        call => narrow(call, args),
+    }
+}
+
 fn dispatch(emu: &mut Emulator) -> SysResult {
-    let syscall = emu.reg(Register::A7);
-    let [a0, a1, a2, a3, a4, a5] = [
-        Register::A0, Register::A1, Register::A2, Register::A3, Register::A4, Register::A5,
-    ].map(|r| emu.reg(r));
-    let fd = a0 as i32;
+    let (call, args) = emu.system_call();
+    let Some(call) = call else {
+        let number = emu.regs.get(emu.arch.abi().syscall_number);
+        if emu.echo { eprintln!("nightcrawler: unsupported syscall {number} returns ENOSYS"); }
+        return Ok((-ENOSYS).into());
+    };
 
     // Undefined values must not reach the kernel
-    emu.require_syscall_number()?;
-    emu.require_arguments(match syscall {
-        /* close, exit, exit_group, brk */ 57 | 93 | 94 | 214 => 1,
-        /* munmap */ 215 => 2,
-        /* openat, lseek, read, write, readv, writev, mprotect */ 56 | 62..=66 | 226 => 3,
-        /* pread64, pwrite64 */ 67 | 68 => 4,
-        /* mmap */ 222 => 6,
+    emu.require_arguments(match call {
+        Call::Close | Call::Exit | Call::ExitGroup | Call::Brk => 1,
+        Call::Munmap => 2,
+        Call::Openat | Call::Open | Call::Lseek | Call::Read | Call::Write | Call::Readv | Call::Writev
+            | Call::Mprotect => 3,
+        Call::Pread64 | Call::Pwrite64 => 4,
+        Call::Mmap | Call::Mmap2 => 6,
         _ => 0,
     })?;
 
-    Ok(match syscall {
-        /* getcwd */ 17 => getcwd(emu, a0, a1)?,
-        /* dup */ 23 => emu.files.duplicate(fd, 0).into(),
-        /* dup3 */ 24 => emu.files.duplicate_to(fd, a1 as i32).into(),
-        /* fcntl */ 25 => fcntl(emu, fd, a1, a2).into(),
-        /* ioctl */ 29 => (-ENOTTY).into(),
-        /* mkdirat */ 34 => {
+    let (call, args, wide) = modernize(emu, call, args);
+    let [a0, a1, a2, a3, a4, a5] = args;
+    let fd = a0 as i32;
+    let arch = emu.arch;
+
+    Ok(match call {
+        Call::Getcwd => getcwd(emu, a0, a1)?,
+        Call::Dup => emu.files.duplicate(fd, 0).into(),
+        // Both descriptors are equal here
+        Call::Dup2 => emu.files.get(fd).map(|_| fd as i64).into(),
+        Call::Dup3 => emu.files.duplicate_to(fd, a1 as i32).into(),
+        Call::Fcntl => fcntl(emu, fd, a1, a2).into(),
+        Call::Ioctl => (-ENOTTY).into(),
+        Call::Mkdirat => {
             let path = emu.read_path(fd, a1)?;
             path.and_then(|path| emu.files.make_directory(&path, a2 as u32)).into()
         }
-        /* unlinkat */ 35 => {
-            const AT_REMOVEDIR: u64 = 0x200;
+        Call::Unlinkat => {
             let path = emu.read_path(fd, a1)?;
             path.and_then(|path| emu.files.remove(&path, a2 & AT_REMOVEDIR != 0)).into()
         }
-        /* ftruncate */ 46 => writable_node(emu, fd)
+        Call::Ftruncate => writable_node(emu, fd)
             .and_then(|node| if (a1 as i64) < 0 { Err(EINVAL) } else { emu.files.resize(node, a1 as usize) }).into(),
-        /* faccessat, faccessat2 */ 48 | 439 => {
+        Call::Faccessat => {
             let path = emu.read_path(fd, a1)?;
             path.and_then(|path| if emu.files.exists(&path) { Ok(0) } else { Err(ENOENT) }).into()
         }
-        /* chdir */ 49 => {
+        Call::Chdir => {
             let path = emu.read_string(a0)?;
             emu.change_directory(&path).into()
         }
-        /* fchmod */ 52 => emu.files.get(fd).map(|file| *file).and_then(|file| {
+        Call::Fchmod => emu.files.get(fd).map(|file| *file).and_then(|file| {
             if file.r#type != FileType::Disk { return Err(EINVAL); }
             emu.files.change_mode(file.node, a1 as u32);
             Ok(0)
         }).into(),
-        /* fchmodat */ 53 => {
+        Call::Fchmodat => {
             let path = emu.read_path(fd, a1)?;
             path.and_then(|path| emu.files.find(&path)).map(|node| {
                 emu.files.change_mode(node, a2 as u32);
                 0
             }).into()
         }
-        /* openat */ 56 => {
+        Call::Openat => {
             let name = emu.read_string(a1)?;
             let special = proc_file(emu, &name);
+            let flags = open_flags(arch, a2 as u32, false);
             match special {
                 Some(contents) => emu.files.open_virtual(contents).into(),
-                None => emu.resolve(fd, &name).and_then(|path| emu.files.open(&path, a2 as u32, a3 as u32)).into(),
+                None => emu.resolve(fd, &name).and_then(|path| emu.files.open(&path, flags, a3 as u32)).into(),
             }
         }
-        /* close */ 57 => match emu.files.close(fd) {
+        Call::Close => match emu.files.close(fd) {
             Ok(pipe) => {
                 // Readers of a pipe without writers must see the end of it
                 if let Some(node) = pipe { emu.wake_pipe(node); }
@@ -134,17 +359,24 @@ fn dispatch(emu: &mut Emulator) -> SysResult {
             }
             Err(e) => (-e).into(),
         },
-        /* pipe2 */ 59 => match emu.files.pipe(a1 as u32) {
-            Ok((reader, writer)) => {
-                let pair = (reader as u64) | (writer as u64) << 32;
-                emu.memory.write_from(VirtAddr(a0 as usize), &pair.to_le_bytes())?;
-                0.into()
+        Call::Pipe2 | Call::Pipe => {
+            let flags = if call == Call::Pipe2 { open_flags(arch, a1 as u32, false) } else { 0 };
+            match emu.files.pipe(flags) {
+                Ok((reader, writer)) if call == Call::Pipe && arch.is_mips() => {
+                    const V1: usize = 3;
+                    emu.set_gpr(V1, writer as u64);
+                    reader.into()
+                }
+                Ok((reader, writer)) => {
+                    emu.write_fields(a0, &[(4, reader as u64), (4, writer as u64)])?;
+                    0.into()
+                }
+                Err(e) => (-e).into(),
             }
-            Err(e) => (-e).into(),
-        },
-        /* getdents64 */ 61 => {
+        }
+        Call::Getdents64 => {
             emu.check_buffer(a1, a2, PermBit::Write)?;
-            match emu.files.directory_entries(fd, a2 as usize) {
+            match emu.files.directory_entries(fd, a2 as usize, arch.big_endian()) {
                 Ok(entries) => {
                     emu.memory.write_from(VirtAddr(a1 as usize), &entries)?;
                     (entries.len() as i64).into()
@@ -152,27 +384,51 @@ fn dispatch(emu: &mut Emulator) -> SysResult {
                 Err(e) => (-e).into(),
             }
         }
-        /* lseek */ 62 => lseek(emu, fd, a1 as i64, a2).into(),
-        /* read */ 63 => read(emu, fd, a1, a2, None)?,
-        /* write */ 64 => write(emu, fd, a1, a2, None)?,
-        /* readv, writev */ 65 | 66 => vectored(emu, syscall == 66, fd, a1, a2)?,
-        /* pread64 */ 67 => read(emu, fd, a1, a2, Some(a3 as usize))?,
-        /* pwrite64 */ 68 => write(emu, fd, a1, a2, Some(a3 as usize))?,
-        /* pselect6 */ 72 => {
+        Call::Lseek => {
+            let offset = if arch.word() == 4 { a1 as i32 as i64 } else { a1 as i64 };
+            lseek(emu, fd, offset, a2).into()
+        }
+        Call::Llseek => match lseek(emu, fd, (a1 << 32 | a2 & 0xFFFF_FFFF) as i64, a4) {
+            Ok(to) => {
+                emu.write_fields(a3, &[(8, to as u64)])?;
+                0.into()
+            }
+            Err(e) => (-e).into(),
+        },
+        Call::Read => read(emu, fd, a1, a2, None)?,
+        Call::Write => write(emu, fd, a1, a2, None)?,
+        Call::Readv | Call::Writev => vectored(emu, call == Call::Writev, fd, a1, a2)?,
+        Call::Pread64 => read(emu, fd, a1, a2, Some(a3 as usize))?,
+        Call::Pwrite64 => write(emu, fd, a1, a2, Some(a3 as usize))?,
+        Call::Pselect6 | Call::Select => {
             // Files never block. The result counts every descriptor as ready.
-            let words = (a0 as usize).div_ceil(64);
+            let words = (a0 as usize).div_ceil(8 * arch.word());
             let mut ready = 0;
             for set in [a1, a2, a3] {
                 for i in 0..words {
-                    if set != 0 && i < 16 { ready += emu.memory.read::<u64>(VirtAddr(set as usize + 8 * i))?.count_ones() as i64; }
+                    if set != 0 && i < 1024 / 8 / arch.word() { ready += emu.read_word(set, i)?.count_ones() as i64; }
                 }
             }
-            if ready > 0 { ready.into() } else {
-                Outcome::Wait(Wait::Sleep, emu.read_deadline(a4, None)?)
+            if ready > 0 { ready.into() } else if call == Call::Select {
+                let deadline = if a4 == 0 { None } else {
+                    let (seconds, micros) = emu.read_time(a4, false)?;
+                    Some(emu.now().saturating_add(seconds.saturating_mul(NANOSECOND).saturating_add(micros * 1000)))
+                };
+                Outcome::Wait(Wait::Sleep, deadline)
+            } else {
+                Outcome::Wait(Wait::Sleep, emu.read_deadline(a4, None, wide)?)
             }
         }
-        /* ppoll */ 73 => poll(emu, a0, a1, a2, a3)?,
-        /* readlinkat */ 78 => {
+        Call::Ppoll => {
+            let deadline = emu.read_deadline(a2, None, wide)?;
+            poll(emu, a0, a1, deadline, a3)?
+        }
+        Call::Poll => {
+            // The time counts milliseconds, and a negative one never ends
+            let deadline = (a2 as i32 >= 0).then(|| emu.now() + a2 as i32 as u64 * 1_000_000);
+            poll(emu, a0, a1, deadline, 0)?
+        }
+        Call::Readlinkat => {
             if emu.read_string(a1)? == "/proc/self/exe" {
                 let target = emu.program.clone().into_bytes();
                 let len = target.len().min(a3 as usize);
@@ -182,78 +438,97 @@ fn dispatch(emu: &mut Emulator) -> SysResult {
                 (-EINVAL).into()
             }
         }
-        /* newfstatat */ 79 => {
+        Call::Newfstatat | Call::Statx => {
             let path = emu.read_string(a1)?;
             let status = if path.is_empty() {
                 emu.files.stat_open(fd)
             } else {
                 emu.resolve(fd, &path).and_then(|path| emu.files.stat(&path))
             };
-            write_stat(emu, a2, status)?
+            match status {
+                Ok(status) if call == Call::Statx => write_statx(emu, a4, status)?,
+                Ok(status) => write_stat(emu, a2, status)?,
+                Err(e) => (-e).into(),
+            }
         }
-        /* fstat */ 80 => {
-            let status = emu.files.stat_open(fd);
-            write_stat(emu, a1, status)?
-        }
-        /* fsync, fdatasync */ 82 | 83 => emu.files.get(fd).map(|_| 0).into(),
-        /* utimensat: files carry no times */ 88 => 0.into(),
-        /* exit */ 93 => {
+        Call::Fstat => match emu.files.stat_open(fd) {
+            Ok(status) => write_stat(emu, a1, status)?,
+            Err(e) => (-e).into(),
+        },
+        Call::Fsync | Call::Fdatasync => emu.files.get(fd).map(|_| 0).into(),
+        // Files carry no times, and reading ahead has no effect
+        Call::Utimensat | Call::Fadvise64 | Call::Fadvise6464 | Call::ArmFadvise6464 => 0.into(),
+        Call::Exit => {
             emu.exit_thread(a0 as i32)?;
             Outcome::Replaced
         }
-        /* exit_group */ 94 => return Err(EmuExit::Exit(a0 as i32)),
-        /* set_tid_address */ 96 => {
+        Call::ExitGroup => return Err(EmuExit::Exit(a0 as i32)),
+        Call::SetTidAddress => {
             emu.process.thread().clear_tid = a0;
             (emu.process.thread().tid as i64).into()
         }
-        /* futex */ 98 => futex(emu, a0, a1, a2, a3, a4, a5)?,
-        /* set_robust_list */ 99 => 0.into(),
-        /* nanosleep, clock_nanosleep */ 101 | 115 => {
-            let (clock, request) = if syscall == 101 { (None, a0) } else { ((a1 & 1 != 0).then_some(a0), a2) };
-            Outcome::Wait(Wait::Sleep, emu.read_deadline(request, clock)?)
+        Call::Futex => futex(emu, a0, a1, a2, a3, a4, a5, wide)?,
+        Call::SetRobustList => 0.into(),
+        Call::Nanosleep => Outcome::Wait(Wait::Sleep, emu.read_deadline(a0, None, wide)?),
+        Call::ClockNanosleep => {
+            let clock = (a1 & 1 != 0).then_some(a0);
+            Outcome::Wait(Wait::Sleep, emu.read_deadline(a2, clock, wide)?)
         }
-        /* getitimer, setitimer */ 102 | 103 => timer(emu, syscall == 103, a0, a1, a2)?,
-        /* clock_gettime */ 113 => {
+        Call::Getitimer | Call::Setitimer => timer(emu, call == Call::Setitimer, a0, a1, a2)?,
+        Call::Alarm => {
+            let left = emu.process.timers[0].map_or(0, |(at, _)| at.saturating_sub(emu.now()));
+            emu.process.timers[0] = (a0 as u32 != 0).then(|| (emu.now() + (a0 as u32 as u64) * NANOSECOND, 0));
+            emu.plan_next_event();
+            (left.div_ceil(NANOSECOND) as i64).into()
+        }
+        Call::ClockGettime => {
             let time = emu.now() + Emulator::clock_base(a0);
-            if a1 != 0 { emu.write_words(a1, &[time / NANOSECOND, time % NANOSECOND])?; }
+            if a1 != 0 { emu.write_time(a1, wide, time / NANOSECOND, time % NANOSECOND)?; }
             0.into()
         }
-        /* clock_getres */ 114 => {
-            if a1 != 0 { emu.write_words(a1, &[0, 1])?; }
+        Call::ClockGetres => {
+            if a1 != 0 { emu.write_time(a1, wide, 0, 1)?; }
             0.into()
         }
-        /* sched_setaffinity */ 122 => 0.into(),
-        /* sched_getaffinity */ 123 => {
-            if a1 < 8 { (-EINVAL).into() } else {
+        Call::SchedSetaffinity => 0.into(),
+        Call::SchedGetaffinity => {
+            if a1 < arch.word() as u64 { (-EINVAL).into() } else {
                 emu.write_words(a2, &[1])?;
-                8.into()
+                (arch.word() as i64).into()
             }
         }
-        /* sched_yield */ 124 => {
-            emu.set_result(0);
-            emu.set_reg(Register::Pc, emu.reg(Register::Pc).wrapping_add(4));
+        Call::SchedYield => {
+            emu.set_syscall_result(0);
+            emu.skip_syscall();
             emu.yield_turn()?;
             Outcome::Replaced
         }
-        /* kill */ 129 => match a0 as i32 {
+        Call::SchedGetscheduler | Call::SchedGetPriorityMax | Call::SchedGetPriorityMin => 0.into(),
+        Call::SchedGetparam => {
+            emu.write_fields(a1, &[(4, 0)])?;
+            0.into()
+        }
+        Call::Kill => match a0 as i32 {
             PID | 0 | -1 => emu.kill(None, a1 as i64)?.into(),
             _ => (-ESRCH).into(),
         },
-        /* tkill */ 130 => emu.kill(Some(a0 as i32), a1 as i64)?.into(),
-        /* tgkill */ 131 => emu.kill(Some(a1 as i32), a2 as i64)?.into(),
-        /* sigaltstack */ 132 => sigaltstack(emu, a0, a1)?,
-        /* rt_sigsuspend */ 133 => {
-            let mask = emu.memory.read::<u64>(VirtAddr(a0 as usize))?;
+        Call::Tkill => emu.kill(Some(a0 as i32), a1 as i64)?.into(),
+        Call::Tgkill => emu.kill(Some(a1 as i32), a2 as i64)?.into(),
+        Call::Sigaltstack => sigaltstack(emu, a0, a1)?,
+        Call::RtSigsuspend => {
+            let mask = emu.read_mask(a0)?;
             emu.replace_mask(mask);
             Outcome::Wait(Wait::Sleep, None)
         }
-        /* rt_sigaction */ 134 => sigaction(emu, a0, a1, a2)?,
-        /* rt_sigprocmask */ 135 => {
-            let new = if a1 != 0 { Some(emu.memory.read::<u64>(VirtAddr(a1 as usize))?) } else { None };
+        Call::RtSigaction => sigaction(emu, a0, a1, a2)?,
+        Call::RtSigprocmask => {
+            let new = if a1 != 0 { Some(emu.read_mask(a1)?) } else { None };
             let old = emu.process.thread().mask;
-            if a2 != 0 { emu.write_words(a2, &[old])?; }
+            if a2 != 0 { emu.write_mask(a2, old)?; }
             if let Some(new) = new {
-                emu.process.thread().mask = match a0 {
+                // MIPS counts the operations from one
+                let how = if arch.is_mips() { a0.wrapping_sub(1) } else { a0 };
+                emu.process.thread().mask = match how {
                     /* SIG_BLOCK */ 0 => old | new,
                     /* SIG_UNBLOCK */ 1 => old & !new,
                     /* SIG_SETMASK */ 2 => new,
@@ -262,107 +537,150 @@ fn dispatch(emu: &mut Emulator) -> SysResult {
             }
             0.into()
         }
-        /* rt_sigpending */ 136 => {
+        Call::RtSigpending => {
             let pending = emu.process.thread().pending | emu.process.shared_pending();
-            emu.write_words(a0, &[pending])?;
+            emu.write_mask(a0, pending)?;
             0.into()
         }
-        /* rt_sigtimedwait */ 137 => {
-            let set = emu.memory.read::<u64>(VirtAddr(a0 as usize))?;
+        Call::RtSigtimedwait => {
+            let set = emu.read_mask(a0)?;
             if a1 != 0 { emu.check_buffer(a1, 128, PermBit::Write)?; }
             match emu.take_signal(set) {
                 Some(signal) => {
-                    if a1 != 0 { emu.memory.write_from(VirtAddr(a1 as usize), &signal_info(signal))?; }
+                    if a1 != 0 { emu.write_signal_info(a1, signal)?; }
                     (signal as i64).into()
                 }
-                None => Outcome::Wait(Wait::Signal { set, info: a1 }, emu.read_deadline(a2, None)?),
+                None => Outcome::Wait(Wait::Signal { set, info: a1 }, emu.read_deadline(a2, None, wide)?),
             }
         }
-        /* rt_sigreturn */ 139 => {
+        Call::RtSigreturn | Call::Sigreturn => {
             emu.leave_handler()?;
             Outcome::Replaced
         }
-        /* times */ 153 => {
+        Call::Times => {
             if a0 != 0 { emu.write_words(a0, &[emu.instret / 10_000_000, 0, 0, 0])?; }
             ((emu.now() / 10_000_000) as i64).into()
         }
-        /* getpgid, getsid, getpid */ 155 | 156 | 172 => (PID as i64).into(),
-        /* uname */ 160 => {
+        Call::Getpgid | Call::Getsid | Call::Getpid | Call::Getpgrp | Call::Setsid => (PID as i64).into(),
+        Call::Uname => {
             let mut buf = [0u8; 6 * 65];
-            for (field, text) in buf.chunks_mut(65).zip(["Linux", "nightcrawler", "6.12.0", "#1", "riscv64", ""]) {
+            let machine = arch.abi().machine;
+            for (field, text) in buf.chunks_mut(65).zip(["Linux", "nightcrawler", "6.12.0", "#1", machine, ""]) {
                 field[..text.len()].copy_from_slice(text.as_bytes());
             }
             emu.memory.write_from(VirtAddr(a0 as usize), &buf)?;
             0.into()
         }
-        /* getrusage */ 165 => {
+        Call::Getrusage => {
             emu.write_words(a1, &[0; 18])?;
             0.into()
         }
-        /* umask */ 166 => 0o022.into(),
-        /* gettimeofday */ 169 => {
+        Call::Umask => 0o022.into(),
+        Call::Gettimeofday => {
             let micros = emu.now() / 1000;
-            if a0 != 0 { emu.write_words(a0, &[EPOCH + micros / 1_000_000, micros % 1_000_000])?; }
+            if a0 != 0 { emu.write_time(a0, false, EPOCH + micros / 1_000_000, micros % 1_000_000)?; }
             0.into()
         }
-        /* getppid */ 173 => 1.into(),
-        /* getuid, geteuid, getgid, getegid */ 174..=177 => 1000.into(),
-        /* gettid */ 178 => (emu.process.thread().tid as i64).into(),
-        /* sysinfo */ 179 => {
-            let mut info = [0u64; 14];
-            info[0] = emu.now() / NANOSECOND; // uptime
-            info[4] = emu.memory.len() as u64; // totalram
-            info[5] = emu.memory.len() as u64 / 2; // freeram
-            info[10] = 1; // procs
-            info[13] = 1; // mem_unit
-            emu.write_words(a0, &info)?;
+        Call::Time => {
+            let seconds = EPOCH + emu.now() / NANOSECOND;
+            if a0 != 0 { emu.write_words(a0, &[seconds])?; }
+            (seconds as i64).into()
+        }
+        Call::Getppid => 1.into(),
+        // Every user and group identifier
+        Call::Getuid => 1000.into(),
+        Call::Gettid => (emu.process.thread().tid as i64).into(),
+        Call::Sysinfo => {
+            let word = arch.word();
+            let total = emu.memory.len() as u64;
+            let mut info = vec![(word, 0); 14];
+            info[0].1 = emu.now() / NANOSECOND; // uptime
+            info[4].1 = total; // totalram
+            info[5].1 = total / 2; // freeram
+            info[10] = (2, 1); // procs
+            info[11] = (word - 2, 0);
+            // Two sizes of high memory, then the size of a unit
+            info.extend([(word, 0), (4, 1), (if word == 8 { 4 } else { 8 }, 0)]);
+            info.remove(12);
+            emu.write_fields(a0, &info)?;
             0.into()
         }
-        /* brk */ 214 => brk(emu, a0 as usize)?,
-        /* munmap */ 215 => {
+        Call::Brk => brk(emu, a0 as usize)?,
+        Call::Munmap => {
             if a0 as usize % PAGE_SIZE != 0 || a1 == 0 { (-EINVAL).into() } else {
                 emu.memory.unmap(VirtAddr(a0 as usize), page_align(a1 as usize)).map_or(-EINVAL, |_| 0).into()
             }
         }
         // glibc falls back to mmap, copy and munmap
-        /* mremap */ 216 => (-ENOMEM).into(),
-        /* clone */ 220 => clone(emu, a0, a1, a2, a3, a4)?,
-        /* mmap */ 222 => mmap(emu, a0 as usize, a1 as usize, a2, a3, a4 as i32, a5 as usize)?,
-        /* mprotect */ 226 => {
+        Call::Mremap => (-ENOMEM).into(),
+        Call::Clone => match arch {
+            // x86-64 alone puts the thread pointer last
+            Arch::X86_64 => clone(emu, a0, a1, a2, a4, a3)?,
+            _ => clone(emu, a0, a1, a2, a3, a4)?,
+        },
+        Call::Mmap => {
+            let flags = if arch.is_mips() { a3 & !0x820 | (a3 & 0x800) >> 6 } else { a3 };
+            mmap(emu, a0 as usize, a1 as usize, a2, flags, a4 as i32, a5 as usize)?
+        }
+        Call::Mprotect => {
             if a0 as usize % PAGE_SIZE != 0 { (-EINVAL).into() } else {
                 emu.memory.protect(VirtAddr(a0 as usize), page_align(a1 as usize), protection(a2))
                     .map_or(-ENOMEM, |_| 0).into()
             }
         }
-        /* madvise */ 233 => match a2 {
+        Call::Madvise => match a2 {
             // The guest would expect MADV_DONTNEED and MADV_FREE to clear pages
             4 | 8 => (-EINVAL).into(),
             _ => 0.into(),
         },
-        /* riscv_flush_icache */ 259 => 0.into(),
-        /* prlimit64 */ 261 => {
-            const RLIMIT_STACK: u64 = 3;
-            let limit = if a1 == RLIMIT_STACK { crate::loader::STACK_SIZE as u64 } else { u64::MAX };
-            if a3 != 0 { emu.write_words(a3, &[limit, u64::MAX])?; }
+        Call::RiscvFlushIcache | Call::Cacheflush => 0.into(),
+        Call::Getrlimit | Call::Setrlimit | Call::Prlimit64 => {
+            let stack = if arch.is_mips() { 3 } else { 3u64 };
+            let (which, out, size) = if call == Call::Prlimit64 { (a1, a3, 8) } else { (a0, a1, arch.word()) };
+            let limit = if which == stack { crate::loader::STACK_SIZE as u64 } else { u64::MAX };
+            if out != 0 && call != Call::Setrlimit { emu.write_fields(out, &[(size, limit), (size, u64::MAX)])?; }
             0.into()
         }
-        /* renameat2 */ 276 => {
+        Call::Renameat2 => {
             let (from, to) = (emu.read_path(fd, a1)?, emu.read_path(a2 as i32, a3)?);
             if a4 != 0 { return Ok((-EINVAL).into()); }
             from.and_then(|from| emu.files.rename(&from, &to?)).into()
         }
-        /* getrandom */ 278 => {
+        Call::Getrandom => {
             let bytes = random_bytes(emu, a1);
             emu.memory.write_from(VirtAddr(a0 as usize), &bytes)?;
             (bytes.len() as i64).into()
         }
-        // glibc works without these: riscv_hwprobe, membarrier, rseq, statx and
-        // clone3
-        258 | 283 | 291 | 293 | 435 => (-ENOSYS).into(),
-        _ => {
-            if emu.echo {
-                eprintln!("nightcrawler: unsupported syscall {syscall} returns ENOSYS");
+        Call::ArchPrctl => {
+            const SET_GS: u64 = 0x1001;
+            const SET_FS: u64 = 0x1002;
+            const GET_FS: u64 = 0x1003;
+            const GET_GS: u64 = 0x1004;
+            match a0 {
+                SET_FS => emu.set_gpr(TLS, a1),
+                SET_GS => emu.set_gpr(TLS2, a1),
+                GET_FS => emu.write_words(a1, &[emu.regs.get(TLS)])?,
+                GET_GS => emu.write_words(a1, &[emu.regs.get(TLS2)])?,
+                _ => return Ok((-EINVAL).into()),
             }
+            0.into()
+        }
+        Call::SetThreadArea if arch == Arch::I386 => {
+            let (entry, base) = (emu.read_uint(a0, 4)?, emu.read_uint(a0 + 4, 4)?);
+            // The kernel picks the first of its three entries
+            if entry == 0xFFFF_FFFF { emu.write_fields(a0, &[(4, 12)])?; }
+            emu.set_gpr(TLS2, base);
+            0.into()
+        }
+        Call::SetThreadArea | Call::SetTls => {
+            emu.set_gpr(TLS, a0);
+            0.into()
+        }
+        // C libraries work without these
+        Call::RiscvHwprobe | Call::Membarrier | Call::Rseq | Call::Clone3 | Call::Prctl | Call::Statfs | Call::Statfs64
+            | Call::Fstatfs | Call::Fstatfs64 | Call::Sendfile | Call::CloseRange => (-ENOSYS).into(),
+        _ => {
+            if emu.echo { eprintln!("nightcrawler: unsupported syscall {call:?} returns ENOSYS"); }
             (-ENOSYS).into()
         }
     })
@@ -385,15 +703,9 @@ impl Emulator {
         Ok(self.resolve(directory, &self.read_string(addr)?))
     }
 
-    fn write_words(&mut self, addr: u64, words: &[u64]) -> Result<(), EmuExit> {
-        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        Ok(self.memory.write_from(VirtAddr(addr as usize), &bytes)?)
-    }
-
     // Report a bad buffer before the system call has any effect
     fn check_buffer(&self, addr: u64, size: u64, perm: PermBit) -> Result<(), EmuExit> {
-        self.memory.peek(VirtAddr(addr as usize), size as usize, Perm(perm as u8))?;
-        Ok(())
+        Ok(self.memory.check(VirtAddr(addr as usize), size as usize, Perm(perm as u8))?)
     }
 
     // Replace the signal mask until the current system call returns
@@ -432,18 +744,21 @@ fn getcwd(emu: &mut Emulator, buf: u64, size: u64) -> SysResult {
 }
 
 fn fcntl(emu: &mut Emulator, fd: i32, command: u64, arg: u64) -> Result<i64, i64> {
+    let arch = emu.arch;
     let file = emu.files.get_mut(fd)?;
     match command {
         /* F_DUPFD, F_DUPFD_CLOEXEC */ 0 | 1030 => emu.files.duplicate(fd, arg as usize),
         /* F_GETFD, F_SETFD */ 1 | 2 => Ok(0),
-        /* F_GETFL */ 3 => Ok(file.flags as i64),
+        /* F_GETFL */ 3 => Ok(open_flags(arch, file.flags, true) as i64),
         /* F_SETFL */ 4 => {
             let changeable = O_APPEND | O_NONBLOCK;
-            file.flags = file.flags & !changeable | arg as u32 & changeable;
+            file.flags = file.flags & !changeable | open_flags(arch, arg as u32, false) & changeable;
             Ok(0)
         }
         // One process holds every lock: F_GETLK, F_SETLK, F_SETLKW
         5..=7 => Ok(0),
+        // The same for the 64-bit forms of 32-bit architectures, and for MIPS
+        12..=14 | 33..=35 => Ok(0),
         _ => Err(EINVAL),
     }
 }
@@ -536,7 +851,7 @@ fn write(emu: &mut Emulator, fd: i32, buf: u64, count: u64, position: Option<usi
         Ok(file) if file.flags & O_ACCMODE != 0 => *file,
         _ => return Ok((-EBADF).into()),
     };
-    let data = emu.memory.peek(VirtAddr(buf as usize), count as usize, Perm(PermBit::Read as u8))?;
+    let data = &emu.memory.read_vec(VirtAddr(buf as usize), count as usize, Perm(PermBit::Read as u8))?[..];
     match file.r#type {
         FileType::Stdout | FileType::Stderr if emu.echo => {
             let result = if file.r#type == FileType::Stderr {
@@ -585,9 +900,7 @@ fn vectored(emu: &mut Emulator, writing: bool, fd: i32, iov: u64, count: u64) ->
     if count > 1024 { return Ok((-EINVAL).into()); }
     let mut buffers = Vec::new();
     for i in 0..count {
-        let entry = (iov as usize).wrapping_add(i as usize * 16);
-        let buf = emu.memory.read::<u64>(VirtAddr(entry))?;
-        let len = emu.memory.read::<u64>(VirtAddr(entry.wrapping_add(8)))?;
+        let (buf, len) = (emu.read_word(iov, 2 * i as usize)?, emu.read_word(iov, 2 * i as usize + 1)?);
         // Report a fault before any output, because the call may run again
         if writing { emu.check_buffer(buf, len, PermBit::Read)?; }
         buffers.push((buf, len));
@@ -608,19 +921,18 @@ fn vectored(emu: &mut Emulator, writing: bool, fd: i32, iov: u64, count: u64) ->
     Ok(total.into())
 }
 
-fn poll(emu: &mut Emulator, entries: u64, count: u64, timeout: u64, mask: u64) -> SysResult {
+fn poll(emu: &mut Emulator, entries: u64, count: u64, deadline: Option<u64>, mask: u64) -> SysResult {
     const POLLIN: u16 = 1;
     const POLLOUT: u16 = 4;
     const POLLHUP: u16 = 16;
     const POLLNVAL: u16 = 32;
     if count > 1024 { return Ok((-EINVAL).into()); }
-    let deadline = emu.read_deadline(timeout, None)?;
     let mut ready = 0;
     let mut pipe = None;
     for i in 0..count {
-        let entry = (entries + 8 * i) as usize;
-        let fd = emu.memory.read::<i32>(VirtAddr(entry))?;
-        let events = emu.memory.read::<u16>(VirtAddr(entry + 4))?;
+        let entry = entries + 8 * i;
+        let fd = emu.read_uint(entry, 4)? as i32;
+        let events = emu.read_uint(entry + 4, 2)? as u16;
         let state = match emu.files.get(fd) {
             _ if fd < 0 => 0,
             Err(_) => POLLNVAL,
@@ -632,46 +944,72 @@ fn poll(emu: &mut Emulator, entries: u64, count: u64, timeout: u64, mask: u64) -
             Ok(file) => if file.flags & O_ACCMODE == 0 { POLLIN } else { POLLIN | POLLOUT },
         };
         let state = state & (events | POLLHUP | POLLNVAL);
-        emu.memory.write_from(VirtAddr(entry + 6), &state.to_le_bytes())?;
+        emu.write_fields(entry + 6, &[(2, state as u64)])?;
         ready += (state != 0) as i64;
     }
     if ready > 0 || deadline.is_some_and(|at| at <= emu.now()) { return Ok(ready.into()); }
     if let (Some(node), None) = (pipe, deadline) { return Ok(Outcome::Retry(Wait::Pipe { node })); }
     if mask != 0 {
-        let mask = emu.memory.read::<u64>(VirtAddr(mask as usize))?;
+        let mask = emu.read_mask(mask)?;
         emu.replace_mask(mask);
     }
     Ok(Outcome::Wait(Wait::Sleep, deadline))
 }
 
-// Write a struct stat as 64-bit RISC-V lays it out
-fn write_stat(emu: &mut Emulator, buf: u64, status: Result<Status, i64>) -> SysResult {
-    let Status { device, inode, mode, size } = match status {
-        Ok(status) => status,
-        Err(e) => return Ok((-e).into()),
+// Write a struct stat, or struct stat64 on 32-bit architectures
+fn write_stat(emu: &mut Emulator, buf: u64, status: Status) -> SysResult {
+    let Status { device, inode, mode, size } = status;
+    let (mode, blocks, block_size, time) = (mode as u64, size.div_ceil(512), PAGE_SIZE as u64, EPOCH);
+    let fields: Vec<(usize, u64)> = match emu.arch {
+        Arch::X86_64 => vec![
+            (8, device), (8, inode), (8, 1), (4, mode), (4, 1000), (4, 1000), (4, 0), (8, 0), (8, size),
+            (8, block_size), (8, blocks), (8, time), (8, 0), (8, time), (8, 0), (8, time), (8, 0), (8, 0), (8, 0), (8, 0),
+        ],
+        Arch::I386 | Arch::Arm => {
+            // ARM aligns 64-bit fields, and x86 does not
+            let pad = if emu.arch == Arch::Arm { 4 } else { 0 };
+            vec![
+                (8, device), (4, 0), (4, inode), (4, mode), (4, 1), (4, 1000), (4, 1000), (8, 0), (4, 0), (pad, 0),
+                (8, size), (4, block_size), (pad, 0), (8, blocks), (4, time), (4, 0), (4, time), (4, 0), (4, time),
+                (4, 0), (8, inode),
+            ]
+        }
+        Arch::Mips { .. } => vec![
+            (4, device), (8, 0), (4, 0), (8, inode), (4, mode), (4, 1), (4, 1000), (4, 1000), (4, 0), (8, 0), (4, 0),
+            (8, size), (4, time), (4, 0), (4, time), (4, 0), (4, time), (4, 0), (4, block_size), (4, 0), (8, blocks),
+        ],
+        _ => vec![
+            (8, device), (8, inode), (4, mode), (4, 1), (4, 1000), (4, 1000), (8, 0), (8, 0), (8, size), (4, block_size),
+            (4, 0), (8, blocks), (8, time), (8, 0), (8, time), (8, 0), (8, time), (8, 0), (8, 0),
+        ],
     };
-    let words = [
-        device,
-        inode,
-        mode as u64 | 1 << 32,           // st_mode, st_nlink
-        1000 | 1000 << 32,               // st_uid, st_gid
-        0,                               // st_rdev
-        0,                               // padding
-        size,
-        PAGE_SIZE as u64,                // st_blksize, padding
-        size.div_ceil(512),              // st_blocks
-        EPOCH, 0, EPOCH, 0, EPOCH, 0, 0, // access, modification and change times
-    ];
-    emu.write_words(buf, &words)?;
+    emu.write_fields(buf, &fields)?;
     Ok(0.into())
 }
 
-fn futex(emu: &mut Emulator, addr: u64, op: u64, val: u64, fourth: u64, second: u64, bitset: u64) -> SysResult {
+// Write a struct statx, which looks the same on every architecture
+fn write_statx(emu: &mut Emulator, buf: u64, status: Status) -> SysResult {
+    const BASIC_STATS: u64 = 0x7FF;
+    let Status { device, inode, mode, size } = status;
+    let mut fields = vec![
+        (4, BASIC_STATS), (4, PAGE_SIZE as u64), (8, 0), (4, 1), (4, 1000), (4, 1000), (2, mode as u64), (2, 0),
+        (8, inode), (8, size), (8, size.div_ceil(512)), (8, 0),
+    ];
+    // Access, creation, change and modification times
+    for time in [EPOCH, 0, EPOCH, EPOCH] { fields.extend([(8, time), (4, 0), (4, 0)]); }
+    fields.extend([(4, 0), (4, 0), (4, 0), (4, device)]);
+    fields.extend([(8, 0); 14]);
+    emu.write_fields(buf, &fields)?;
+    Ok(0.into())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn futex(emu: &mut Emulator, addr: u64, op: u64, val: u64, fourth: u64, second: u64, bitset: u64, wide: bool) -> SysResult {
     const REALTIME: u64 = 0x100;
     const PRIVATE: u64 = 0x80;
     let command = op & !(REALTIME | PRIVATE);
     if addr % 4 != 0 { return Ok((-EINVAL).into()); }
-    let current = |emu: &Emulator| emu.memory.read::<u32>(VirtAddr(addr as usize));
+    let current = |emu: &Emulator| emu.read_uint(addr, 4).map(|val| val as u32);
     Ok(match command {
         /* FUTEX_WAIT, FUTEX_WAIT_BITSET */ 0 | 9 => {
             if current(emu)? != val as u32 { return Ok((-EAGAIN).into()); }
@@ -679,7 +1017,7 @@ fn futex(emu: &mut Emulator, addr: u64, op: u64, val: u64, fourth: u64, second: 
             let clock = (command == 9).then_some(if op & REALTIME != 0 { 0 } else { 1 });
             let bitset = if command == 9 { bitset as u32 } else { !0 };
             if bitset == 0 { return Ok((-EINVAL).into()); }
-            Outcome::Wait(Wait::Futex { addr, bitset }, emu.read_deadline(fourth, clock)?)
+            Outcome::Wait(Wait::Futex { addr, bitset }, emu.read_deadline(fourth, clock, wide)?)
         }
         /* FUTEX_WAKE, FUTEX_WAKE_BITSET */ 1 | 10 => {
             emu.futex_wake(addr, val, if command == 10 { bitset as u32 } else { !0 }).into()
@@ -691,7 +1029,7 @@ fn futex(emu: &mut Emulator, addr: u64, op: u64, val: u64, fourth: u64, second: 
             (woken + if command == 4 { moved } else { 0 }).into()
         }
         /* FUTEX_WAKE_OP */ 5 => {
-            let old = emu.memory.read::<i32>(VirtAddr(second as usize))?;
+            let old = emu.read_uint(second, 4)? as i32;
             let code = bitset as u32;
             let sext12 = |v: u32| (v << 20) as i32 >> 20;
             let (mut operand, compared) = (sext12(code >> 12 & 0xfff), sext12(code & 0xfff));
@@ -704,7 +1042,7 @@ fn futex(emu: &mut Emulator, addr: u64, op: u64, val: u64, fourth: u64, second: 
                 4 => old ^ operand,
                 _ => return Ok((-ENOSYS).into()),
             };
-            emu.memory.write(VirtAddr(second as usize), new)?;
+            emu.write_fields(second, &[(4, new as u32 as u64)])?;
             let also = match code >> 24 & 0xf {
                 0 => old == compared,
                 1 => old != compared,
@@ -740,10 +1078,12 @@ fn clone(emu: &mut Emulator, flags: u64, stack: u64, parent_tid: u64, tls: u64, 
     // Check both pointers first, so that a fault leaves no thread behind
     if flags & CLONE_PARENT_SETTID != 0 { emu.check_buffer(parent_tid, 4, PermBit::Write)?; }
     if flags & CLONE_CHILD_SETTID != 0 { emu.check_buffer(child_tid, 4, PermBit::Write)?; }
+    // i386 passes a segment descriptor, whose second field is the address
+    let tls = if flags & CLONE_SETTLS != 0 && emu.arch == Arch::I386 { emu.read_uint(tls + 4, 4)? } else { tls };
     let clear = if flags & CLONE_CHILD_CLEARTID != 0 { child_tid } else { 0 };
     let tid = emu.spawn(stack, (flags & CLONE_SETTLS != 0).then_some(tls), clear);
     for (flag, at) in [(CLONE_PARENT_SETTID, parent_tid), (CLONE_CHILD_SETTID, child_tid)] {
-        if flags & flag != 0 { emu.memory.write_from(VirtAddr(at as usize), &tid.to_le_bytes())?; }
+        if flags & flag != 0 { emu.write_fields(at, &[(4, tid as u64)])?; }
     }
     Ok((tid as i64).into())
 }
@@ -753,7 +1093,7 @@ fn timer(emu: &mut Emulator, set: bool, which: u64, second: u64, third: u64) -> 
     let micros = |nanos: u64| [nanos / NANOSECOND, nanos % NANOSECOND / 1000];
     let new = if set && second != 0 {
         let mut words = [0u64; 4];
-        for (i, word) in words.iter_mut().enumerate() { *word = emu.memory.read(VirtAddr(second as usize + 8 * i))?; }
+        for (i, word) in words.iter_mut().enumerate() { *word = emu.read_word(second, i)?; }
         let nanos = |s: u64, us: u64| s.saturating_mul(NANOSECOND).saturating_add(us.saturating_mul(1000));
         Some((nanos(words[2], words[3]), nanos(words[0], words[1])))
     } else {
@@ -773,17 +1113,34 @@ fn timer(emu: &mut Emulator, set: bool, which: u64, second: u64, third: u64) -> 
 
 fn sigaction(emu: &mut Emulator, signal: u64, new: u64, old: u64) -> SysResult {
     if !(1..=64).contains(&signal) { return Ok((-EINVAL).into()); }
+    let word = emu.arch.word() as u64;
+    let (mips, restorer) = (emu.arch.is_mips(), !emu.arch.is_riscv());
+    // MIPS puts the flags first. All but RISC-V name a function that returns from
+    // the handler, which the trampoline makes redundant.
+    let mask_at = if mips { (4 + word).next_multiple_of(word) } else { (2 + restorer as u64) * word };
     let action = if new != 0 {
-        let word = |i: usize| emu.memory.read::<u64>(VirtAddr(new as usize + 8 * i));
-        Some(Action { handler: word(0)?, flags: word(1)?, mask: word(2)? })
+        let mask = emu.read_mask(new + mask_at)?;
+        Some(if mips {
+            Action { handler: emu.read_word(new, 1)?, flags: emu.read_uint(new, 4)?, mask }
+        } else {
+            Action { handler: emu.read_word(new, 0)?, flags: emu.read_word(new, 1)?, mask }
+        })
     } else {
         None
     };
     let current = *emu.process.action(signal as usize);
-    if old != 0 { emu.write_words(old, &[current.handler, current.flags, current.mask])?; }
+    if old != 0 {
+        let word = word as usize;
+        emu.write_fields(old, &if mips {
+            vec![(4, current.flags), (word - 4, 0), (word, current.handler)]
+        } else {
+            vec![(word, current.handler), (word, current.flags)]
+        })?;
+        emu.write_mask(old + mask_at, current.mask)?;
+    }
     if let Some(action) = action {
         // Nothing can catch SIGKILL or SIGSTOP
-        if matches!(signal, 9 | 19) { return Ok((-EINVAL).into()); }
+        if matches!(emu.arch.signal(signal as i32), 9 | 19) { return Ok((-EINVAL).into()); }
         *emu.process.action(signal as usize) = action;
     }
     Ok(0.into())
@@ -791,20 +1148,36 @@ fn sigaction(emu: &mut Emulator, signal: u64, new: u64, old: u64) -> SysResult {
 
 fn sigaltstack(emu: &mut Emulator, new: u64, old: u64) -> SysResult {
     const SS_DISABLE: u64 = 2;
+    // MIPS swaps the last two fields
+    let (flags_at, size_at) = if emu.arch.is_mips() { (2, 1) } else { (1, 2) };
+    let word = emu.arch.word();
     let stack = if new != 0 {
-        let word = |i: usize| emu.memory.read::<u64>(VirtAddr(new as usize + 8 * i));
-        let (base, flags, size) = (word(0)?, word(1)? as u32 as u64, word(2)?);
-        Some((flags & SS_DISABLE == 0).then_some((base, size)))
+        let flags = emu.read_uint(new + (flags_at * word) as u64, 4)?;
+        Some((flags & SS_DISABLE == 0).then_some((emu.read_word(new, 0)?, emu.read_word(new, size_at)?)))
     } else {
         None
     };
     if old != 0 {
-        let (base, size) = emu.process.thread().alt_stack.unwrap_or((0, 0));
-        let flags = if emu.process.thread().alt_stack.is_none() { SS_DISABLE } else { 0 };
-        emu.write_words(old, &[base, flags, size])?;
+        let current = emu.process.thread().alt_stack;
+        emu.write_stack_info(old, current)?;
     }
     if let Some(stack) = stack { emu.process.thread().alt_stack = stack; }
     Ok(0.into())
+}
+
+impl Emulator {
+    // Write a stack_t
+    pub fn write_stack_info(&mut self, addr: u64, stack: Option<(u64, u64)>) -> Result<(), EmuExit> {
+        let (base, size) = stack.unwrap_or((0, 0));
+        let word = self.arch.word();
+        let flags = [(4, if stack.is_none() { 2 } else { 0 }), (word - 4, 0)];
+        let fields = if self.arch.is_mips() {
+            [(word, base), (word, size), flags[0], flags[1]]
+        } else {
+            [(word, base), flags[0], flags[1], (word, size)]
+        };
+        self.write_fields(addr, &fields)
+    }
 }
 
 // Move the program break. Failure leaves it in place, as on Linux.
@@ -879,7 +1252,7 @@ fn mmap(emu: &mut Emulator, addr: usize, len: usize, prot: u64, flags: u64, fd: 
         let symbols = if emu.check_heap { heap_symbols(&file.data) } else { Vec::new() };
         for symbol in symbols {
             if (offset..offset + size).contains(&symbol.offset) {
-                emu.hook_heap_call(base.0 + symbol.offset - offset, symbol.call)?;
+                emu.hook_heap_call(base.0 + symbol.offset - offset, symbol.call);
             }
         }
     }

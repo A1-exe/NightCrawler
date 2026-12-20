@@ -1,7 +1,8 @@
 // Scalar floating-point instructions (F, D, Q, Zfh, Zfa and Zfbfmin)
 
-use crate::emu::{EmuExit, Emulator, Register};
+use crate::emu::{EmuExit, Emulator};
 use crate::mmu::VirtAddr;
+use crate::riscv::Register;
 use crate::softfloat::{self as sf, Bits, Env, Format, Round, NX};
 
 fn fields(instr: u32) -> (usize, usize, usize, u32) {
@@ -89,7 +90,7 @@ impl Emulator {
     // Read a register. A narrow value without a valid NaN box reads as NaN.
     #[inline(always)]
     pub fn freg<T: Bits>(&self, f: Format, reg: usize) -> T {
-        let val = self.fregs[reg];
+        let val = self.raw_freg(reg);
         if f == sf::Q {
             return T::narrow(val);
         }
@@ -100,7 +101,7 @@ impl Emulator {
     #[inline(always)]
     pub fn set_freg<T: Bits>(&mut self, f: Format, reg: usize, val: T) {
         let val = val.wide();
-        self.fregs[reg] = if f == sf::Q { val } else { val | !0u128 << f.width() };
+        self.set_raw_freg(reg, if f == sf::Q { val } else { val | !0u128 << f.width() });
     }
 
     // Environment for an instruction's rounding mode field. 7 selects frm.
@@ -113,7 +114,7 @@ impl Emulator {
         let (rd, rs1, rs2, width) = fields(instr);
         let base = self.reg(Register::from(rs1 as u32));
         if instr & 0b0100000 == 0 {
-            let addr = VirtAddr(base.wrapping_add((instr as i32 >> 20) as u64) as usize);
+            let addr = VirtAddr((base.wrapping_add((instr as i32 >> 20) as u64) & self.word_mask()) as usize);
             let (format, val) = match width {
                 /* FLH */ 0b001 => (sf::H, self.memory.read::<u16>(addr).map(|v| v as u128)),
                 /* FLW */ 0b010 => (sf::S, self.memory.read::<u32>(addr).map(|v| v as u128)),
@@ -128,9 +129,9 @@ impl Emulator {
             self.set_freg(format, rd, val);
         } else {
             let imm = (instr as i32 >> 25 << 5) | rd as i32;
-            let addr = VirtAddr(base.wrapping_add(imm as u64) as usize);
+            let addr = VirtAddr((base.wrapping_add(imm as u64) & self.word_mask()) as usize);
             // Stores copy the low bits and ignore the NaN box
-            let val = self.fregs[rs2];
+            let val = self.raw_freg(rs2);
             match width {
                 /* FSH */ 0b001 => self.memory.write(addr, val as u16)?,
                 /* FSW */ 0b010 => self.memory.write(addr, val as u32)?,
@@ -292,17 +293,17 @@ impl Emulator {
             0b11100 if rs2 == 0 && rm == 0 && f != sf::Q => {
                 // FMV.X copies the raw bits and sign-extends them
                 let shift = 64 - f.width();
-                let val = ((self.fregs[rs1] as u64) << shift) as i64 >> shift;
+                let val = ((self.raw_freg(rs1) as u64) << shift) as i64 >> shift;
                 self.set_reg(int_rd, val as u64);
             }
             0b11100 if rs2 == 1 && rm == 0 && f == sf::Q => {
                 // FMVH.X.Q
-                self.set_reg(int_rd, (self.fregs[rs1] >> 64) as u64);
+                self.set_reg(int_rd, (self.raw_freg(rs1) >> 64) as u64);
             }
             0b10110 if rm == 0 && f == sf::Q => {
                 // FMVP.Q.X
                 let high = self.reg(Register::from(rs2 as u32));
-                self.fregs[rd] = (high as u128) << 64 | int_rs1 as u128;
+                self.set_raw_freg(rd, (high as u128) << 64 | int_rs1 as u128);
             }
             0b11100 if rs2 == 0 && rm == 1 => {
                 // FCLASS

@@ -1,9 +1,10 @@
 // Build a Linux process image: ELF segments, program interpreter, heap and stack
 
-use elf::abi::{EM_RISCV, ET_DYN, ET_EXEC, PT_INTERP, PT_LOAD, PT_PHDR};
-use elf::{endian::LittleEndian, file::Class, ElfBytes};
+use elf::abi::{ET_DYN, ET_EXEC, PT_INTERP, PT_LOAD, PT_PHDR};
+use elf::{endian::AnyEndian, ElfBytes};
 
-use crate::emu::{EmuExit, Emulator, Register};
+use crate::arch::Arch;
+use crate::emu::{EmuExit, Emulator};
 use crate::files::{FileType, Files};
 use crate::heap::{heap_symbols, HeapCall};
 use crate::mmu::{page_align, Perm, PermBit, VirtAddr, PAGE_SIZE};
@@ -21,6 +22,7 @@ const AT_UID: u64 = 11;
 const AT_EUID: u64 = 12;
 const AT_GID: u64 = 13;
 const AT_EGID: u64 = 14;
+const AT_PLATFORM: u64 = 15;
 const AT_HWCAP: u64 = 16;
 const AT_SECURE: u64 = 23;
 const AT_RANDOM: u64 = 25;
@@ -31,17 +33,41 @@ pub const STACK_SIZE: usize = 1024 * 1024;
 // Position-independent programs have no preferred address
 const PIE_BASE: usize = 0x10_0000;
 
-// Letters of the single-letter extensions, one bit each: IMAFDCBV
-const HWCAP: u64 = {
-    let letters = b"IMAFDCBV";
-    let mut bits = 0;
-    let mut i = 0;
-    while i < letters.len() {
-        bits |= 1 << (letters[i] - b'A');
-        i += 1;
+// Features of the processor that C libraries look for
+fn hwcap(arch: Arch) -> u64 {
+    match arch {
+        Arch::Riscv64 | Arch::Riscv32 => crate::riscv::hwcap(arch),
+        // CPUID leaf 1 reports the same bits in EDX
+        Arch::X86_64 | Arch::I386 => crate::x86::FEATURES_EDX as u64,
+        /* FP and ASIMD */ Arch::Aarch64 => 0b11,
+        /* HALF, THUMB, FAST_MULT, VFP, EDSP, VFPv3, VFPv3D16 and TLS */ Arch::Arm => 0xE0D6,
+        Arch::Mips { .. } => 0,
     }
-    bits
-};
+}
+
+// What an ELF file says about the process that it needs
+pub struct Program {
+    pub arch: Arch,
+    // End of the addresses that a program with fixed addresses occupies
+    pub end: usize,
+}
+
+// Inspect a program before any memory exists
+pub fn inspect(path: &str) -> Result<Program, EmuExit> {
+    let contents = std::fs::read(path).map_err(|e| load_error(format!("Cannot read {path}: {e}")))?;
+    let file = ElfBytes::<AnyEndian>::minimal_parse(&contents)
+        .map_err(|e| load_error(format!("{path}: not a valid ELF file: {e}")))?;
+    let arch = Arch::of(&file.ehdr).ok_or_else(|| load_error(format!("{path}: unsupported architecture")))?;
+    let mut end = 0;
+    if file.ehdr.e_type == ET_EXEC {
+        for segment in file.segments().into_iter().flatten().filter(|s| s.p_type == PT_LOAD) {
+            end = end.max(segment.p_vaddr.saturating_add(segment.p_memsz));
+        }
+        // Enough for every link address in use, and no excuse to exhaust the host
+        if end > 1 << 36 { return Err(load_error(format!("{path}: segments lie too high"))); }
+    }
+    Ok(Program { arch, end: page_align(end as usize) })
+}
 
 struct Image {
     entry: usize,
@@ -63,7 +89,7 @@ impl Emulator {
     // Translate a guest path to a host path. The sysroot shadows the host, and
     // the host's own libraries stay hidden because they target another machine.
     pub fn host_path(&self, path: &str) -> String {
-        if !path.starts_with('/') || self.sysroot.is_empty() {
+        if !path.starts_with('/') || self.sysroot.is_empty() || self.sysroot == "/" {
             return path.to_string();
         }
         let shadowed = format!("{}{}", self.sysroot, path);
@@ -80,10 +106,10 @@ impl Emulator {
         let contents = std::fs::read(path).map_err(|e| load_error(format!("Cannot read {path}: {e}")))?;
         let parse_error = |what: &str| load_error(format!("{path}: {what}"));
 
-        let file = ElfBytes::<LittleEndian>::minimal_parse(&contents)
+        let file = ElfBytes::<AnyEndian>::minimal_parse(&contents)
             .map_err(|e| parse_error(&format!("not a valid ELF file: {e}")))?;
-        if file.ehdr.e_machine != EM_RISCV || file.ehdr.class != Class::ELF64 {
-            return Err(parse_error("not a 64-bit RISC-V program"));
+        if Arch::of(&file.ehdr) != Some(self.arch) {
+            return Err(parse_error(&format!("not a program for {}", self.arch.name())));
         }
         let segments = file.segments().ok_or_else(|| parse_error("no program headers"))?;
         let loads = || segments.iter().filter(|s| s.p_type == PT_LOAD);
@@ -165,14 +191,14 @@ impl Emulator {
             self.memory.set_arena(middle..self.brk_region.end);
             self.brk_region.end = middle;
             for (address, call) in program.heap_calls {
-                self.hook_heap_call(address, call)?;
+                self.hook_heap_call(address, call);
             }
         }
 
         let (entry, interpreter_base) = match &program.interpreter {
             Some(name) => {
                 let image = self.map_image(&self.host_path(name)).map_err(|e| match e {
-                    EmuExit::LoadError(e) => load_error(format!("{e} (set --sysroot to a RISC-V root directory)")),
+                    EmuExit::LoadError(e) => load_error(format!("{e} (set --sysroot to a root directory for {})", self.arch.name())),
                     e => e,
                 })?;
                 // ld.so allocates from the unused tail of its last data page
@@ -184,9 +210,9 @@ impl Emulator {
             None => (program.entry, 0),
         };
 
-        // Signal handlers return to this code: li a7, 139; ecall
+        // Signal handlers return to this code
         let trampoline = self.memory.reserve(PAGE_SIZE, PAGE_SIZE)?;
-        let code: Vec<u8> = [0x08b0_0893u32, 0x0000_0073].iter().flat_map(|i| i.to_le_bytes()).collect();
+        let code = self.arch.trampoline();
         let rx = Perm(PermBit::Read as u8 | PermBit::Execute as u8);
         self.memory.map(trampoline, code.len(), &code, rx)?;
         self.process.trampoline = trampoline.0 as u64;
@@ -214,9 +240,12 @@ impl Emulator {
         // that runs repeat exactly.
         let random = push(self, b"NightCrawler\x5a\xa5\x3c\xc3")?;
 
-        let auxv: [(u64, u64); 16] = [
+        let platform = push(self, &[self.arch.abi().machine.as_bytes(), b"\0"].concat())?;
+
+        let word = self.arch.word();
+        let auxv: [(u64, u64); 17] = [
             (AT_PHDR, program.phdr as u64),
-            (AT_PHENT, 56),
+            (AT_PHENT, if word == 8 { 56 } else { 32 }),
             (AT_PHNUM, program.phnum as u64),
             (AT_PAGESZ, PAGE_SIZE as u64),
             (AT_BASE, interpreter_base as u64),
@@ -226,7 +255,8 @@ impl Emulator {
             (AT_EUID, 1000),
             (AT_GID, 1000),
             (AT_EGID, 1000),
-            (AT_HWCAP, HWCAP),
+            (AT_PLATFORM, platform),
+            (AT_HWCAP, hwcap(self.arch)),
             (AT_SECURE, 0),
             (AT_RANDOM, random),
             (AT_EXECFN, exec_name),
@@ -240,14 +270,14 @@ impl Emulator {
         frame.extend(&env);
         frame.push(0);
         frame.extend(auxv.iter().flat_map(|&(key, val)| [key, val]));
-        let bytes: Vec<u8> = frame.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let bytes = self.encode(&frame.iter().map(|&val| (word, val)).collect::<Vec<_>>());
         // The ABI requires a 16-byte aligned stack pointer at entry
-        let padding = (random as usize - bytes.len()) % 16;
-        let sp = random - (bytes.len() + padding) as u64;
+        let padding = (platform as usize - bytes.len()) % 16;
+        let sp = platform - (bytes.len() + padding) as u64;
         self.memory.write_from(VirtAddr(sp as usize), &bytes)?;
 
-        self.set_reg(Register::Sp, sp);
-        self.set_reg(Register::Pc, entry as u64);
+        self.set_gpr(self.arch.abi().stack_pointer, sp);
+        self.enter_code(entry as u64);
 
         self.files = Files::new(stdin);
         self.directory = std::env::current_dir().map_or("/".to_string(), |dir| dir.to_string_lossy().into_owned());

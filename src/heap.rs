@@ -1,16 +1,17 @@
 // Replacements for malloc and free.
 //
 // The C library packs its allocations tightly and reuses freed memory at once,
-// which hides small overflows and stale pointers. NightCrawler puts an EBREAK at
-// the start of each allocation function, and serves the call itself. Every
-// allocation then has exact bounds, a gap behind it, and a late reuse.
+// which hides small overflows and stale pointers. The front end therefore ends a
+// block where an allocation function starts, and NightCrawler serves the call
+// itself. Every allocation then has exact bounds, a gap behind it, and a late
+// reuse.
 
 use elf::abi::{PT_LOAD, SHT_DYNSYM, SHT_SYMTAB, STB_GLOBAL, STB_WEAK, STT_FUNC};
-use elf::{endian::LittleEndian, ElfBytes};
+use elf::{endian::AnyEndian, ElfBytes};
 
-use crate::emu::{EmuExit, Emulator, Register};
+use crate::emu::{EmuExit, Emulator};
 use crate::files::{EINVAL, ENOMEM};
-use crate::mmu::{Perm, PermBit, VirtAddr, PAGE_SIZE};
+use crate::mmu::{mix, Perm, PermBit, VirtAddr, PAGE_SIZE};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HeapCall {
@@ -53,7 +54,7 @@ pub struct HeapSymbol {
 // Find the allocation functions that an ELF file defines
 pub fn heap_symbols(contents: &[u8]) -> Vec<HeapSymbol> {
     let mut found: Vec<HeapSymbol> = Vec::new();
-    let Ok(file) = ElfBytes::<LittleEndian>::minimal_parse(contents) else { return found };
+    let Ok(file) = ElfBytes::<AnyEndian>::minimal_parse(contents) else { return found };
     let Some(segments) = file.segments() else { return found };
     let Some(sections) = file.section_headers() else { return found };
     for section in sections.iter().filter(|s| s.sh_type == SHT_SYMTAB || s.sh_type == SHT_DYNSYM) {
@@ -61,12 +62,14 @@ pub fn heap_symbols(contents: &[u8]) -> Vec<HeapSymbol> {
         let (Ok(strings), Ok((data, _))) = (file.section_data_as_strtab(&strings), file.section_data(&section)) else {
             continue;
         };
-        let symbols = elf::symbol::SymbolTable::new(LittleEndian, file.ehdr.class, data);
+        let symbols = elf::symbol::SymbolTable::new(file.ehdr.endianness, file.ehdr.class, data);
         for symbol in symbols.iter() {
             let exported = symbol.st_bind() == STB_GLOBAL || symbol.st_bind() == STB_WEAK;
             if symbol.st_symtype() != STT_FUNC || !exported || symbol.st_shndx == 0 { continue; }
             let Some(call) = strings.get(symbol.st_name as usize).ok().and_then(by_name) else { continue };
-            let at = symbol.st_value;
+            // The lowest bit of an ARM symbol marks Thumb code
+            let thumb = file.ehdr.e_machine == elf::abi::EM_ARM;
+            let at = if thumb { symbol.st_value & !1 } else { symbol.st_value };
             let segment = segments.iter().find(|s| {
                 s.p_type == PT_LOAD && (s.p_vaddr..s.p_vaddr.saturating_add(s.p_filesz)).contains(&at)
             });
@@ -83,10 +86,43 @@ pub fn heap_symbols(contents: &[u8]) -> Vec<HeapSymbol> {
 
 impl Emulator {
     // Serve an allocation function from now on instead of running it
-    pub fn hook_heap_call(&mut self, address: usize, call: HeapCall) -> Result<(), EmuExit> {
-        const EBREAK: [u8; 2] = 0x9002u16.to_le_bytes();
-        self.memory.patch(VirtAddr(address), &EBREAK)?;
+    pub fn hook_heap_call(&mut self, address: usize, call: HeapCall) {
         self.heap_calls.insert(address, call);
+        // Existing translations of this code no longer apply
+        self.memory.code_version = mix(self.memory.code_version, address as u64);
+    }
+
+    // Read the first arguments of the function that the guest just called
+    fn call_arguments(&self, count: usize) -> Result<[u64; 3], EmuExit> {
+        let mut arguments = [0; 3];
+        let abi = self.arch.abi();
+        for (i, argument) in arguments.iter_mut().take(count).enumerate() {
+            *argument = match abi.call_args.get(i) {
+                Some(&slot) => {
+                    self.require(slot)?;
+                    self.regs.get(slot)
+                }
+                // The return address comes first
+                None => self.read_word(self.sp(), i + 1)?,
+            };
+        }
+        Ok(arguments)
+    }
+
+    // Return from a function without running its code
+    fn return_from_call(&mut self) -> Result<(), EmuExit> {
+        match self.arch.abi().link {
+            Some(link) => {
+                self.require(link)?;
+                self.enter_code(self.regs.get(link));
+            }
+            None => {
+                let sp = self.sp();
+                let target = self.read_word(sp, 0)?;
+                self.set_pc(target);
+                self.set_gpr(self.arch.abi().stack_pointer, sp + self.arch.word() as u64);
+            }
+        }
         Ok(())
     }
 
@@ -97,8 +133,8 @@ impl Emulator {
             HeapCall::Calloc | HeapCall::Realloc | HeapCall::Memalign => 2,
             HeapCall::PosixMemalign => 3,
         };
-        self.require_arguments(arguments)?;
-        let [a0, a1, a2] = [Register::A0, Register::A1, Register::A2].map(|r| self.reg(r) as usize);
+        let [a0, a1, a2] = self.call_arguments(arguments)?.map(|v| v as usize);
+        let word = self.arch.word();
 
         let result = match call {
             HeapCall::Malloc => self.allocate(a0, 16),
@@ -140,15 +176,15 @@ impl Emulator {
                 None => 0,
             },
             HeapCall::PosixMemalign => {
-                if !a1.is_power_of_two() || a1 % 8 != 0 {
+                if !a1.is_power_of_two() || a1 % word != 0 {
                     EINVAL as usize
                 } else {
                     // Check the pointer first, so that a fault leaks nothing
-                    self.memory.peek(VirtAddr(a0), 8, Perm(PermBit::Write as u8))?;
+                    self.memory.check(VirtAddr(a0), word, Perm(PermBit::Write as u8))?;
                     match self.allocate(a2, a1.max(16)) {
                         0 => ENOMEM as usize,
                         base => {
-                            self.memory.write_from(VirtAddr(a0), &base.to_le_bytes())?;
+                            self.write_words(a0 as u64, &[base as u64])?;
                             0
                         }
                     }
@@ -157,8 +193,7 @@ impl Emulator {
             HeapCall::UsableSize => if a0 == 0 { 0 } else { self.allocation_size(a0)? },
         };
         if call != HeapCall::Free { self.set_result(result as u64); }
-        self.set_reg(Register::Pc, self.reg(Register::Ra));
-        Ok(())
+        self.return_from_call()
     }
 
     // Returns zero if memory ran out

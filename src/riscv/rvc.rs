@@ -47,16 +47,17 @@ fn j_type(imm: u32, rd: u32) -> u32 {
 }
 
 // Precomputed results of `expand` for every input, with zero for illegal ones
-pub fn table() -> &'static [u32; 1 << 16] {
-    static TABLE: OnceLock<Box<[u32; 1 << 16]>> = OnceLock::new();
-    TABLE.get_or_init(|| {
-        let entries: Vec<u32> = (0..=u16::MAX).map(|inst| expand(inst).unwrap_or(0)).collect();
+pub fn table(wide: bool) -> &'static [u32; 1 << 16] {
+    static TABLES: [OnceLock<Box<[u32; 1 << 16]>>; 2] = [OnceLock::new(), OnceLock::new()];
+    TABLES[wide as usize].get_or_init(|| {
+        let entries: Vec<u32> = (0..=u16::MAX).map(|inst| expand(inst, wide).unwrap_or(0)).collect();
         entries.try_into().unwrap()
     })
 }
 
-// Expand a 16-bit instruction, or return None if the encoding is illegal
-pub fn expand(inst: u16) -> Option<u32> {
+// Expand a 16-bit instruction, or return None if the encoding is illegal. RV32
+// uses some encodings of RV64 for other instructions.
+pub fn expand(inst: u16, wide: bool) -> Option<u32> {
     let c = inst as u32;
 
     // Move bits [hi:lo] of the instruction so that bit `lo` lands at `to`
@@ -69,6 +70,8 @@ pub fn expand(inst: u16) -> Option<u32> {
     let rs1_short = 8 + field(9, 7, 0); // Also rd' in quadrant 1
     let imm6 = sext(field(12, 12, 5) | field(6, 2, 0), 6);
     let shamt = field(12, 12, 5) | field(6, 2, 0);
+    let jump = sext(field(12, 12, 11) | field(11, 11, 4) | field(10, 9, 8) | field(8, 8, 10)
+        | field(7, 7, 6) | field(6, 6, 7) | field(5, 3, 1) | field(2, 2, 5), 12);
 
     Some(match (c & 0b11, c >> 13) {
         // Quadrant 0
@@ -84,9 +87,11 @@ pub fn expand(inst: u16) -> Option<u32> {
             match funct3 {
                 /* C.FLD */ 0b001 => i_type(imm_d, rs1_short, 0b011, rd_short, LOAD_FP),
                 /* C.LW */ 0b010 => i_type(imm_w, rs1_short, 0b010, rd_short, LOAD),
+                /* C.FLW */ 0b011 if !wide => i_type(imm_w, rs1_short, 0b010, rd_short, LOAD_FP),
                 /* C.LD */ 0b011 => i_type(imm_d, rs1_short, 0b011, rd_short, LOAD),
                 /* C.FSD */ 0b101 => s_type(imm_d, rd_short, rs1_short, 0b011, STORE_FP),
                 /* C.SW */ 0b110 => s_type(imm_w, rd_short, rs1_short, 0b010, STORE),
+                /* C.FSW */ _ if !wide => s_type(imm_w, rd_short, rs1_short, 0b010, STORE_FP),
                 /* C.SD */ _ => s_type(imm_d, rd_short, rs1_short, 0b011, STORE),
             }
         }
@@ -106,6 +111,7 @@ pub fn expand(inst: u16) -> Option<u32> {
 
         // Quadrant 1
         /* C.ADDI, C.NOP */ (0b01, 0b000) => i_type(imm6, rd, 0b000, rd, OP_IMM),
+        /* C.JAL */ (0b01, 0b001) if !wide => j_type(jump, RA),
         (0b01, 0b001) => {
             // C.ADDIW
             if rd == ZERO { return None; }
@@ -132,6 +138,8 @@ pub fn expand(inst: u16) -> Option<u32> {
             let reg = rs1_short;
             let op = |funct7, funct3, opcode| r_type(funct7, rd_short, reg, funct3, reg, opcode);
             match (field(11, 10, 0), field(12, 12, 0), field(6, 5, 0)) {
+                // Shifts by 32 and more, and instructions on words
+                (0b00 | 0b01, 1, _) | (0b11, 1, 0b00 | 0b01) if !wide => return None,
                 /* C.SRLI */ (0b00, _, _) => i_type(shamt, reg, 0b101, reg, OP_IMM),
                 /* C.SRAI */ (0b01, _, _) => i_type(0x400 | shamt, reg, 0b101, reg, OP_IMM),
                 /* C.ANDI */ (0b10, _, _) => i_type(imm6, reg, 0b111, reg, OP_IMM),
@@ -145,20 +153,15 @@ pub fn expand(inst: u16) -> Option<u32> {
                 _ => match field(4, 2, 0) {
                     /* C.ZEXT.B */ 0b000 => i_type(0xff, reg, 0b111, reg, OP_IMM),
                     /* C.SEXT.B */ 0b001 => i_type(0x604, reg, 0b001, reg, OP_IMM),
-                    /* C.ZEXT.H */ 0b010 => r_type(0x04, ZERO, reg, 0b100, reg, OP_32),
+                    /* C.ZEXT.H */ 0b010 => r_type(0x04, ZERO, reg, 0b100, reg, if wide { OP_32 } else { OP }),
                     /* C.SEXT.H */ 0b011 => i_type(0x605, reg, 0b001, reg, OP_IMM),
-                    /* C.ZEXT.W */ 0b100 => r_type(0x04, ZERO, reg, 0b000, reg, OP_32),
+                    /* C.ZEXT.W */ 0b100 if wide => r_type(0x04, ZERO, reg, 0b000, reg, OP_32),
                     /* C.NOT */ 0b101 => i_type(0xfff, reg, 0b100, reg, OP_IMM),
                     _ => return None,
                 },
             }
         }
-        (0b01, 0b101) => {
-            // C.J
-            let imm = field(12, 12, 11) | field(11, 11, 4) | field(10, 9, 8) | field(8, 8, 10)
-                | field(7, 7, 6) | field(6, 6, 7) | field(5, 3, 1) | field(2, 2, 5);
-            j_type(sext(imm, 12), ZERO)
-        }
+        /* C.J */ (0b01, 0b101) => j_type(jump, ZERO),
         (0b01, funct3) => {
             // C.BEQZ, C.BNEZ
             let imm = field(12, 12, 8) | field(11, 10, 3) | field(6, 5, 6) | field(4, 3, 1) | field(2, 2, 5);
@@ -166,7 +169,12 @@ pub fn expand(inst: u16) -> Option<u32> {
         }
 
         // Quadrant 2
-        /* C.SLLI */ (0b10, 0b000) => i_type(shamt, rd, 0b001, rd, OP_IMM),
+        /* C.SLLI */ (0b10, 0b000) if !wide && shamt >= 32 => return None,
+        (0b10, 0b000) => i_type(shamt, rd, 0b001, rd, OP_IMM),
+        (0b10, 0b011) if !wide => {
+            // C.FLWSP
+            i_type(field(12, 12, 5) | field(6, 4, 2) | field(3, 2, 6), SP, 0b010, rd, LOAD_FP)
+        }
         (0b10, funct3 @ (0b001 | 0b011)) => {
             // C.FLDSP, C.LDSP
             let imm = field(12, 12, 5) | field(6, 5, 3) | field(4, 2, 6);
@@ -195,6 +203,10 @@ pub fn expand(inst: u16) -> Option<u32> {
         (0b10, 0b110) => {
             // C.SWSP
             s_type(field(12, 9, 2) | field(8, 7, 6), rs2, SP, 0b010, STORE)
+        }
+        (0b10, 0b111) if !wide => {
+            // C.FSWSP
+            s_type(field(12, 9, 2) | field(8, 7, 6), rs2, SP, 0b010, STORE_FP)
         }
         (0b10, funct3) => {
             // C.FSDSP, C.SDSP

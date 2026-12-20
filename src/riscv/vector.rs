@@ -6,9 +6,10 @@
 // "agnostic" and "undisturbed" policies.
 
 use crate::coverage::Mode;
-use crate::crypto::brev8;
-use crate::emu::{clmul, EmuExit, Emulator, Register};
-use crate::float::{arith, fused, sign_inject, Arith};
+use crate::riscv::crypto::brev8;
+use crate::emu::{EmuExit, Emulator};
+use crate::riscv::{clmul, Register};
+use crate::riscv::float::{arith, fused, sign_inject, Arith};
 use crate::mmu::{Undefined, VirtAddr};
 use crate::softfloat::{self as sf, Env, Format, Round};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -1253,7 +1254,7 @@ impl Emulator {
                     }
                 } else {
                     self.memory.read_into(addr, &mut bytes[..size]).or_else(|cause| {
-                        let (data, state) = self.memory.read_undefined(addr, size, cause)?;
+                        let (data, state) = self.memory.read_undefined(addr, size, 0, cause)?;
                         bytes = (data as u64).to_le_bytes();
                         undefined = state;
                         Ok(())
@@ -1373,7 +1374,7 @@ impl Emulator {
     }
 
     // Execute a vector instruction while some register holds undefined bits
-    pub fn step_tainted_vector(&mut self, instr: u32, length: u64) -> Result<(), EmuExit> {
+    pub fn step_tainted_vector(&mut self, instr: u32) -> Result<(), EmuExit> {
         let field = |lo: u32| (instr >> lo & 0b11111) as usize;
         let (rd, rs1, rs2) = (field(7), field(15), field(20));
         let (category, funct6) = (instr >> 12 & 0b111, instr >> 26);
@@ -1384,11 +1385,11 @@ impl Emulator {
             // Addresses, strides and vector lengths must be defined
             let immediate = !memory && instr >> 30 == 0b11;
             let second = if memory { instr >> 26 & 0b11 == 0b10 } else { instr >> 25 == 0b1000000 };
-            if !immediate { self.require_x(rs1)?; }
-            if second { self.require_x(rs2)?; }
+            if !immediate { self.require(rs1)?; }
+            if second { self.require(rs2)?; }
         }
         if arithmetic && category == 0b111 {
-            self.execute(instr, length)?;
+            self.execute(instr)?;
             self.taint.set_x(rd, 0, 0);
             return Ok(());
         }
@@ -1428,7 +1429,7 @@ impl Emulator {
         };
         let before = self.vector.undefined;
 
-        let result = self.execute(instr, length);
+        let result = self.execute(instr);
         self.vector.tracking = None;
         for reg in 0..32 {
             let range = reg * VLENB..(reg + 1) * VLENB;

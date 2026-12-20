@@ -9,6 +9,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
+
+use crate::state::Bank;
 
 pub const MAP_SIZE: usize = 1 << 16;
 
@@ -26,8 +29,9 @@ pub enum Mode {
 
 pub struct Coverage {
     pub mode: Mode,
-    // Executions of each edge, up to 255
-    pub counts: Box<[u8; MAP_SIZE]>,
+    // Executions of each edge, up to 255. The bytes of a group's lanes interleave.
+    pub counts: *mut u8,
+    bank: Arc<Bank>,
     // Edges with a count, so that a reset need not scan the whole map
     pub touched: Box<[u16; MAP_SIZE]>,
     pub touched_len: usize,
@@ -36,6 +40,10 @@ pub struct Coverage {
     known: HashSet<(u64, u64)>,
     per_instruction: HashMap<u64, u32>,
 }
+
+// SAFETY: `counts` leads into `bank`. A lane touches only its own counters.
+unsafe impl Send for Coverage {}
+unsafe impl Sync for Coverage {}
 
 // Factor that spreads nearby addresses over the whole map
 pub const EDGE_FACTOR: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -62,10 +70,11 @@ fn bucket(count: u8) -> u8 {
 }
 
 impl Coverage {
-    pub fn new() -> Self {
+    pub fn new(bank: &Arc<Bank>, lane: usize) -> Self {
         Self {
             mode: Mode::Off,
-            counts: vec![0; MAP_SIZE].try_into().unwrap(),
+            counts: bank.counts(lane),
+            bank: bank.clone(),
             touched: vec![0; MAP_SIZE].try_into().unwrap(),
             touched_len: 0,
             comparisons: Vec::new(),
@@ -75,7 +84,7 @@ impl Coverage {
     }
 
     pub fn clear(&mut self) {
-        for &index in &self.touched[..self.touched_len] { self.counts[index as usize] = 0; }
+        for i in 0..self.touched_len { *self.counter(self.touched[i] as usize) = 0; }
         self.touched_len = 0;
         if !self.comparisons.is_empty() {
             self.comparisons.clear();
@@ -85,15 +94,32 @@ impl Coverage {
     }
 
     #[inline(always)]
+    fn counter(&mut self, index: usize) -> &mut u8 {
+        assert!(index < MAP_SIZE);
+        unsafe { &mut *self.counts.add(index * self.bank.lanes) }
+    }
+
+    fn count(&self, index: usize) -> u8 {
+        assert!(index < MAP_SIZE);
+        unsafe { *self.counts.add(index * self.bank.lanes) }
+    }
+
+    #[inline(always)]
     pub fn edge(&mut self, from: u64, to: u64) {
         if self.mode == Mode::Off { return; }
         let index = edge_index(from, to);
-        let count = &mut self.counts[index];
-        if *count == 0 {
+        self.hit(index);
+    }
+
+    #[inline(always)]
+    pub fn hit(&mut self, index: usize) {
+        let count = self.counter(index);
+        let before = *count;
+        *count = before.saturating_add(1);
+        if before == 0 {
             self.touched[self.touched_len] = index as u16;
             self.touched_len += 1;
         }
-        *count = count.saturating_add(1);
     }
 
     // Record the operands of the comparison at `pc`
@@ -115,7 +141,7 @@ impl Coverage {
 
     // Edges of this run with their buckets
     pub fn edges(&self) -> impl Iterator<Item = (usize, u8)> + '_ {
-        self.touched[..self.touched_len].iter().map(|&i| (i as usize, bucket(self.counts[i as usize])))
+        self.touched[..self.touched_len].iter().map(|&i| (i as usize, bucket(self.count(i as usize))))
     }
 
     // Number that identifies the edges and buckets, whatever their order
@@ -160,7 +186,7 @@ mod tests {
 
     #[test]
     fn counts_saturate_and_clear() {
-        let mut coverage = Coverage::new();
+        let mut coverage = Coverage::new(&Bank::new(4), 2);
         coverage.edge(0x1000, 0x1004);
         assert_eq!(coverage.touched_len, 0);
         coverage.mode = Mode::Edges;
@@ -169,12 +195,12 @@ mod tests {
         let edges: Vec<_> = coverage.edges().collect();
         assert_eq!(edges, [(edge_index(0x1000, 0x1004), 128), (edge_index(0x1000, 0x1010), 1)]);
         coverage.clear();
-        assert!(coverage.counts.iter().all(|&count| count == 0));
+        assert!((0..MAP_SIZE).all(|index| coverage.count(index) == 0));
     }
 
     #[test]
     fn each_discovery_counts_once() {
-        let (seen, mut coverage) = (Seen::new(), Coverage::new());
+        let (seen, mut coverage) = (Seen::new(), Coverage::new(&Bank::new(1), 0));
         coverage.mode = Mode::Edges;
         coverage.edge(0x1000, 0x1004);
         assert!(seen.lacks(&coverage) && seen.add(&coverage));

@@ -5,7 +5,7 @@
 // cipher's state at a time, the vector ones a whole element group.
 
 use crate::emu::{EmuExit, Emulator};
-use crate::vector::VectorState;
+use crate::riscv::vector::VectorState;
 
 // Multiply in the field GF(2^8) with the given reduction polynomial
 const fn gf_mul(mut a: u16, mut b: u16, poly: u16) -> u8 {
@@ -376,7 +376,7 @@ impl Emulator {
         let group_len = if sm3 { 8 } else { 4 };
         let group_bits = group_len * sew;
         let lmul = self.vector.lmul();
-        let register_bits = 8 * crate::vector::VLENB;
+        let register_bits = 8 * crate::riscv::vector::VLENB;
         if lmul < 0 || group_bits > register_bits << lmul { return None; }
         let (vl, vstart) = (self.vector.vl as usize, self.vector.vstart as usize);
         if vl % group_len != 0 || vstart % group_len != 0 { return None; }

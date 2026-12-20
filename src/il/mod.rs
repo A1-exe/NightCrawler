@@ -1,0 +1,530 @@
+// The intermediate language between guest instructions and the engines.
+//
+// A front end (see lift/) translates a run of guest instructions into one block.
+// A block is a straight list of operations with a single entry and any number of
+// exits. The position of an operation names the value that it computes. Values
+// occupy 64 bits, and narrower results keep zeros in the upper bits.
+//
+// Guest registers live in numbered slots (see state.rs). `Get` and `Set` move
+// them, and everything else works on values. The builder holds back the `Set`s
+// of an instruction until nothing in it can fault anymore, so that a fault
+// always finds the registers as they were before the instruction.
+
+pub mod fp;
+pub mod interp;
+pub mod opt;
+pub mod taint;
+
+use crate::emu::{EmuExit, Emulator};
+use crate::state::SLOTS;
+
+pub type Val = u32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum Code {
+    // The constant `imm`, and the register slot `imm`
+    Const, Get,
+
+    // Integer operations of `w` bits. Their operands must have zeros above those
+    // bits, except for Add, Sub, Mul, Shl, Zext and Sext, which ignore the rest.
+    Add, Sub, Mul,
+    // Upper half of a product
+    MulHU, MulHS,
+    // A zero divisor gives all ones and leaves the dividend as the remainder.
+    // The smallest integer divided by -1 wraps around.
+    DivU, DivS, RemU, RemS,
+    And, Or, Xor,
+    // Shift amounts wrap at `w`
+    Shl, Shr, Sar, Ror,
+    // These give `w` for zero
+    Clz, Ctz,
+    Popcnt, Bswap,
+    // Extend the low `w` bits. `Sext` fills up to `imm` bits.
+    Zext, Sext,
+    // Comparisons give 0 or 1
+    Eq, Ne, LtU, LeU, LtS, LeS,
+    // `b` if `a` is not zero, otherwise `c`
+    Select,
+
+    // Read `w` bits at the address `a`
+    Load,
+
+    // Scalar floating point on 32 or 64 bits. The low byte of `imm` selects how
+    // results that are no number look (see fp.rs). `FMa` computes a * b + c.
+    FAdd, FSub, FMul, FDiv, FSqrt, FMa,
+    // Comparisons are false for operands that are no number. Bit 0 of `imm`
+    // raises the invalid flag for every such operand, not just signaling ones.
+    FEq, FLt, FLe, FUnordered,
+    // Convert a number of `w` bits to the other width
+    FConvert,
+    // Convert a signed integer of `w` bits to a number of `imm` bits
+    FFromInt,
+    // Convert a number of `w` bits to a signed integer (see fp::to_int)
+    FToInt,
+
+    // Packed operations on the elements of `w` bits in one 64-bit half of a
+    // vector register
+    PAdd, PSub, PMul, PEq, PGtS, PMinU, PMaxU, PMinS, PMaxS,
+    // Shift each element by `imm` bits, which lies below `w`
+    PShl, PShr, PSar,
+    // Gather the top bit of each element
+    PMask,
+    // Interleave the elements in the lower or the upper halves of `a` and `b`
+    PZipLow, PZipHigh,
+    // Pairs of 32-bit numbers
+    PFAdd, PFSub, PFMul, PFDiv,
+
+    // Call the function at host address `imm` with `a`, `b` and `c`. It has no
+    // effect besides its result and the floating-point flags.
+    Call,
+
+    // The guest instruction at address `imm` starts here
+    Insn,
+    // Write `a` to the register slot `imm`
+    Set,
+    // Write the low `w` bits of `b` to the address `a`
+    Store,
+    // The stack pointer moves from `b` down to `a`
+    Forget,
+    // Run helper number `imm` of this block
+    Helper,
+    // Conditional branch of the guest: continue at `imm` if `a` is not zero. The
+    // other way leads `c` bytes past the branch.
+    Branch,
+    // Leave for `imm` if `a` is not zero, without a report to the coverage map
+    Leave,
+    // Stop with `Stop` number `imm` if `a` is not zero. `b` is its operand.
+    Trap,
+
+    // The last operation is one of these: continue at address `imm` in decoder
+    // mode `c`, continue at address `a`, or stop with `Stop` number `imm`
+    Jump, JumpTo, Exit,
+}
+
+impl Code {
+    // Operations that exist for their effect
+    pub fn has_effect(self) -> bool { self as u8 >= Code::Insn as u8 }
+    pub fn ends_block(self) -> bool { self as u8 >= Code::Jump as u8 }
+    pub fn is_packed(self) -> bool { (Code::PAdd as u8..=Code::PFDiv as u8).contains(&(self as u8)) }
+    // Whether this operation may leave the block before its end
+    pub fn may_exit(self) -> bool {
+        matches!(self, Code::Load | Code::Store | Code::Helper | Code::Branch | Code::Leave | Code::Trap)
+    }
+}
+
+// Reasons to leave generated code
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u64)]
+pub enum Stop {
+    Syscall,
+    Breakpoint,
+    // The operand is the instruction
+    Illegal,
+    // Integer division by zero, or with a result out of range
+    Divide,
+    // The operand is the address
+    Misaligned,
+    // An allocation function starts here
+    HeapCall,
+    // The instruction cannot be read
+    Fetch,
+}
+
+impl Stop {
+    pub fn from(number: u64) -> Self {
+        [
+            Stop::Syscall, Stop::Breakpoint, Stop::Illegal, Stop::Divide, Stop::Misaligned, Stop::HeapCall, Stop::Fetch,
+        ][number as usize]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Op {
+    pub code: Code,
+    pub w: u8,
+    pub a: Val,
+    pub b: Val,
+    pub c: Val,
+    pub imm: u64,
+}
+
+pub type Function = extern "C" fn(u64, u64, u64) -> u64;
+
+pub type HelperFn = fn(&mut Emulator, [u64; 3]) -> Result<(), EmuExit>;
+
+// An instruction that a Rust function performs on the registers
+#[derive(Clone)]
+pub struct Helper {
+    pub run: HelperFn,
+    pub args: [u64; 3],
+    // Slots that the function reads and writes
+    pub reads: u128,
+    pub writes: u128,
+    // Slots that it reads to form addresses, which must hold defined bits
+    pub addresses: u128,
+    // The function follows undefined bits itself
+    pub exact: bool,
+}
+
+// Set of slots, such as the pair of one floating-point register
+pub fn slots(list: &[usize]) -> u128 {
+    list.iter().fold(0, |acc, &slot| acc | 1 << slot)
+}
+
+pub struct Block {
+    pub pc: u64,
+    pub mode: u64,
+    pub ops: Vec<Op>,
+    pub helpers: Vec<Helper>,
+    // Number of guest instructions
+    pub insns: u32,
+}
+
+pub const fn mask(w: u8) -> u64 {
+    if w >= 64 { !0 } else { (1 << w) - 1 }
+}
+
+pub fn sext(val: u64, w: u8) -> u64 {
+    let shift = 64 - w as u32;
+    ((val << shift) as i64 >> shift) as u64
+}
+
+// Apply a function to every element of `w` bits
+fn each(a: u64, b: u64, w: u8, f: impl Fn(u64, u64) -> u64) -> u64 {
+    (0..64).step_by(w as usize).fold(0, |acc, at| {
+        acc | (f(a >> at & mask(w), b >> at & mask(w)) & mask(w)) << at
+    })
+}
+
+// Compute an integer or packed integer operation
+#[inline]
+pub fn eval(op: &Op, a: u64, b: u64, c: u64) -> u64 {
+    let w = op.w;
+    let m = mask(w);
+    let signed = |v: u64| sext(v, w) as i64;
+    let flag = |v: bool| if v { m } else { 0 };
+    match op.code {
+        Code::Const => op.imm,
+        Code::Add => a.wrapping_add(b) & m,
+        Code::Sub => a.wrapping_sub(b) & m,
+        Code::Mul => a.wrapping_mul(b) & m,
+        Code::MulHU => ((a as u128 * b as u128) >> w) as u64 & m,
+        Code::MulHS => ((signed(a) as i128 * signed(b) as i128) >> w) as u64 & m,
+        Code::DivU => a.checked_div(b).unwrap_or(m),
+        Code::RemU => a.checked_rem(b).unwrap_or(a),
+        Code::DivS => if b == 0 { m } else { signed(a).wrapping_div(signed(b)) as u64 & m },
+        Code::RemS => if b == 0 { a } else { signed(a).wrapping_rem(signed(b)) as u64 & m },
+        Code::And => a & b,
+        Code::Or => a | b,
+        Code::Xor => a ^ b,
+        Code::Shl => a << (b & (w as u64 - 1)) & m,
+        Code::Shr => a >> (b & (w as u64 - 1)),
+        Code::Sar => (signed(a) >> (b & (w as u64 - 1))) as u64 & m,
+        Code::Ror => {
+            let n = (b & (w as u64 - 1)) as u32;
+            if n == 0 { a } else { (a >> n | a << (w as u32 - n)) & m }
+        }
+        Code::Clz => (a.leading_zeros() - (64 - w as u32)) as u64,
+        Code::Ctz => a.trailing_zeros().min(w as u32) as u64,
+        Code::Popcnt => a.count_ones() as u64,
+        Code::Bswap => a.swap_bytes() >> (64 - w as u32),
+        Code::Zext => a & m,
+        Code::Sext => sext(a, w) & mask(op.imm as u8),
+        Code::Eq => (a == b) as u64,
+        Code::Ne => (a != b) as u64,
+        Code::LtU => (a < b) as u64,
+        Code::LeU => (a <= b) as u64,
+        Code::LtS => (signed(a) < signed(b)) as u64,
+        Code::LeS => (signed(a) <= signed(b)) as u64,
+        Code::Select => if a != 0 { b } else { c },
+        Code::PAdd => each(a, b, w, |a, b| a.wrapping_add(b)),
+        Code::PSub => each(a, b, w, |a, b| a.wrapping_sub(b)),
+        Code::PMul => each(a, b, w, |a, b| a.wrapping_mul(b)),
+        Code::PEq => each(a, b, w, |a, b| flag(a == b)),
+        Code::PGtS => each(a, b, w, |a, b| flag(signed(a) > signed(b))),
+        Code::PMinU => each(a, b, w, |a, b| a.min(b)),
+        Code::PMaxU => each(a, b, w, |a, b| a.max(b)),
+        Code::PMinS => each(a, b, w, |a, b| signed(a).min(signed(b)) as u64),
+        Code::PMaxS => each(a, b, w, |a, b| signed(a).max(signed(b)) as u64),
+        Code::PShl => each(a, 0, w, |a, _| a << op.imm),
+        Code::PShr => each(a, 0, w, |a, _| a >> op.imm),
+        Code::PSar => each(a, 0, w, |a, _| (signed(a) >> op.imm) as u64),
+        Code::PMask => (0..64 / w as u64).fold(0, |acc, i| acc | (a >> ((i + 1) * w as u64 - 1) & 1) << i),
+        Code::PZipLow | Code::PZipHigh => {
+            let from = if op.code == Code::PZipHigh { 32 } else { 0 };
+            (0..32 / w as u64).fold(0, |acc, i| {
+                let element = |v: u64| v >> (from + i * w as u64) & m;
+                acc | (element(a) | element(b) << w) << (2 * i * w as u64)
+            })
+        }
+        _ => unreachable!("{:?} is no integer operation", op.code),
+    }
+}
+
+// Whether `eval` handles an operation
+pub fn is_integer(code: Code) -> bool {
+    use Code::*;
+    !code.has_effect() && !matches!(
+        code,
+        Get | Load | FAdd | FSub | FMul | FDiv | FSqrt | FMa | FEq | FLt | FLe | FUnordered | FConvert | FFromInt
+            | FToInt | PFAdd | PFSub | PFMul | PFDiv | Call
+    )
+}
+
+// Decoder mode of a jump that keeps whatever the mode slot holds
+pub const KEEP_MODE: u64 = u32::MAX as u64;
+
+// Limits for the size of a block
+pub const MAX_INSNS: u32 = 64;
+pub const MAX_OPS: usize = 1500;
+
+// Collects the operations of one block
+pub struct Builder {
+    pub ops: Vec<Op>,
+    pub helpers: Vec<Helper>,
+    // Last known value of each slot
+    known: [Option<Val>; SLOTS],
+    // Writes of the current instruction
+    pending: Vec<(usize, Val)>,
+    constants: Vec<Val>,
+    pub insns: u32,
+    // Width of the general registers
+    pub word: u8,
+    // Address of the current instruction
+    pub pc: u64,
+    pub done: bool,
+}
+
+impl Builder {
+    pub fn new(word: u8) -> Self {
+        Self {
+            ops: Vec::with_capacity(256), helpers: Vec::new(), known: [None; SLOTS], pending: Vec::new(),
+            constants: Vec::new(), insns: 0, word, pc: 0, done: false,
+        }
+    }
+
+    pub fn begin(&mut self, pc: u64) {
+        self.flush();
+        self.pc = pc;
+        self.insns += 1;
+        self.push(Code::Insn, 64, 0, 0, 0, pc);
+    }
+
+    pub fn finish(mut self, pc: u64, mode: u64) -> Block {
+        self.flush();
+        debug_assert!(self.ops.last().is_some_and(|op| op.code.ends_block()));
+        Block { pc, mode, ops: self.ops, helpers: self.helpers, insns: self.insns }
+    }
+
+    pub fn push(&mut self, code: Code, w: u8, a: Val, b: Val, c: Val, imm: u64) -> Val {
+        self.ops.push(Op { code, w, a, b, c, imm });
+        self.ops.len() as Val - 1
+    }
+
+    // Emit the register writes of the current instruction
+    pub fn flush(&mut self) {
+        for (slot, val) in std::mem::take(&mut self.pending) { self.push(Code::Set, 64, val, 0, 0, slot as u64); }
+    }
+
+    pub fn constant(&self, val: Val) -> Option<u64> {
+        let op = &self.ops[val as usize];
+        (op.code == Code::Const).then_some(op.imm)
+    }
+
+    pub fn c(&mut self, val: u64) -> Val {
+        let found = self.constants.iter().rev().take(32).find(|&&c| self.ops[c as usize].imm == val);
+        if let Some(&found) = found { return found; }
+        let new = self.push(Code::Const, 64, 0, 0, 0, val);
+        self.constants.push(new);
+        new
+    }
+
+    pub fn get(&mut self, slot: usize) -> Val {
+        if let Some(val) = self.known[slot] { return val; }
+        let val = self.push(Code::Get, 64, 0, 0, 0, slot as u64);
+        self.known[slot] = Some(val);
+        val
+    }
+
+    pub fn set(&mut self, slot: usize, val: Val) {
+        if self.known[slot] == Some(val) && self.pending.iter().all(|&(at, _)| at != slot) { return; }
+        self.known[slot] = Some(val);
+        match self.pending.iter_mut().find(|(at, _)| *at == slot) {
+            Some((_, old)) => *old = val,
+            None => self.pending.push((slot, val)),
+        }
+    }
+
+    pub fn set_c(&mut self, slot: usize, val: u64) {
+        let val = self.c(val);
+        self.set(slot, val);
+    }
+
+    // Forget what the slots in `changed` hold
+    fn invalidate(&mut self, changed: u128) {
+        for (slot, known) in self.known.iter_mut().enumerate() {
+            if changed >> slot & 1 != 0 { *known = None; }
+        }
+    }
+
+    // Add an integer operation, or its result if that is known already
+    fn op(&mut self, code: Code, w: u8, a: Val, b: Val, c: Val, imm: u64) -> Val {
+        let values = [a, b, c].map(|v| self.constant(v));
+        let op = Op { code, w, a, b, c, imm };
+        if let [Some(a), Some(b), Some(c)] = values {
+            let val = eval(&op, a, b, c);
+            return self.c(val);
+        }
+        let m = mask(w);
+        match (code, values[0], values[1]) {
+            (Code::Add, Some(0), _) if w == 64 => return b,
+            (Code::Add | Code::Sub, _, Some(0)) if w == 64 => return a,
+            (Code::Or | Code::Xor, _, Some(0)) | (Code::Shl | Code::Shr | Code::Sar | Code::Ror, _, Some(0)) => return a,
+            (Code::Or | Code::Xor, Some(0), _) => return b,
+            (Code::And, _, Some(0)) | (Code::And, Some(0), _) => return self.c(0),
+            (Code::And, _, Some(val)) if val == m && w == 64 => return a,
+            (Code::And | Code::Or, ..) if a == b => return a,
+            (Code::Xor, ..) if a == b => return self.c(0),
+            (Code::Select, Some(cond), _) => return if cond != 0 { b } else { c },
+            (Code::Select, ..) if b == c => return b,
+            (Code::PShl | Code::PShr | Code::PSar, ..) if imm == 0 => return a,
+            // An extension of a value that already has the right form
+            (Code::Zext, ..) if self.width(a) <= w => return a,
+            (Code::Sext, ..) if self.width(a) < w => return a,
+            _ => {}
+        }
+        // Constants go to the right
+        if matches!(code, Code::Add | Code::Mul | Code::And | Code::Or | Code::Xor | Code::Eq | Code::Ne)
+            && values[0].is_some()
+        {
+            return self.push(code, w, b, a, c, imm);
+        }
+        // Fold chains of additions, which address computations produce
+        if let (Code::Add | Code::Sub, Some(second)) = (code, values[1]) {
+            let inner = self.ops[a as usize];
+            let second = if code == Code::Sub { second.wrapping_neg() } else { second };
+            if inner.code == Code::Add && inner.w == w {
+                if let Some(first) = self.constant(inner.b) {
+                    let sum = self.c(first.wrapping_add(second) & m);
+                    if self.constant(sum) == Some(0) && w == 64 { return inner.a; }
+                    return self.push(Code::Add, w, inner.a, sum, 0, 0);
+                }
+            }
+            let second = self.c(second & m);
+            return self.push(Code::Add, w, a, second, 0, 0);
+        }
+        self.push(code, w, a, b, c, imm)
+    }
+
+    // Number of low bits that may be set in a value
+    fn width(&self, val: Val) -> u8 {
+        let op = &self.ops[val as usize];
+        match op.code {
+            Code::Const => 64 - op.imm.leading_zeros() as u8,
+            Code::Get => if op.imm < 32 { self.word } else { 64 },
+            Code::Sext => op.imm as u8,
+            Code::Eq | Code::Ne | Code::LtU | Code::LeU | Code::LtS | Code::LeS => 1,
+            Code::FEq | Code::FLt | Code::FLe | Code::FUnordered => 1,
+            Code::And => self.width(op.a).min(self.width(op.b)),
+            Code::Or | Code::Xor => self.width(op.a).max(self.width(op.b)),
+            Code::Select => self.width(op.b).max(self.width(op.c)),
+            Code::Clz | Code::Ctz | Code::Popcnt => 7,
+            Code::PMask => 64 / op.w,
+            Code::FConvert => 96 - op.w,
+            Code::FFromInt | Code::FToInt => op.imm as u8,
+            Code::Call => 64,
+            code if code.is_packed() => 64,
+            _ => op.w,
+        }
+    }
+
+    pub fn add(&mut self, w: u8, a: Val, b: Val) -> Val { self.op(Code::Add, w, a, b, b, 0) }
+    pub fn sub(&mut self, w: u8, a: Val, b: Val) -> Val { self.op(Code::Sub, w, a, b, b, 0) }
+    pub fn add_c(&mut self, w: u8, a: Val, b: u64) -> Val {
+        let b = self.c(b & mask(w));
+        self.add(w, a, b)
+    }
+    // Any two-operand integer operation
+    pub fn alu(&mut self, code: Code, w: u8, a: Val, b: Val) -> Val { self.op(code, w, a, b, b, 0) }
+    pub fn alu_c(&mut self, code: Code, w: u8, a: Val, b: u64) -> Val {
+        let b = self.c(b);
+        self.op(code, w, a, b, b, 0)
+    }
+    pub fn and(&mut self, a: Val, b: Val) -> Val { self.op(Code::And, 64, a, b, b, 0) }
+    pub fn and_c(&mut self, a: Val, b: u64) -> Val { self.alu_c(Code::And, 64, a, b) }
+    pub fn or(&mut self, a: Val, b: Val) -> Val { self.op(Code::Or, 64, a, b, b, 0) }
+    pub fn xor(&mut self, a: Val, b: Val) -> Val { self.op(Code::Xor, 64, a, b, b, 0) }
+    pub fn not(&mut self, w: u8, a: Val) -> Val { self.alu_c(Code::Xor, w, a, mask(w)) }
+    // Turn a truth value around
+    pub fn flip(&mut self, a: Val) -> Val { self.alu_c(Code::Xor, 64, a, 1) }
+    pub fn shl(&mut self, w: u8, a: Val, n: u64) -> Val { self.alu_c(Code::Shl, w, a, n) }
+    pub fn shr(&mut self, w: u8, a: Val, n: u64) -> Val { self.alu_c(Code::Shr, w, a, n) }
+    pub fn un(&mut self, code: Code, w: u8, a: Val) -> Val { self.op(code, w, a, a, a, 0) }
+    pub fn zext(&mut self, w: u8, a: Val) -> Val { self.op(Code::Zext, w, a, a, a, 0) }
+    pub fn sext(&mut self, from: u8, to: u8, a: Val) -> Val {
+        if from >= to { return self.zext(to, a); }
+        self.op(Code::Sext, from, a, a, a, to as u64)
+    }
+    pub fn select(&mut self, cond: Val, a: Val, b: Val) -> Val { self.op(Code::Select, 64, cond, a, b, 0) }
+    pub fn packed(&mut self, code: Code, w: u8, a: Val, b: Val, imm: u64) -> Val { self.op(code, w, a, b, b, imm) }
+
+    // Bits `low..low + count` of a value
+    pub fn bits(&mut self, a: Val, low: u64, count: u8) -> Val {
+        let shifted = self.shr(64, a, low);
+        self.and_c(shifted, mask(count))
+    }
+
+    pub fn fp(&mut self, code: Code, w: u8, a: Val, b: Val, c: Val, imm: u64) -> Val {
+        self.push(code, w, a, b, c, imm)
+    }
+
+    pub fn call(&mut self, function: Function, a: Val, b: Val, c: Val) -> Val {
+        self.push(Code::Call, 64, a, b, c, function as usize as u64)
+    }
+
+    pub fn load(&mut self, w: u8, addr: Val) -> Val { self.push(Code::Load, w, addr, 0, 0, 0) }
+    pub fn store(&mut self, w: u8, addr: Val, val: Val) { self.push(Code::Store, w, addr, val, 0, 0); }
+
+    // Run a helper. It sees the registers as this instruction left them so far.
+    pub fn helper(&mut self, helper: Helper) {
+        self.flush();
+        self.invalidate(helper.writes);
+        self.helpers.push(helper);
+        self.push(Code::Helper, 64, 0, 0, 0, self.helpers.len() as u64 - 1);
+    }
+
+    pub fn branch(&mut self, cond: Val, target: u64, next: u64) {
+        self.flush();
+        self.push(Code::Branch, 64, cond, 0, next.wrapping_sub(self.pc) as u32, target);
+    }
+
+    pub fn leave(&mut self, cond: Val, target: u64) {
+        self.flush();
+        self.push(Code::Leave, 64, cond, 0, 0, target);
+    }
+
+    pub fn trap(&mut self, cond: Val, stop: Stop, operand: Val) {
+        if self.constant(cond) == Some(0) { return; }
+        self.push(Code::Trap, 64, cond, operand, 0, stop as u64);
+    }
+
+    pub fn jump(&mut self, target: u64, mode: u64) {
+        self.flush();
+        self.push(Code::Jump, 64, 0, 0, mode as u32, target);
+        self.done = true;
+    }
+
+    pub fn jump_to(&mut self, target: Val) {
+        self.flush();
+        self.push(Code::JumpTo, 64, target, 0, 0, 0);
+        self.done = true;
+    }
+
+    pub fn stop(&mut self, stop: Stop, operand: u64) {
+        let operand = self.c(operand);
+        self.flush();
+        self.push(Code::Exit, 64, 0, operand, 0, stop as u64);
+        self.done = true;
+    }
+}

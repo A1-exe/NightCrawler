@@ -1,6 +1,9 @@
-
 use nightcrawler::Prim;
 use std::collections::HashMap;
+use std::ops::Range;
+use std::sync::Arc;
+
+use crate::host::Pages;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(transparent)]
@@ -27,49 +30,6 @@ pub enum PermBit {
 #[repr(transparent)]
 pub struct VirtAddr(pub usize);
 
-
-// Differential restoration:
-// - Blocks refer to contiguous memory regions
-// - The dirty bitmap tracks changes to any byte in a block
-// - The entire block is restored if any byte is dirtied
-/*
- Visual Explanation/Example:
- Memory Layout:
-+-------------------+-------------------+-------------------+
-|     Block 0       |     Block 1       |     Block 2       | ... 
-+-------------------+-------------------+-------------------+
-^                   ^                   ^
-|                   |                   |
-addr.0         addr.0+DIRTY_BLOCK_SIZE  addr.0+2*DIRTY_BLOCK_SIZE
-
-Dirty Bitmap (Each bit represents a block):
-+---------------------------------------------------------------+
-| idx=0: 0010 0110 ...  0000 | idx=1: 0010 0000 ...  0000 | ...
-+---------------------------------------------------------------+
-         ^                 ^
-         |                 |
-        bit=63            bit=0
-
-Scenario:
-- Suppose `addr.0` points somewhere in the middle of Block 0 and the buffer spans into Block 1.
-- `block_start` will be 0 and `block_end` will be 1.
-- If these blocks are not marked dirty, they will be added to the list and their bits set in the bitmap.
-
-Details:
-- Calculating bitmap idx: `block / 64`
--- Each bitmap idx represents 64 blocks.
-- Calculating bitmap bit: `block % 64`
--- Each bit represents a block. 
-
-Notes:
-- Instead of tracking individual bytes, we track blocks.
-- This is because it is more space efficient than tracking individual bytes.
-*/
-
-// Repeated accesses to large contiguous memory regions perform better with larger block sizes.
-// Smaller and sporadic accesses perform better with smaller block sizes.
-// Size in bytes
-const DIRTY_BLOCK_SIZE: usize = 0x80;
 
 // How strictly to treat reads of uninitialized (ReadAfterWrite) memory.
 //
@@ -117,63 +77,28 @@ struct Shadow {
 // Limit for the shadow table. Beyond it, stores forget which bits they defined.
 const MAX_SHADOWS: usize = 1 << 20;
 
-// Granularity of `UninitMode::Word`. This must divide DIRTY_BLOCK_SIZE, so that
-// the extra bytes always share a dirty block with the store that opened them.
-const UNINIT_WORD: usize = 8;
-const _: () = assert!(DIRTY_BLOCK_SIZE % UNINIT_WORD == 0);
+// Guest memory interleaves the lanes of a group word by word. Word n of lane 0
+// comes first, then word n of lane 1, and so on:
+//
+//   guest address      0..8     0..8     0..8     0..8     8..16
+//   lane                0        1        2        3        0      ...
+//
+// One 256-bit load then fetches the same word of four lanes. A group with a
+// single lane stores its memory without gaps. Permissions use the same layout.
+pub const WORD: usize = 8;
+
+// Granularity of `UninitMode::Word`
+const UNINIT_WORD: usize = WORD;
+
+// A reset restores whole blocks of this size. Larger blocks suit long
+// contiguous writes, smaller ones suit sporadic writes.
+pub const DIRTY_BLOCK_SIZE: usize = 0x80;
+const _: () = assert!(DIRTY_BLOCK_SIZE % WORD == 0);
 
 pub const PAGE_SIZE: usize = 0x1000;
 
 pub const fn page_align(addr: usize) -> usize {
     (addr + PAGE_SIZE - 1) & !(PAGE_SIZE - 1)
-}
-
-// Track changes in memory state
-pub struct DirtyState {
-    // Track the indexes of blocks that have been dirtied
-    pub blocks: Vec<usize>,
-
-    // Track which blocks have been dirtied
-    // This makes it easier to search and check if a block has been dirtied
-    // The alternative is to iterate through the dirty vector, 
-    //   which is inefficient for large address spaces that may dirty many blocks
-    //   or for frequent dirty checks such as when address is dirtied multiple times.
-    bitmap: Vec<u64>,
-}
-
-impl DirtyState {
-    // Create new dirty state
-    pub fn new(size: usize) -> Self {
-        Self {
-            blocks: Vec::with_capacity(size / DIRTY_BLOCK_SIZE + 1),
-            bitmap: vec![0u64; size / DIRTY_BLOCK_SIZE / 64 + 1],
-        }
-    }
-
-    // Mark an address as dirty
-    pub fn mark(&mut self, addr: VirtAddr, len: Option<usize>) -> Result<(), MmuError> {
-        let len: usize = len.unwrap_or(1);
-        if len == 0 {
-            return Ok(());
-        }
-        let block_start = addr.0 / DIRTY_BLOCK_SIZE;
-        let block_end = addr.0.checked_add(len - 1).ok_or(MmuError::AddressOverflow(addr, len))? / DIRTY_BLOCK_SIZE;
-
-        for block in block_start..=block_end {
-            let idx = block / 64;
-            let bit = block % 64;
-
-            // Ignore if block is already dirty
-            if self.bitmap[idx] & (1 << bit) != 0 {
-                continue;
-            }
-
-            self.blocks.push(block);
-            self.bitmap[idx] |= 1 << bit;
-        }
-
-        Ok(())
-    }
 }
 
 #[derive(Debug)]
@@ -187,21 +112,71 @@ pub enum MmuError {
     OutOfMemory(String),
 }
 
-// An isolated memory management unit
+// Host memory behind a group of lanes: the contents, then one word per dirty
+// block, then the permissions. All three interleave the lanes word by word.
+struct Storage {
+    pages: Pages,
+    size: usize,
+    lanes: usize,
+}
+
+impl Storage {
+    fn new(size: usize, lanes: usize) -> Self {
+        assert!(lanes.is_power_of_two());
+        let map = Self::dirty_size(size, lanes);
+        // The spare page lets generated code load a whole vector at the very end
+        Self { pages: Pages::new(2 * size * lanes + map + PAGE_SIZE), size, lanes }
+    }
+
+    fn dirty_size(size: usize, lanes: usize) -> usize {
+        (size / DIRTY_BLOCK_SIZE * WORD * lanes).next_multiple_of(64)
+    }
+}
+
+// Where the host keeps a lane. Generated code needs these addresses.
+#[derive(Clone, Copy, Debug)]
+pub struct Layout {
+    pub contents: *mut u8,
+    pub permissions: *mut u8,
+    // Distance from the dirty words back from `permissions`
+    pub dirty: usize,
+    pub size: usize,
+    pub lanes: usize,
+}
+
+// Splits a guest range into the pieces that lie next to each other in the host
+struct Pieces {
+    at: usize,
+    end: usize,
+    whole: bool,
+}
+
+impl Iterator for Pieces {
+    type Item = Range<usize>;
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<Range<usize>> {
+        if self.at >= self.end { return None; }
+        let start = self.at;
+        self.at = if self.whole { self.end } else { self.end.min((start & !(WORD - 1)) + WORD) };
+        Some(start..self.at)
+    }
+}
+
+// The address space of one lane
 pub struct Mmu {
-    // Block of memory allocated for this address space
-    // Offset 0 is address 0 in the guest address space
-    memory: Vec<u8>,
+    store: Arc<Storage>,
+    pub lane: usize,
 
-    // Hold byte-level permissions
-    permissions: Vec<Perm>,
-
-    // Track dirty blocks for differential restoration
-    // See explanation above.
-    pub dirty: DirtyState,
+    // Blocks that this lane changed since the fork or the last reset
+    dirty: Vec<u32>,
+    // Blocks that were already in use at the fork
+    inherited: Arc<Vec<u32>>,
 
     // Base address of the next allocation
     pub alloc_base: VirtAddr,
+    // End of the addresses that `reserve` may hand out
+    pub alloc_end: usize,
 
     // Active allocations
     allocations: HashMap<VirtAddr, usize>,
@@ -213,7 +188,7 @@ pub struct Mmu {
     allocation_log: Vec<(VirtAddr, Option<usize>)>,
 
     // Region that the heap allocates from first
-    arena: std::ops::Range<usize>,
+    arena: Range<usize>,
 
     // Freed allocations with their capacity, oldest first. The heap reuses them
     // only after it runs out of fresh memory, which keeps stale pointers
@@ -229,6 +204,27 @@ pub struct Mmu {
 
     // Policy for uninitialized memory
     uninit: UninitMode,
+
+    // Ranges that are or were executable, and a number that identifies their
+    // contents. Two lanes with equal numbers run the same code.
+    code: Vec<Range<usize>>,
+    pub code_version: u64,
+}
+
+// SAFETY (for every raw access below): the pointers lead into `store`, and each
+// lane touches only its own words.
+
+// Combine a number with the numbers before it
+pub fn mix(state: u64, val: u64) -> u64 {
+    (state.rotate_left(5) ^ val).wrapping_mul(0x517C_C1B7_2722_0A95)
+}
+
+fn hash_bytes(data: &[u8]) -> u64 {
+    data.chunks(8).fold(data.len() as u64, |acc, chunk| {
+        let mut word = [0; 8];
+        word[..chunk.len()].copy_from_slice(chunk);
+        mix(acc, u64::from_le_bytes(word))
+    })
 }
 
 impl Mmu {
@@ -238,10 +234,12 @@ impl Mmu {
         let size = size.next_multiple_of(DIRTY_BLOCK_SIZE);
         Self {
             uninit,
-            memory:      vec![0u8; size],
-            permissions: vec![Perm(PermBit::Unknown as u8); size],
-            dirty:       DirtyState::new(size),
+            store:       Arc::new(Storage::new(size, 1)),
+            lane:        0,
+            dirty:       Vec::new(),
+            inherited:   Arc::new(Vec::new()),
             alloc_base:  VirtAddr(0x10000),
+            alloc_end:   size,
             allocations: HashMap::new(),
             unmapped:    Vec::new(),
             allocation_log: Vec::new(),
@@ -250,56 +248,81 @@ impl Mmu {
             reused:      false,
             shadows:     HashMap::new(),
             shadows_changed: false,
+            code:        Vec::new(),
+            code_version: 0,
         }
     }
 
     // Fork from the existing MMU
     pub fn fork(&self) -> Self {
-        let size = self.memory.len();
+        self.fork_lanes(1).pop().unwrap()
+    }
 
-        Mmu {
-            memory: self.memory.clone(),
-            permissions: self.permissions.clone(),
-            dirty: DirtyState::new(size),
-            alloc_base: self.alloc_base,
-            allocations: self.allocations.clone(),
-            unmapped: self.unmapped.clone(),
-            allocation_log: Vec::new(),
-            arena: self.arena.clone(),
-            quarantine: self.quarantine.clone(),
-            reused: false,
-            shadows: self.shadows.clone(),
-            shadows_changed: false,
-            uninit: self.uninit,
-        }
+    // Create a group of `count` lanes that all start as copies of this MMU
+    pub fn fork_lanes(&self, count: usize) -> Vec<Self> {
+        let store = Arc::new(Storage::new(self.len(), count));
+        let mut blocks: Vec<u32> = self.inherited.iter().chain(&self.dirty).copied().collect();
+        blocks.sort_unstable();
+        blocks.dedup();
+        let blocks = Arc::new(blocks);
+        (0..count).map(|lane| {
+            let mut fork = Mmu {
+                store: store.clone(),
+                lane,
+                dirty: Vec::new(),
+                inherited: blocks.clone(),
+                alloc_base: self.alloc_base,
+                alloc_end: self.alloc_end,
+                allocations: self.allocations.clone(),
+                unmapped: self.unmapped.clone(),
+                allocation_log: Vec::new(),
+                arena: self.arena.clone(),
+                quarantine: self.quarantine.clone(),
+                reused: false,
+                shadows: self.shadows.clone(),
+                shadows_changed: false,
+                uninit: self.uninit,
+                code: self.code.clone(),
+                code_version: self.code_version,
+            };
+            // Untouched blocks hold zeros on both sides
+            for &block in blocks.iter() { fork.copy_block(self, block as usize); }
+            fork
+        }).collect()
+    }
+
+    // Copy the contents and permissions of one block from another address space
+    fn copy_block(&mut self, other: &Mmu, block: usize) {
+        let start = block * DIRTY_BLOCK_SIZE;
+        let (into, from) = (self.layout(), other.layout());
+        let copy = |target: *mut u8, source: *const u8| unsafe {
+            if into.lanes == 1 && from.lanes == 1 {
+                core::ptr::copy_nonoverlapping(source.add(start), target.add(start), DIRTY_BLOCK_SIZE);
+                return;
+            }
+            let target = target.add(start * into.lanes) as *mut u64;
+            let source = source.add(start * from.lanes) as *const u64;
+            for i in 0..DIRTY_BLOCK_SIZE / WORD {
+                *target.add(i * into.lanes) = *source.add(i * from.lanes);
+            }
+        };
+        copy(self.contents(), other.contents());
+        copy(self.permissions(), other.permissions());
     }
 
     // Reset the address space to the state of another address space
     pub fn reset(&mut self, other: &Mmu) {
-        for &block in &self.dirty.blocks {
-            // Addr for block is block * DIRTY_BLOCK_SIZE
-            let start = block * DIRTY_BLOCK_SIZE;
-            let end = (block + 1) * DIRTY_BLOCK_SIZE;
-            
-            // Clear bitmap entry using idx
-            // We ignore the bit because all blocks should be tracked
-            //   and it's atleast a u64 write each time anyways
-            let idx = block / 64;
-            self.dirty.bitmap[idx] = 0;
-            
-            // Restore memory
-            self.memory[start..end].copy_from_slice(&other.memory[start..end]);
-            
-            // Restore permissions
-            self.permissions[start..end].copy_from_slice(&other.permissions[start..end]);
+        let dirty = std::mem::take(&mut self.dirty);
+        for &block in &dirty {
+            self.copy_block(other, block as usize);
+            *self.dirty_word(block as usize) = 0;
         }
-        
-        // Clear dirty blocks
-        self.dirty.blocks.clear();
-        
+        self.dirty = dirty;
+        self.dirty.clear();
+
         // Restore allocation base
         self.alloc_base = other.alloc_base;
-        
+
         // Undo the changes to the allocations, latest first
         for (base, previous) in self.allocation_log.drain(..).rev() {
             match previous {
@@ -319,11 +342,129 @@ impl Mmu {
             self.shadows.clone_from(&other.shadows);
             self.shadows_changed = false;
         }
+        if self.code_version != other.code_version {
+            self.code.clone_from(&other.code);
+            self.code_version = other.code_version;
+        }
+    }
+
+    pub fn layout(&self) -> Layout {
+        let (size, lanes) = (self.store.size, self.store.lanes);
+        Layout {
+            contents: self.contents(), permissions: self.permissions(),
+            dirty: Storage::dirty_size(size, lanes), size, lanes,
+        }
+    }
+
+    fn contents(&self) -> *mut u8 {
+        unsafe { self.store.pages.base.add(self.lane * WORD) }
+    }
+
+    fn permissions(&self) -> *mut u8 {
+        let (size, lanes) = (self.store.size, self.store.lanes);
+        unsafe { self.contents().add(size * lanes + Storage::dirty_size(size, lanes)) }
+    }
+
+    // Nonzero if this lane changed the block
+    fn dirty_word(&mut self, block: usize) -> &mut u64 {
+        let (size, lanes) = (self.store.size, self.store.lanes);
+        unsafe { &mut *(self.contents().add((size + block * WORD) * lanes) as *mut u64) }
+    }
+
+    // Distance of a guest byte from the start of its lane
+    #[inline(always)]
+    fn offset(&self, addr: usize) -> usize {
+        match self.store.lanes {
+            1 => addr,
+            lanes => (addr & !(WORD - 1)) * lanes + addr % WORD,
+        }
+    }
+
+    #[inline(always)]
+    fn pieces(&self, range: Range<usize>) -> Pieces {
+        debug_assert!(range.end <= self.store.size);
+        Pieces { at: range.start, end: range.end, whole: self.store.lanes == 1 }
+    }
+
+    // Views of one piece. Callers pass ranges that they checked against the size
+    // of memory, and that `pieces` split.
+    #[inline(always)]
+    fn bytes(&self, piece: Range<usize>) -> &[u8] {
+        unsafe { core::slice::from_raw_parts(self.contents().add(self.offset(piece.start)), piece.len()) }
+    }
+
+    #[inline(always)]
+    fn bytes_mut(&mut self, piece: Range<usize>) -> &mut [u8] {
+        unsafe { core::slice::from_raw_parts_mut(self.contents().add(self.offset(piece.start)), piece.len()) }
+    }
+
+    #[inline(always)]
+    fn perms(&self, piece: Range<usize>) -> &[Perm] {
+        unsafe { core::slice::from_raw_parts(self.permissions().add(self.offset(piece.start)) as *const Perm, piece.len()) }
+    }
+
+    #[inline(always)]
+    fn perms_mut(&mut self, piece: Range<usize>) -> &mut [Perm] {
+        unsafe { core::slice::from_raw_parts_mut(self.permissions().add(self.offset(piece.start)) as *mut Perm, piece.len()) }
+    }
+
+    #[inline(always)]
+    fn perm(&self, at: usize) -> Perm {
+        self.perms(at..at + 1)[0]
+    }
+
+    // Copy from guest memory, whatever its permissions
+    #[inline(always)]
+    fn copy_out(&self, range: Range<usize>, buf: &mut [u8]) {
+        for piece in self.pieces(range.clone()) {
+            buf[piece.start - range.start..piece.end - range.start].copy_from_slice(self.bytes(piece));
+        }
+    }
+
+    #[inline(always)]
+    fn copy_in(&mut self, range: Range<usize>, buf: &[u8]) {
+        for piece in self.pieces(range.clone()) {
+            let part = &buf[piece.start - range.start..piece.end - range.start];
+            self.bytes_mut(piece).copy_from_slice(part);
+        }
+    }
+
+    // Change every permission in a range
+    fn update_perms(&mut self, range: Range<usize>, mut change: impl FnMut(&mut Perm)) {
+        for piece in self.pieces(range) { self.perms_mut(piece).iter_mut().for_each(&mut change); }
+    }
+
+    // Remember that a range changed, so that a reset restores it
+    #[inline(always)]
+    pub fn mark(&mut self, range: Range<usize>) {
+        if range.is_empty() { return; }
+        for block in range.start / DIRTY_BLOCK_SIZE..=(range.end - 1) / DIRTY_BLOCK_SIZE {
+            let state = self.dirty_word(block);
+            if *state == 0 {
+                *state = !0;
+                self.dirty.push(block as u32);
+            }
+        }
+    }
+
+    // Give the code a new version if the range overlaps it. `state` stands for
+    // the new contents.
+    fn note_code(&mut self, range: &Range<usize>, state: u64) {
+        if self.code.iter().any(|code| code.start < range.end && range.start < code.end) {
+            self.code_version = [range.start as u64, range.len() as u64, state].into_iter().fold(self.code_version, mix);
+        }
+    }
+
+    fn note_perms(&mut self, range: &Range<usize>, perm: Perm) {
+        if perm.0 & PermBit::Execute as u8 != 0 && !range.is_empty() && !self.code.contains(range) {
+            self.code.push(range.clone());
+        }
+        self.note_code(range, perm.0 as u64);
     }
 
     // Size of the address space
     pub fn len(&self) -> usize {
-        self.memory.len()
+        self.store.size
     }
 
     pub fn uninit(&self) -> UninitMode {
@@ -340,7 +481,7 @@ impl Mmu {
     pub fn reserve(&mut self, size: usize, align: usize) -> Result<VirtAddr, MmuError> {
         let base = self.alloc_base.0.next_multiple_of(align);
         let end = base.checked_add(size).ok_or(MmuError::AddressOverflow(VirtAddr(base), size))?;
-        if end > self.memory.len() {
+        if end > self.alloc_end {
             return Err(MmuError::OutOfMemory(format!("No room for {size:#x} bytes at {base:#x}")));
         }
         self.alloc_base = VirtAddr(end);
@@ -452,17 +593,21 @@ impl Mmu {
 
     // Whether this address lies in a freed allocation
     pub fn is_freed(&self, addr: VirtAddr) -> bool {
-        self.permissions.get(addr.0).is_some_and(|p| p.0 & PermBit::Freed as u8 != 0)
+        addr.0 < self.len() && self.perm(addr.0).0 & PermBit::Freed as u8 != 0
     }
 
     // Copy the contents of one allocation to another, together with the state of
     // every byte
     pub fn copy_allocation(&mut self, from: VirtAddr, to: VirtAddr, size: usize) -> Result<(), MmuError> {
         let (source, target) = (self.range(from, size, Perm(0))?, self.range(to, size, Perm(0))?);
-        self.memory.copy_within(source.clone(), target.start);
-        self.permissions.copy_within(source.clone(), target.start);
-        self.dirty.mark(to, Some(size))?;
         // Both addresses are multiples of 16, so whole words correspond
+        for piece in self.pieces(source.clone()) {
+            let into = piece.start - source.start + target.start..piece.end - source.start + target.start;
+            let (bytes, perms) = (self.bytes(piece.clone()).to_vec(), self.perms(piece).to_vec());
+            self.bytes_mut(into.clone()).copy_from_slice(&bytes);
+            self.perms_mut(into).copy_from_slice(&perms);
+        }
+        self.mark(target);
         if !self.shadows.is_empty() {
             for word in 0..size.div_ceil(UNINIT_WORD) {
                 if let Some(&shadow) = self.shadows.get(&(from.0 / UNINIT_WORD + word)) {
@@ -477,7 +622,7 @@ impl Mmu {
     // Byte range of an access, or the error for an access that leaves memory
     fn range(&self, addr: VirtAddr, size: usize, expected: Perm) -> Result<std::ops::Range<usize>, MmuError> {
         let end = addr.0.checked_add(size).ok_or(MmuError::AddressOverflow(addr, size))?;
-        if end > self.memory.len() {
+        if end > self.len() {
             return Err(MmuError::InvalidPerms(expected, addr, size, Perm(PermBit::Unknown as u8)));
         }
         Ok(addr.0..end)
@@ -487,12 +632,11 @@ impl Mmu {
     #[inline(always)]
     fn checked_range(&self, addr: VirtAddr, size: usize, expected: Perm) -> Result<std::ops::Range<usize>, MmuError> {
         let range = self.range(addr, size, expected)?;
-        let perms = &self.permissions[range.clone()];
-        let common = perms.iter().fold(0xFF, |acc, p| acc & p.0);
+        let common = self.pieces(range.clone()).flat_map(|piece| self.perms(piece)).fold(0xFF, |acc, p| acc & p.0);
         if common & expected.0 != expected.0 {
             // The common case needs no position, so find the byte only now
-            let offset = perms.iter().position(|p| p.0 & expected.0 != expected.0).unwrap();
-            return Err(MmuError::InvalidPerms(expected, VirtAddr(addr.0 + offset), size, perms[offset]));
+            let at = range.clone().find(|&at| self.perm(at).0 & expected.0 != expected.0).unwrap();
+            return Err(MmuError::InvalidPerms(expected, VirtAddr(at), size, self.perm(at)));
         }
         Ok(range)
     }
@@ -500,25 +644,37 @@ impl Mmu {
     // Set permissions for a region of memory
     pub fn set_perms(&mut self, addr: VirtAddr, size: usize, perm: Perm) -> Result<(), MmuError> {
         let range = self.range(addr, size, perm)?;
-        self.permissions[range].fill(perm);
+        self.update_perms(range.clone(), |p| *p = perm);
+        self.note_perms(&range, perm);
 
         // A reset must restore the permissions as well as the contents
-        self.dirty.mark(addr, Some(size))
+        self.mark(range);
+        Ok(())
     }
 
     // Make memory uninitialized again, from `end` down to `start` or to the
     // first byte that the guest cannot write
     pub fn forget(&mut self, start: usize, end: usize) {
-        if self.uninit == UninitMode::Off || end > self.permissions.len() || start >= end {
+        if self.uninit == UninitMode::Off || end > self.len() || start >= end {
             return;
         }
         let write = PermBit::Write as u8;
-        let region = &mut self.permissions[start..end];
-        let first = region.iter().rposition(|p| p.0 & write == 0).map_or(0, |at| at + 1);
-        for p in &mut region[first..] {
-            p.0 = (p.0 | PermBit::ReadAfterWrite as u8) & !(PermBit::Read as u8 | PermBit::Shadowed as u8);
+        let mut at = end;
+        while at > start {
+            let piece = match self.store.lanes {
+                1 => start..at,
+                _ => start.max((at - 1) & !(WORD - 1))..at,
+            };
+            let first = piece.start;
+            let region = self.perms_mut(piece);
+            let skip = region.iter().rposition(|p| p.0 & write == 0).map_or(0, |at| at + 1);
+            for p in &mut region[skip..] {
+                p.0 = (p.0 | PermBit::ReadAfterWrite as u8) & !(PermBit::Read as u8 | PermBit::Shadowed as u8);
+            }
+            at = first + skip;
+            if skip != 0 { break; }
         }
-        let _ = self.dirty.mark(VirtAddr(start + first), Some(end - start - first));
+        self.mark(at..end);
     }
 
     // Change permissions the way mprotect does. Bytes that no write has touched
@@ -527,13 +683,15 @@ impl Mmu {
         let range = self.range(addr, size, perm)?;
         let raw = PermBit::ReadAfterWrite as u8;
         let read = PermBit::Read as u8;
-        for p in &mut self.permissions[range] {
+        self.update_perms(range.clone(), |p| {
             *p = match p.0 & (raw | read) == raw && perm.0 & read != 0 {
                 true => Perm((perm.0 & !read) | raw),
                 false => perm,
-            };
-        }
-        self.dirty.mark(addr, Some(size))
+            }
+        });
+        self.note_perms(&range, perm);
+        self.mark(range);
+        Ok(())
     }
 
     // Replace a region with `data` followed by zeros, ignoring the current
@@ -541,23 +699,33 @@ impl Mmu {
     pub fn map(&mut self, addr: VirtAddr, size: usize, data: &[u8], perm: Perm) -> Result<(), MmuError> {
         let range = self.range(addr, size, perm)?;
         let data = &data[..data.len().min(size)];
-        let region = &mut self.memory[range];
-        region[..data.len()].copy_from_slice(data);
-        region[data.len()..].fill(0);
+        let filled = addr.0 + data.len();
+        self.copy_in(addr.0..filled, data);
+        for piece in self.pieces(filled..range.end) { self.bytes_mut(piece).fill(0); }
+        if perm.0 & PermBit::Execute as u8 != 0 { self.code_version = mix(self.code_version, hash_bytes(data)); }
         self.set_perms(addr, size, perm)
     }
 
     // Overwrite bytes whatever their permissions, which stay the same
     pub fn patch(&mut self, addr: VirtAddr, data: &[u8]) -> Result<(), MmuError> {
         let range = self.range(addr, data.len(), Perm(PermBit::Write as u8))?;
-        self.memory[range].copy_from_slice(data);
-        self.dirty.mark(addr, Some(data.len()))
+        self.copy_in(range.clone(), data);
+        self.note_code(&range, hash_bytes(data));
+        self.mark(range);
+        Ok(())
     }
 
-    // Borrow memory after checking that every byte has the expected permissions
-    pub fn peek(&self, addr: VirtAddr, size: usize, expected_perms: Perm) -> Result<&[u8], MmuError> {
-        let range = self.checked_range(addr, size, expected_perms)?;
-        Ok(&self.memory[range])
+    // Check that every byte has the expected permissions
+    pub fn check(&self, addr: VirtAddr, size: usize, expected: Perm) -> Result<(), MmuError> {
+        self.checked_range(addr, size, expected).map(|_| ())
+    }
+
+    // Copy memory after checking that every byte has the expected permissions
+    pub fn read_vec(&self, addr: VirtAddr, size: usize, expected: Perm) -> Result<Vec<u8>, MmuError> {
+        let range = self.checked_range(addr, size, expected)?;
+        let mut out = vec![0; size];
+        self.copy_out(range, &mut out);
+        Ok(out)
     }
 
     // Write from `buf` to `addr`, initializing exactly those bytes
@@ -573,19 +741,24 @@ impl Mmu {
         self.write_bytes(addr, buf, granule)
     }
 
-    // Write `buf`, then make every uninitialized byte in the aligned blocks of
-    // `granule` bytes around it readable
+    // Write `buf`. If some of its bytes were uninitialized, make them readable,
+    // together with every other uninitialized byte in the aligned blocks of
+    // `granule` bytes around them.
     #[inline(always)]
     fn write_bytes(&mut self, addr: VirtAddr, buf: &[u8], granule: usize) -> Result<(), MmuError> {
         if buf.is_empty() {
             return Ok(());
         }
         let range = self.checked_range(addr, buf.len(), Perm(PermBit::Write as u8))?;
-        self.memory[range.clone()].copy_from_slice(buf);
-        self.dirty.mark(addr, Some(buf.len()))?;
+        self.copy_in(range.clone(), buf);
+        self.mark(range.clone());
 
-        let around = range.start & !(granule - 1)..range.end.next_multiple_of(granule);
-        self.initialize(range, around);
+        let union = self.pieces(range.clone()).flat_map(|piece| self.perms(piece)).fold(0, |acc, p| acc | p.0);
+        if union & PermBit::Execute as u8 != 0 { self.note_code(&range, hash_bytes(buf)); }
+        if union & PermBit::ReadAfterWrite as u8 != 0 {
+            let around = range.start & !(granule - 1)..range.end.next_multiple_of(granule);
+            self.initialize(range, around);
+        }
         Ok(())
     }
 
@@ -593,10 +766,10 @@ impl Mmu {
     // writing them. This lets the guest continue after an uninitialized read.
     pub fn accept_uninit(&mut self, addr: VirtAddr) {
         let start = addr.0 & !(UNINIT_WORD - 1);
-        if start < self.permissions.len() {
+        if start < self.len() {
             let word = start..start + UNINIT_WORD;
-            self.initialize(word.clone(), word);
-            let _ = self.dirty.mark(VirtAddr(start), Some(UNINIT_WORD));
+            self.initialize(word.clone(), word.clone());
+            self.mark(word);
         }
     }
 
@@ -605,16 +778,13 @@ impl Mmu {
     // cannot grant access beyond the end of an allocation. The size of memory is
     // a multiple of the word size, so a rounded range stays inside it.
     #[inline(always)]
-    fn initialize(&mut self, written: std::ops::Range<usize>, around: std::ops::Range<usize>) {
+    fn initialize(&mut self, written: Range<usize>, around: Range<usize>) {
         let (raw, shadowed) = (PermBit::ReadAfterWrite as u8, PermBit::Shadowed as u8);
-        let perms = &mut self.permissions[around.clone()];
-        let union = perms.iter().fold(0, |acc, p| acc | p.0);
+        let union = self.pieces(around.clone()).flat_map(|piece| self.perms(piece)).fold(0, |acc, p| acc | p.0);
         if union & shadowed != 0 {
             self.initialize_shadowed(written, around);
         } else if union & raw != 0 {
-            for p in perms.iter_mut().filter(|p| p.0 & raw != 0) {
-                p.0 = (p.0 | PermBit::Read as u8) & !raw;
-            }
+            self.update_perms(around, |p| if p.0 & raw != 0 { p.0 = (p.0 | PermBit::Read as u8) & !raw });
         }
     }
 
@@ -622,14 +792,14 @@ impl Mmu {
     // beside an undefined variable must not define the variable. A word without
     // a single defined bit is a copy of untouched memory, and opens as such.
     #[cold]
-    fn initialize_shadowed(&mut self, written: std::ops::Range<usize>, around: std::ops::Range<usize>) {
+    fn initialize_shadowed(&mut self, written: Range<usize>, around: Range<usize>) {
         let (read, raw, shadowed) = (PermBit::Read as u8, PermBit::ReadAfterWrite as u8, PermBit::Shadowed as u8);
         for word in around.start / UNINIT_WORD..around.end.div_ceil(UNINIT_WORD) {
             let bytes = word * UNINIT_WORD..(word + 1) * UNINIT_WORD;
-            let untouched = self.permissions[bytes.clone()].iter().all(|p| p.0 & shadowed != 0)
+            let untouched = self.perms(bytes.clone()).iter().all(|p| p.0 & shadowed != 0)
                 && self.shadows.get(&word).is_some_and(|s| s.bits == [0xFF; UNINIT_WORD]);
             for at in bytes.start.max(around.start)..bytes.end.min(around.end) {
-                let p = &mut self.permissions[at];
+                let p = &mut self.perms_mut(at..at + 1)[0];
                 if p.0 & raw != 0 && (p.0 & shadowed == 0 || untouched || written.contains(&at)) {
                     p.0 = (p.0 | read) & !(raw | shadowed);
                 }
@@ -640,15 +810,22 @@ impl Mmu {
     // Read up to 16 bytes that failed the ordinary permission check because some
     // of them are undefined or lie just past an allocation. `cause` is the error
     // of that check, which comes back if the access is invalid after all.
+    //
+    // Vector code reads strings in pieces of 16 or 32 bytes, and may run past the
+    // end of an allocation on the way. `wide` marks such a load: it counts the
+    // bytes between the start of the piece and `addr`, plus one. Bytes outside
+    // the allocation then count as undefined, as long as the piece starts inside.
     #[cold]
-    pub fn read_undefined(&self, addr: VirtAddr, size: usize, cause: MmuError) -> Result<(u128, Undefined), MmuError> {
+    pub fn read_undefined(&self, addr: VirtAddr, size: usize, wide: usize, cause: MmuError) -> Result<(u128, Undefined), MmuError> {
         let Ok(range) = self.range(addr, size, Perm(PermBit::Read as u8)) else { return Err(cause) };
         let mut data = [0u8; 16];
-        data[..size].copy_from_slice(&self.memory[range.clone()]);
+        self.copy_out(range.clone(), &mut data[..size]);
         let mut bits = [0u8; 16];
         let mut origin = None;
+        let readable = PermBit::Read as u8 | PermBit::ReadAfterWrite as u8;
+        let tolerant = wide > 0 && self.perm((addr.0 + 1).saturating_sub(wide)).0 & readable != 0;
         for (i, at) in range.enumerate() {
-            let perm = self.permissions[at];
+            let perm = self.perm(at);
             let has = |bit: PermBit| perm.0 & bit as u8 != 0;
             let (state, from) = if has(PermBit::Read) {
                 (0, at)
@@ -659,6 +836,8 @@ impl Mmu {
                 }
             } else if has(PermBit::Tail) && i > 0 && at / UNINIT_WORD == addr.0 / UNINIT_WORD {
                 // The access began inside the allocation and stays in its last word
+                (if self.uninit.tracks_copies() { 0xFF } else { 0 }, at)
+            } else if tolerant && !has(PermBit::Freed) && !has(PermBit::ReadAfterWrite) && !has(PermBit::Write) {
                 (if self.uninit.tracks_copies() { 0xFF } else { 0 }, at)
             } else {
                 return Err(MmuError::InvalidPerms(Perm(PermBit::Read as u8), VirtAddr(at), size, perm));
@@ -678,12 +857,13 @@ impl Mmu {
         for (i, state) in undefined.bits.to_le_bytes().into_iter().take(buf.len()).enumerate() {
             if state == 0 { continue; }
             let at = addr.0 + i;
-            let perm = &mut self.permissions[at];
+            let key = at / UNINIT_WORD;
+            let room = self.shadows.len() < MAX_SHADOWS || self.shadows.contains_key(&key);
+            let perm = &mut self.perms_mut(at..at + 1)[0];
             // Keep write-only memory unreadable
             if perm.0 & read == 0 { continue; }
             perm.0 = (perm.0 & !read) | raw;
-            let key = at / UNINIT_WORD;
-            if self.shadows.len() < MAX_SHADOWS || self.shadows.contains_key(&key) {
+            if room {
                 perm.0 |= shadowed;
                 let entry = self.shadows.entry(key).or_insert(Shadow { bits: [0; UNINIT_WORD], origin: 0 });
                 entry.bits[at % UNINIT_WORD] = state;
@@ -708,7 +888,7 @@ impl Mmu {
     #[inline(always)]
     pub fn read_with_perms(&self, addr: VirtAddr, buf: &mut [u8], expected_perm: Perm) -> Result<(), MmuError> {
         let range = self.checked_range(addr, buf.len(), expected_perm)?;
-        buf.copy_from_slice(&self.memory[range]);
+        self.copy_out(range, buf);
         Ok(())
     }
 
@@ -723,6 +903,17 @@ impl Mmu {
         let mut tmp = [0u8; 16]; // Largest supported primitive is u128
         self.read_with_perms(addr, &mut tmp[..std::mem::size_of::<T>()], expected_perms)?;
         Ok(unsafe { core::ptr::read_unaligned(tmp.as_ptr() as *const T) })
+    }
+
+    // Read a little-endian integer of 1, 2, 4 or 8 bytes
+    #[inline(always)]
+    pub fn read_sized(&self, addr: VirtAddr, size: usize) -> Result<u64, MmuError> {
+        Ok(match size {
+            1 => self.read::<u8>(addr)? as u64,
+            2 => self.read::<u16>(addr)? as u64,
+            4 => self.read::<u32>(addr)? as u64,
+            _ => self.read::<u64>(addr)?,
+        })
     }
 
     // Read of sizeof T bytes from `addr`
@@ -807,7 +998,7 @@ mod tests {
             let load = |offset: usize, size: usize| {
                 let addr = VirtAddr(base + offset);
                 let cause = mmu.read_into(addr, &mut vec![0; size]).unwrap_err();
-                mmu.read_undefined(addr, size, cause).map(|(_, undefined)| undefined.bits)
+                mmu.read_undefined(addr, size, 0, cause).map(|(_, undefined)| undefined.bits)
             };
             let expected = if mode.tracks_copies() { 0xffffff << 40 } else { 0 };
             assert_eq!(load(8, 8).unwrap(), expected, "{mode:?}");
@@ -827,7 +1018,7 @@ mod tests {
         assert_eq!(read_error(&mmu, base.0), Some(base.0));
         assert_eq!(read_error(&mmu, base.0 + 1), None);
         let cause = mmu.read_into(base, &mut [0; 4]).unwrap_err();
-        assert_eq!(mmu.read_undefined(base, 4, cause).unwrap(), (0x04030201, undefined));
+        assert_eq!(mmu.read_undefined(base, 4, 0, cause).unwrap(), (0x04030201, undefined));
         // A defined store replaces the old state
         mmu.write(base, 5u32).unwrap();
         assert_eq!(read_error(&mmu, base.0), None);
@@ -888,19 +1079,26 @@ mod tests {
         let kept = base.alloc(64).unwrap();
         base.write(kept, 0x1122u16).unwrap();
 
-        let mut fork = base.fork();
+        // The middle lane of a group must neither miss nor leak anything
+        let mut group = base.fork_lanes(4);
+        let mut fork = group.swap_remove(1);
         let end = VirtAddr(SIZE - 8);
         fork.write(kept, 0xFFFF_FFFFu32).unwrap();
         fork.map(end, 8, &[7; 8], rw).unwrap();
         let scratch = fork.alloc(0x2000).unwrap();
         fork.write(scratch, 1u64).unwrap();
+        fork.write(VirtAddr(scratch.0 + 13), 0x1122_3344_5566_7788u64).unwrap();
+        assert_eq!(fork.read::<u64>(VirtAddr(scratch.0 + 13)).unwrap(), 0x1122_3344_5566_7788);
+        assert!(group.iter().all(|lane| lane.read::<u16>(kept).unwrap() == 0x1122));
 
         fork.reset(&base);
-        assert!(fork.memory == base.memory);
-        assert!(fork.permissions == base.permissions);
+        let state = |mmu: &Mmu| -> (Vec<u8>, Vec<Perm>) {
+            (0..SIZE).map(|at| (mmu.bytes(at..at + 1)[0], mmu.perm(at))).unzip()
+        };
+        assert!(state(&fork) == state(&base));
         assert_eq!(fork.alloc_base, base.alloc_base);
         assert_eq!(fork.allocations, base.allocations);
-        assert!(fork.dirty.blocks.is_empty());
-        assert!(fork.dirty.bitmap.iter().all(|&w| w == 0));
+        assert!(fork.dirty.is_empty());
+        assert!((0..SIZE / DIRTY_BLOCK_SIZE).all(|block| *fork.dirty_word(block) == 0));
     }
 }

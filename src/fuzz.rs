@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::coverage::{Mode, Seen, EDGE_FACTOR};
-use crate::emu::{EmuExit, Emulator, Register};
+use crate::emu::{EmuExit, Emulator};
 use crate::mutate::{mutate, solve, tokens};
 use crate::sys::reads_fuzz_input;
 use crate::{run_guest, Options};
@@ -514,7 +514,7 @@ impl<'a> Worker<'a> {
 
 fn fault_key(emu: &Emulator, exit: &EmuExit) -> FaultKey {
     // A jump through a corrupt pointer may lead anywhere, so its origin counts
-    let place = if matches!(exit, EmuExit::ExecFault(_)) { emu.jump_source } else { emu.reg(Register::Pc) };
+    let place = if matches!(exit, EmuExit::ExecFault(_)) { emu.jump_source } else { emu.pc() };
     (std::mem::discriminant(exit), place)
 }
 
