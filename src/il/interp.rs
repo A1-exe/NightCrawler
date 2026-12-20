@@ -170,6 +170,7 @@ impl Emulator {
                         let target = if a != 0 { op.imm } else { next };
                         if op.code == Code::Branch { self.coverage.edge(pc, target); }
                         if a != 0 {
+                            if op.code == Code::Leave && op.c as u64 != KEEP_MODE { self.regs.set(MODE, op.c as u64); }
                             self.regs.set(PC, op.imm);
                             self.instret += 1;
                             return Ok(());

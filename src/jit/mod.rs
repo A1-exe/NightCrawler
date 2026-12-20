@@ -37,7 +37,8 @@ struct Entry {
     block: Arc<Block>,
 }
 
-// Translations of one version of the code
+// Translations of one version of the code. Modes that only a helper can change get
+// a cache of their own as well.
 struct Cache {
     entries: HashMap<(u64, u64), Entry>,
     // Pairs of key and address for indirect jumps
@@ -56,7 +57,7 @@ pub struct Engine {
     used: usize,
     // End of the thunks, where the blocks start
     start: usize,
-    caches: HashMap<u64, Cache>,
+    caches: HashMap<(u64, u64), Cache>,
     links: Vec<Link>,
     // Number of times that the code area overflowed
     generation: u64,
@@ -97,9 +98,13 @@ impl Engine {
         unsafe { (self.pages.write.add(at) as *mut i32).write_unaligned(distance); }
     }
 
+    fn version(&self, emu: &Emulator) -> (u64, u64) {
+        (emu.memory.code_version, if self.opts.has_modes { 0 } else { emu.regs.get(MODE) })
+    }
+
     // The translation of the code at the program counter
     fn translate(&mut self, emu: &mut Emulator) -> Result<Entry, EmuExit> {
-        let (version, key) = (emu.memory.code_version, (emu.pc(), emu.regs.get(MODE)));
+        let (version, key) = (self.version(emu), (emu.pc(), emu.regs.get(MODE)));
         if let Some(entry) = self.caches.get(&version).and_then(|cache| cache.entries.get(&key)) { return Ok(entry.clone()); }
         let block = emu.translation()?;
         if self.used + RESERVE > self.pages.len {
@@ -129,11 +134,11 @@ impl Engine {
         let layout = emu().memory.layout();
         let slots = emu().regs.base;
         // Jump that waits for the translation at the program counter
-        let mut waiting: Option<(u64, u64, usize)> = None;
+        let mut waiting: Option<((u64, u64), u64, usize)> = None;
         loop {
             let left = emu().next_event.saturating_sub(emu().instret).min(MAX_BUDGET);
             if left == 0 { return Ok(()); }
-            let version = emu().memory.code_version;
+            let version = self.version(emu());
             let entry = self.translate(emu())?;
             if entry.code == 0 {
                 emu().interpret(&entry.block, left)?;

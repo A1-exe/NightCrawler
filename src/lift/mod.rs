@@ -5,6 +5,8 @@
 // stops at indirect jumps, system calls, or a size limit.
 
 pub mod aarch64;
+pub mod arm;
+pub mod cpsr;
 pub mod eflags;
 pub mod mips;
 pub mod nzcv;
@@ -33,10 +35,10 @@ pub trait FrontEnd {
 fn front_end(arch: Arch, mode: u64) -> Box<dyn FrontEnd> {
     match arch {
         Arch::Riscv64 | Arch::Riscv32 => Box::new(riscv::Riscv::new(arch, mode)),
-        Arch::Aarch64 => Box::new(aarch64::Aarch64::new()),
+        Arch::Aarch64 => Box::new(aarch64::Aarch64::new(mode)),
         Arch::X86_64 | Arch::I386 => Box::new(x86::X86::new(arch)),
         Arch::Mips { .. } => Box::new(mips::Mips::new(arch, mode)),
-        Arch::Arm => todo!("{arch:?}"),
+        Arch::Arm => Box::new(arm::Arm::new(mode)),
     }
 }
 

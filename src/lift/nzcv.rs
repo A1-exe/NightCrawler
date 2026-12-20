@@ -18,8 +18,8 @@ const MIXED: u64 = 4;
 // Set for operations on 64 bits
 const WIDE: u64 = 8;
 
-#[derive(Clone, Copy)]
-enum Note {
+#[derive(Clone, Copy, PartialEq)]
+pub enum Note {
     // The slots hold them, from an earlier block
     Slots,
     Raw(Val),
@@ -34,7 +34,8 @@ enum Note {
     Either(Val, bool, u8, Val, Val, u32),
 }
 
-pub struct Flags(Note);
+#[derive(Clone, Copy, PartialEq)]
+pub struct Flags(pub(super) Note);
 
 // Work out N, Z, C and V from the slots
 pub extern "C" fn packed(op: u64, a: u64, b: u64) -> u64 {
@@ -112,20 +113,23 @@ impl Flags {
     // Flags of a comparison of two numbers: 0110 for equal, 1000 for less,
     // 0010 for greater and 0011 for unordered
     pub fn float(&mut self, b: &mut Builder, w: u8, x: Val, y: Val, signaling: bool) {
+        let (raw, note) = Self::compare(b, w, x, y, signaling);
+        b.set_c(CC_OP, RAW);
+        b.set(CC_A, raw);
+        self.0 = note;
+    }
+
+    pub fn compare(b: &mut Builder, w: u8, x: Val, y: Val, signaling: bool) -> (Val, Note) {
         let less = b.fp(Code::FLt, w, x, y, y, signaling as u64);
         let equal = b.fp(Code::FEq, w, x, y, y, 2);
         let unordered = b.fp(Code::FUnordered, w, x, y, y, 2);
-        let note = Note::Float(less, equal, unordered);
-        self.0 = note;
-        let carry = self.carry(b);
+        let carry = b.flip(less);
         let mut raw = b.shl(64, less, 31);
         for (val, at) in [(equal, 30), (carry, 29), (unordered, 28)] {
             let bit = b.shl(64, val, at);
             raw = b.or(raw, bit);
         }
-        b.set_c(CC_OP, RAW);
-        b.set(CC_A, raw);
-        self.0 = note;
+        (raw, Note::Float(less, equal, unordered))
     }
 
     // Flags of x - y or x + y if `cond` holds, otherwise the given ones
@@ -229,7 +233,7 @@ impl Flags {
         b.bits(raw, at, 1)
     }
 
-    fn zero(&mut self, b: &mut Builder) -> Val {
+    pub fn zero(&mut self, b: &mut Builder) -> Val {
         match self.0 {
             Note::Sub(w, x, y) => b.alu(Code::Eq, w, x, y),
             Note::Add(w, x, y) => {

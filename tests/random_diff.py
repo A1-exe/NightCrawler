@@ -142,7 +142,7 @@ class Aarch64:
         state.x[8] = (uintptr_t)state.scratch + SCRATCH / 2;
         state.x[9] = next() % 17;
         state.flags = next() & 0xF0000000;
-        state.fpcr = (next() % 4 ? 0 : next() % 4) << 22;
+        state.fpcr = (next() % 4 ? 0 : next() % 16) << 22;
         state.fpsr = 0;
         for (int j = 0; j < 32; j++) state.v[j / 2][j % 2] = number();
     """
@@ -193,7 +193,12 @@ class Aarch64:
         // Both emulators may disagree on underflow of results that round up to
         // the smallest normal number
         and x1, x1, #~8
-        str x1, [x28, #104]
+        // The host does not report small numbers that it takes for zero
+        mrs x0, fpcr
+        tbz x0, #24, 1f
+        mov x0, #0x90
+        bic x1, x1, x0
+    1:  str x1, [x28, #104]
         msr fpcr, xzr
         add x1, x28, #128
         stp q0, q1, [x1]
@@ -706,8 +711,204 @@ def mips(directory, triple, qemu, cpu, march, wide, big, pointer, *options):
     return Variant
 
 
+class Arm:
+    """A32 instructions, with a condition on some of them. r8 points to the
+    scratch memory and r9 is a small index."""
+
+    toolchain = ("armv7-eabihf", "arm-buildroot-linux-gnueabihf")
+    qemu = ["qemu-arm", "-cpu", "cortex-a15"]
+    flags = ["-O1", "-no-pie", "-marm", "-march=armv7ve", "-mfpu=vfpv4"]
+    # The processor would execute NEON instructions, which the emulator does not claim
+    assemble = ["-march=armv7ve", "-mfpu=vfpv4"]
+    directive = ".inst"
+    pointer = ".word"
+    unit = 4
+    thumb = False
+    fields = "uint32_t r[10]; uint32_t cpsr, fpscr; uint64_t pad[2]; uint64_t d[16];"
+    fill = """
+        for (int j = 0; j < 8; j++) state.r[j] = integer();
+        state.r[8] = (uintptr_t)state.scratch + SCRATCH / 2;
+        state.r[9] = next() % 17;
+        state.cpsr = next() & 0xF80F0000;
+        state.fpscr = (next() % 4 ? 0 : next() % 16) << 22 | (next() & 0xF0000000);
+        for (int j = 0; j < 16; j++) state.d[j] = number();
+    """
+    # Return from the case, and forget an IT block
+    skip = "uc->uc_mcontext.arm_pc = uc->uc_mcontext.arm_lr; uc->uc_mcontext.arm_cpsr &= ~0x0600FC20"
+    enter = """
+    .syntax unified
+    .arm
+    .globl enter
+    .type enter, %function
+    enter:
+        push {r4-r11, lr}
+        vpush {d8-d15}
+        sub sp, sp, #4
+        mov lr, r0
+        movw r10, #:lower16:state
+        movt r10, #:upper16:state
+        ldr r0, [r10, #40]
+        msr cpsr_fs, r0
+        ldr r0, [r10, #44]
+        vmsr fpscr, r0
+        add r0, r10, #64
+        vldmia r0, {d0-d15}
+        ldmia r10, {r0-r9}
+        mov r11, lr
+        blx r11
+        stmia r10, {r0-r9}
+        mrs r0, cpsr
+        movw r1, #0
+        movt r1, #0xF80F
+        and r0, r0, r1
+        str r0, [r10, #40]
+        vmrs r0, fpscr
+        @ Leave out the same flags as above
+        bic r0, r0, #8
+        tst r0, #1 << 24
+        bicne r0, r0, #0x90
+        str r0, [r10, #44]
+        mov r0, #0
+        vmsr fpscr, r0
+        add r0, r10, #64
+        vstmia r0, {d0-d15}
+        add sp, sp, #4
+        vpop {d8-d15}
+        pop {r4-r11, pc}
+    """
+    ret = "bx lr"
+    names = [f"r{i}" for i in range(10)] + ["cpsr", "fpscr"] + ["pad"] * 4 + [f"s{i}" for i in range(32)]
+    unwanted = re.compile(
+        r"^(b|bl|blx|bx|bxj|b(l|lx|x|xj)?(eq|ne|cs|cc|mi|pl|vs|vc|hi|ls|ge|lt|gt|le|al)|cbn?z|tb[bh]|it[te]*|svc|bkpt|hlt|udf|swi|smc|hvc|eret|rfe|srs|cps|setend|"
+        r"mcr|mrc|mcrr|mrrc|cdp|ldc|stc|lda|stl|crc32|sevl|wf[ei]|sev|yield|dbg|dcps|und|\.inst|\.word|\.short|undefined|"
+        r"v.*\.([ius]?8|[ius]?16|[ius]64|p\d+|f16)(?!\.f)|vld[1-4]|vst[1-4]|vand|vbic|vorr|vorn|veor|vmvn|vbsl|vbi[tf]|vtb|vext|vdup|vswp|vsel|vrint|"
+        r"vmaxnm|vminnm|vcvt[anpm]|vlldm|vlstm|vscclrm|aes|sha|bf[^ci]|w?ls|le|lctp|clrm|csel|cs[inv]|cinc|cset|pac|aut|bti|"
+        r"f(ld|st)m|fldmx|ldrexd.*sp|mrs.*(spsr|_)|msr.*spsr|cfs|w[a-z]+|t?mi[art]|mra|mar|vmrs|vmsr)")
+
+    def words(self, rng):
+        word = rng.getrandbits(32)
+        kind = rng.choice(["data", "data", "data", "multiply", "misc", "media", "media", "memory", "extra", "many",
+                           "float", "float", "float", "floatmemory", "status"])
+        cond = 14 if rng.random() < 0.6 else rng.randrange(14)
+        registers = [16, 12, 8, 0]
+        if kind == "data": word = word & 0x3FFFFFF
+        elif kind == "multiply": word = word & 0x1FFFF0F | 0x90
+        elif kind == "misc": word = word & 0x7FFFFF | 1 << 24
+        elif kind == "media": word = word & 0x1FFFFFF | 3 << 25 | 1 << 4
+        elif kind == "float":
+            word = word & 0x7FFFFF | 14 << 24 | rng.getrandbits(1) << 23 | 10 << 8 | rng.getrandbits(1) << 8
+            registers = []
+            if rng.random() < 0.6: word = word & ~(1 << 4)
+            if word >> 8 & 1 and not word >> 4 & 1: word &= ~(1 << 7 | 1 << 5 | 1 << 22) if rng.random() < 0.7 else ~0
+            elif word >> 4 & 1: registers = [12]
+        elif kind == "status":
+            word = rng.choice([0x010F0000 | word & 0xF000, 0x0128F000 | (word & 0xC0000) | word & 15, 0x0320F000 | (word & 0xC0FFF)])
+        for at in registers:
+            if rng.random() < 0.92: word = word & ~(15 << at) | rng.randrange(8) << at
+        if kind == "misc" and rng.random() < 0.8: word = word & ~(15 << 8)
+        if kind == "media" and rng.random() < 0.6: word |= 15 << rng.choice([8, 12, 16, 16])
+        if kind == "memory":
+            word = word & 0x1F0FFFF & ~(1 << 25) | 1 << 26 | 8 << 16 | rng.getrandbits(2) << 22
+            if rng.random() < 0.5: word = word & ~0xFFF | rng.randrange(65)
+            else: word = word & ~0xFFF | 1 << 25 | rng.randrange(4) << 7 | 9 | (rng.getrandbits(2) << 5 if rng.random() < 0.2 else 0)
+        if kind == "extra":
+            word = word & 0x1F0FFFF | 8 << 16 | rng.randrange(1, 4) << 5 | 0x90
+            word = word & ~0xF0F | (rng.getrandbits(1) << 22 and rng.randrange(64) & 0xF | 1 << 22 | rng.randrange(3) << 8 or 9)
+        if kind == "many": word = word & 0x1B000FF | 4 << 25 | 8 << 16
+        if kind == "floatmemory":
+            word = word & 0x1F0F000 | 13 << 25 if False else word & 0x1F0F000 | 0x0C000000 | 8 << 16 | 10 << 8 | rng.getrandbits(1) << 8
+            word |= rng.getrandbits(1) << 22 | rng.randrange(33)
+        return word & 0x0FFFFFFF | cond << 28
+
+    def defined(self, word, text):
+        """Reject what the manual leaves open but objdump and QEMU accept."""
+        if "illegal shifter" in text or re.match(r"[us]sat16.*#(1[6-9]|[23]\d)", text) or re.match(r"vcvt.*#-|tstp|teqp|cmpp|cmnp|m[rs][sr].*UNDEF|.*\?\?|.*\{\}|"
+                                                         r"v(?!cvt|mov).*\.[ius]32|pl[di].*(\]!|\], #)|setpan|msr.*SPSR|v.*\[\d\]$", text): return False
+        # These name their operand twice
+        if self.thumb and word >> 20 in (0xFA9, 0xFAB) and word >> 7 & 1 and word >> 16 & 15 != word & 15: return False
+        if re.match(r"(tst|teq|cmp|cmn)", text) and not self.thumb and not word >> 20 & 1: return False
+        if re.match(r"vmov.*r\d, d\d+\[", text) and word >> 23 & 1: return False
+        if re.match(r"(ld|st)rd", text) and not self.thumb and word >> 12 & 1: return False
+        if re.match(r"[us]bfx", text):
+            low, count = re.findall(r"#(\d+)", text)
+            if int(low) + int(count) > 32: return False
+        if any(int(number) > 31 for number in re.findall(r"\bs(\d+)", text)): return False
+        span = re.search(r"\{[sd](\d+)-[sd](-?\d+)", text)
+        if span and int(span.group(1)) >= int(span.group(2)): return False
+        # Two results in one register
+        both = re.match(r"(?:[us]m[ul][al]\w*|umaal\w*|smlsl\w*|ldrd\w*|vmov\w*) (r\d), (r\d)", text)
+        return not (both and both.group(1) == both.group(2)) and not re.search(r"\[.*ror", text)
+
+    def accept(self, text):
+        if "UNPREDICTABLE" in text or "UNDEFINED" in text or "undefined" in text: return False
+        text = text.split("@")[0].strip()
+        name = text.split()[0]
+        if self.unwanted.match(text) or "<" in text or re.search(r"\b(sl|fp|ip|sp|lr|pc|r1\d|q\d+|d1[6-9]|d[23]\d|apsr|spsr|r8_|CPSR_[a-z]*[xc])\b", text): return False
+        if re.match(r"(ld|st|vld|vst|pld|pli|swp|push|pop)", name):
+            if "[" in text and "[r8" not in text or "{" in text and not re.search(r"r8!?, ", text): return False
+            # Neither the base nor the index may change through a load
+            if re.search(r"\br[89]\b", re.sub(r"\[r8[^]]*\]|r8!?, \{", "", text).split("{")[0]) and not re.search(r"\], -?r9", text): return False
+            if re.search(r"\br[89]\b.*\[", text) or "strex" in name: return False
+            return True
+        # The other instructions leave both registers alone
+        first = re.split(r"[ ,]", text)[1] if " " in text else ""
+        return first not in ("r8", "r9") and not re.search(r"mov.*r[89], (r\d, )?[sd]\d", text)
+
+    def key(self, text):
+        return re.sub(r"#?-?0x[0-9a-f]+|#-?[0-9.e+-]+|\b([rsd])\d+\b|\b(eq|ne|cs|cc|mi|pl|vs|vc|hi|ls|ge|lt|gt|le)\b",
+                      lambda m: m.group(1) or "#", text.split("@")[0])
+
+
+class Thumb(Arm):
+    """T32 instructions. Every third one runs under an IT instruction."""
+
+    assemble = ["-mthumb", *Arm.assemble]
+    directive = ".inst"
+    ret = "bx lr"
+    thumb = True
+    start = ".thumb\n.syntax unified"
+
+    def label(self, i): return f".balign 4\n.thumb_func\n.type case_{i}, %function"
+
+    def encode(self, number, word):
+        prefix = f".inst.n {0xBF08 | (number // 3 % 14) << 4:#x}; " if number % 3 == 0 else ""
+        return prefix + (f".inst.w {word:#x}" if word >> 16 else f".inst.n {word:#x}")
+
+    def words(self, rng):
+        word = rng.getrandbits(32)
+        registers = []
+        kind = rng.choice(["short", "short", "short", "data", "data", "constant", "constant", "plain", "registers", "registers",
+                           "multiply", "long", "memory", "memory", "pairs", "many", "float"])
+        if kind == "short":
+            word = word & 0xFFFF
+            if word >> 13 == 3 or word >> 12 == 8: word = word & ~(7 << 3) | 0
+            return word
+        if kind == "float":
+            word = Arm.words(self, rng)
+            while word >> 24 & 15 not in (12, 13, 14) or not 10 <= word >> 8 & 15 <= 11: word = Arm.words(self, rng)
+            return word & 0x0FFFFFFF | 14 << 28
+        if kind == "data": word, registers = word & 0x1FFFFFF & ~(1 << 15) | 0xEA000000, [16, 8, 0]
+        elif kind == "constant": word, registers = word & 0x5FFFFFF & ~(1 << 15) | 0xF0000000, [16, 8]
+        elif kind == "plain": word, registers = word & 0x5FFFFFF & ~(1 << 15) | 0xF2000000, [16, 8]
+        elif kind == "registers": word, registers = word & 0xFFFFFF | 0xFA00F000, [16, 8, 0]
+        elif kind == "multiply": word, registers = word & 0x7FFF3F | 0xFB000000, [16, 12, 8, 0]
+        elif kind == "long": word, registers = word & 0x7FFFFF | 0xFB800000, [16, 12, 8, 0]
+        elif kind == "memory":
+            word, registers = word & 0x170F000 | 0xF8000000 | 8 << 16, [12]
+            word |= rng.choice([lambda: 1 << 23 | rng.randrange(65), lambda: rng.randrange(4) << 4 | 9,
+                                lambda: 1 << 11 | rng.randrange(8) << 8 | rng.randrange(65)])()
+        elif kind == "pairs": word, registers = word & 0x1F0FF1F & ~0xC0 | 0xE8400000 | 8 << 16 | 1 << 24, [12, 8]
+        elif kind == "many": word, registers = word & 0x1B000FF | 0xE8000000 | 8 << 16, []
+        for at in registers:
+            if rng.random() < 0.92: word = word & ~(15 << at) | rng.randrange(8) << at
+            elif rng.random() < 0.5: word |= 15 << at
+        if kind == "data" and rng.random() < 0.3: word |= 15 << 16
+        if kind == "registers" and rng.random() < 0.4: word = word & ~0xF | word >> 16 & 0xF
+        return word
+
+
 ARCHES = {
-    "aarch64": Aarch64, "x86_64": X8664, "i386": I386,
+    "aarch64": Aarch64, "x86_64": X8664, "i386": I386, "arm": Arm, "thumb": Thumb,
     "mips": mips("mips32", "mips", "qemu-mips", "24Kf", "mips32r2", False, True, 4, "-mfp32"),
     "mipsel": mips("mips32el", "mipsel", "qemu-mipsel", "24Kf", "mips32r2", False, False, 4, "-mfp32"),
     "mips64": mips("mips64", "mips64", "qemu-mips64", "MIPS64R2-generic", "mips64r2", True, True, 8),
@@ -735,15 +936,18 @@ def draw(arch, rng, count, only, work):
     if hasattr(arch, "draw"): return arch.draw(rng, count, only, work)
     words = [arch.words(rng) for _ in range(max(count * 12, 60000))]
     source = work / "words.s"
-    source.write_text("\n".join(f"{arch.directive} {word:#x}" for word in words) + "\n")
+    encode = getattr(arch, "encode", None)
+    source.write_text("\n".join([getattr(arch, "start", "")] + [
+        encode(1, word) if encode else f"{arch.directive} {word:#x}" for word in words]) + "\n")
     subprocess.run([tool(arch, "gcc"), "-c", *getattr(arch, "assemble", []), "-o", work / "words.o", source], check=True)
     listing = subprocess.run([tool(arch, "objdump"), "-d", "-z", *getattr(arch, "listing", []), work / "words.o"], check=True, capture_output=True, text=True)
     forms = defaultdict(list)
     for line in listing.stdout.splitlines():
-        match = re.match(r"^\s*[0-9a-f]+:\s+([0-9a-f]+)\s+(.*)$", line)
+        match = re.match(r"^\s*[0-9a-f]+:\s+([0-9a-f]{8}|[0-9a-f]{4}(?: [0-9a-f]{4})?)\s+(.*)$", line)
         if not match: continue
-        word, text = int(match.group(1), 16), match.group(2).strip()
+        word, text = int(match.group(1).replace(" ", ""), 16), match.group(2).strip()
         text = re.sub(r"\s+", " ", text)
+        if hasattr(arch, "defined") and not arch.defined(word, text): continue
         if not text or not arch.accept(text) or only and not re.search(only, text): continue
         forms[arch.key(text)].append((word, text))
     return share(list(forms.values()), count, rng), len(forms)
@@ -760,10 +964,12 @@ def build(arch, cases, seed, work):
     lines += [f"{getattr(arch, 'pointer', '.quad')} case_{i}" for i in range(len(cases))]
     # A case keeps its random state when others drop out
     lines += [".globl ids", ".balign 4", "ids:"] + [f".long {number}" for number, *_ in cases]
-    lines.append(".text")
-    for i, (_, word, _) in enumerate(cases):
+    lines += [".text", getattr(arch, "start", "")]
+    for i, (number, word, _) in enumerate(cases):
         encoding = ",".join(map(str, word)) if isinstance(word, bytes) else f"{word:#x}"
-        lines += [f"case_{i}:", f"    {arch.directive} {encoding}", f"    {arch.ret}"]
+        code = arch.encode(number, word) if hasattr(arch, "encode") else f"{arch.directive} {encoding}"
+        label = arch.label(i) if hasattr(arch, "label") else ""
+        lines += [label, f"case_{i}:", f"    {code}", f"    {arch.ret}"]
     (work / "cases.s").write_text("\n".join(lines) + "\n")
     program = work / "program"
     subprocess.run([tool(arch, "gcc"), *arch.flags, "-o", program, work / "main.c", work / "cases.s"], check=True)

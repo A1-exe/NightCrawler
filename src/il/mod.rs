@@ -97,7 +97,8 @@ pub enum Code {
     // Conditional branch of the guest: continue at `imm` if `a` is not zero. The
     // other way leads `c` bytes past the branch.
     Branch,
-    // Leave for `imm` if `a` is not zero, without a report to the coverage map
+    // Leave for `imm` if `a` is not zero, without a report to the coverage map.
+    // `c` is the decoder mode there.
     Leave,
     // Stop with `Stop` number `imm` if `a` is not zero. `b` is its operand.
     Trap,
@@ -322,6 +323,13 @@ pub const KEEP_MODE: u64 = u32::MAX as u64;
 pub const MAX_INSNS: u32 = 64;
 pub const MAX_OPS: usize = 1500;
 
+// Registers at some point of a block
+pub struct Mark {
+    known: [Option<Val>; SLOTS],
+    at: usize,
+    pending: usize,
+}
+
 // Collects the operations of one block
 pub struct Builder {
     pub ops: Vec<Op>,
@@ -361,8 +369,45 @@ impl Builder {
         self.helpers.truncate(self.ops.iter().filter(|op| op.code == Code::Helper).count());
         self.constants.retain(|&c| (c as usize) <= start);
         self.pending.clear();
-        self.known = [None; SLOTS];
         self.done = false;
+        // Writes of earlier instructions may still wait for their exit, so a later
+        // read must find the value here and not in the slot
+        self.known = [None; SLOTS];
+        for at in 0..start {
+            let op = self.ops[at];
+            match op.code {
+                Code::Get => self.known[op.imm as usize] = Some(at as Val),
+                Code::Set => self.known[op.imm as usize] = Some(op.a),
+                Code::Helper => self.invalidate(self.helpers[op.imm as usize].writes),
+                _ => {}
+            }
+        }
+    }
+
+    // Remember the registers before an instruction that may not run
+    pub fn mark(&self) -> Mark { Mark { known: self.known, at: self.ops.len(), pending: self.pending.len() } }
+
+    // Whether everything since then only computed values for registers
+    pub fn is_pure(&self, mark: &Mark) -> bool {
+        mark.pending == 0 && !self.done && self.ops[mark.at..].iter().all(|op| match op.code {
+            Code::Load => false,
+            Code::Call => op.w != 1,
+            code => !code.has_effect() && !code.is_float(),
+        })
+    }
+
+    // Keep the register writes since then only if `cond` is not zero
+    pub fn merge(&mut self, cond: Val, mark: &Mark) {
+        for at in 0..self.pending.len() {
+            let (slot, new) = self.pending[at];
+            let old = match mark.known[slot] {
+                Some(old) => old,
+                None => self.push(Code::Get, 64, 0, 0, 0, slot as u64),
+            };
+            let val = self.select(cond, new, old);
+            self.pending[at].1 = val;
+            self.known[slot] = Some(val);
+        }
     }
 
     pub fn finish(mut self, pc: u64, mode: u64) -> Block {
@@ -529,9 +574,19 @@ impl Builder {
     pub fn shl(&mut self, w: u8, a: Val, n: u64) -> Val { self.alu_c(Code::Shl, w, a, n) }
     pub fn shr(&mut self, w: u8, a: Val, n: u64) -> Val { self.alu_c(Code::Shr, w, a, n) }
     pub fn un(&mut self, code: Code, w: u8, a: Val) -> Val { self.op(code, w, a, a, a, 0) }
-    pub fn zext(&mut self, w: u8, a: Val) -> Val { self.op(Code::Zext, w, a, a, a, 0) }
+    // Extend the low `w` bits. The code generators know the widths of the host,
+    // and masks and shifts take care of the others.
+    pub fn zext(&mut self, w: u8, a: Val) -> Val {
+        if !matches!(w, 8 | 16 | 32 | 64) { return self.and_c(a, mask(w)); }
+        self.op(Code::Zext, w, a, a, a, 0)
+    }
     pub fn sext(&mut self, from: u8, to: u8, a: Val) -> Val {
         if from >= to { return self.zext(to, a); }
+        if !matches!(from, 8 | 16 | 32) {
+            let top = self.shl(64, a, 64 - from as u64);
+            let val = self.alu_c(Code::Sar, 64, top, 64 - from as u64);
+            return self.zext(to, val);
+        }
         self.op(Code::Sext, from, a, a, a, to as u64)
     }
     pub fn select(&mut self, cond: Val, a: Val, b: Val) -> Val { self.op(Code::Select, 64, cond, a, b, 0) }
@@ -590,7 +645,13 @@ impl Builder {
 
     pub fn leave(&mut self, cond: Val, target: u64) {
         self.commit(cond);
-        self.push(Code::Leave, 64, cond, 0, 0, target);
+        self.push(Code::Leave, 64, cond, 0, KEEP_MODE as u32, target);
+    }
+
+    // Skip the rest of an instruction whose condition does not hold
+    pub fn skip(&mut self, cond: Val, next: u64, mode: u64) {
+        self.commit(cond);
+        self.push(Code::Leave, 64, cond, 0, mode as u32, next);
     }
 
     pub fn trap(&mut self, cond: Val, stop: Stop, operand: Val) {

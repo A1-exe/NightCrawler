@@ -76,7 +76,7 @@ pub fn write_control(emu: &mut Emulator, [register, rt, _]: [u64; 3]) -> Result<
 pub extern "C" fn call_to_int(a: u64, kind: u64, _: u64) -> u64 {
     let to = (kind >> 8) as u8;
     let rm = [Round::NearestEven, Round::Up, Round::Down, Round::ToZero][(kind >> 16 & 3) as usize];
-    with_host(|env| {
+    with_host(0, |env| {
         let val = env.to_int(kind as u8, to, a, true, rm, 0);
         // Older processors give the largest integer for everything out of range
         if env.env.flags & NV != 0 && kind >> 24 & 1 == 0 { mask(to - 1) } else { val }

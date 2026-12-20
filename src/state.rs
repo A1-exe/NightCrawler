@@ -40,6 +40,10 @@ pub const RESERVED_SIZE: usize = 46;
 pub const EFLAGS: usize = 47;
 // Free for instructions that need a register of their own
 pub const SCRATCH: usize = 48;
+// The GE flags of 32-bit ARM code, as a mask of bytes, and the flags of its last
+// floating-point comparison
+pub const GE: usize = 49;
+pub const CC_D: usize = 50;
 // Floating-point and vector registers: 32 pairs of slots, low half first
 pub const FP: usize = 64;
 

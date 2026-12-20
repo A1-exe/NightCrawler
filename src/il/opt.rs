@@ -196,6 +196,19 @@ mod tests {
     }
 
     #[test]
+    fn a_repeated_instruction_reads_values_that_still_wait() {
+        let mut b = Builder::new(64);
+        b.begin(0);
+        let x = b.get(1);
+        let sum = b.add(64, x, x);
+        b.set(2, sum);
+        b.begin(4);
+        b.load(64, x);
+        b.cancel();
+        assert_eq!((b.get(1), b.get(2)), (x, sum));
+    }
+
+    #[test]
     fn comparisons_merge_with_their_branch() {
         let mut b = Builder::new(64);
         b.begin(0);

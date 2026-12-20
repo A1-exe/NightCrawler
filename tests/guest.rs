@@ -2,7 +2,8 @@
 // with its default flags, and compare NightCrawler with QEMU.
 //
 // The tests need gcc-riscv64-linux-gnu, g++-riscv64-linux-gnu, qemu-user and
-// python3. Without those tools they report a skip and pass.
+// python3. Without those tools they report a skip and pass. The last tests cover
+// the other architectures with the toolchains of tests/toolchains.sh.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -235,4 +236,66 @@ fn instructions_match_qemu() {
     let script = format!("{}/tests/isa_diff.py", env!("CARGO_MANIFEST_DIR"));
     let output = Command::new("python3").args([&script, NIGHTCRAWLER, "--count", "10"]).output().unwrap();
     assert!(output.status.success(), "{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+}
+
+// Directory of the toolchain, prefix of its programs, QEMU and the processor that
+// QEMU plays. tests/toolchains.sh installs the toolchains.
+const ARCHITECTURES: [(&str, &str, &str); 9] = [
+    ("aarch64", "aarch64", "qemu-aarch64"),
+    ("armv7-eabihf", "arm", "qemu-arm"),
+    ("x86-64", "x86_64", "qemu-x86_64"),
+    ("x86-i686", "i686", "qemu-i386"),
+    ("mips32", "mips", "qemu-mips"),
+    ("mips32el", "mipsel", "qemu-mipsel"),
+    ("mips64", "mips64", "qemu-mips64"),
+    ("mips64el", "mips64el", "qemu-mips64el"),
+    ("mips64el-n32", "mips64el", "qemu-mipsn32el"),
+];
+
+fn toolchain(directory: &str, prefix: &str) -> Option<(PathBuf, PathBuf)> {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/toolchains").join(directory);
+    let suffix = if prefix == "arm" { "gnueabihf" } else { "gnu" };
+    let triple = format!("{prefix}-buildroot-linux-{suffix}");
+    let compiler = root.join(format!("bin/{triple}-gcc"));
+    compiler.exists().then(|| (compiler, root.join(triple).join("sysroot")))
+}
+
+// The engines must agree with QEMU, and `verify` compares them step by step
+#[test]
+fn programs_run_on_every_architecture() {
+    for (directory, prefix, qemu) in ARCHITECTURES {
+        let Some((compiler, sysroot)) = toolchain(directory, prefix) else {
+            eprintln!("skipped {directory}: tests/toolchains.sh installs its toolchain");
+            continue;
+        };
+        for flags in [&["-O2"][..], &["-O0", "-static"]] {
+            let program = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("everywhere-{directory}{}", flags.concat()));
+            let source = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/guest/everywhere.c");
+            let built = Command::new(&compiler).args(["-w", "-o"]).arg(&program).arg(source).args(flags).arg("-lm").output().unwrap();
+            assert!(built.status.success(), "{directory}: {}", String::from_utf8_lossy(&built.stderr));
+            let expected = run(Command::new(qemu).arg("-L").arg(&sysroot).arg(&program), b"");
+            assert_eq!(expected.status.code(), Some(7), "{qemu}");
+            for (engine, uninit) in [("interpreter", "word"), ("jit", "off"), ("jit", "word"), ("jit", "precise"), ("verify", "word")] {
+                let actual = run(Command::new(NIGHTCRAWLER).args(["run", "--engine", engine, "--uninit", uninit, "--sysroot"])
+                    .arg(&sysroot).arg(&program), b"");
+                let context = format!("{directory} {flags:?} {engine} {uninit}: {}", String::from_utf8_lossy(&actual.stderr));
+                assert_eq!(String::from_utf8_lossy(&actual.stdout), String::from_utf8_lossy(&expected.stdout), "{context}");
+                assert_eq!(actual.status.code(), Some(7), "{context}");
+            }
+        }
+    }
+}
+
+#[test]
+fn random_instructions_match_the_reference() {
+    for (arch, directory, prefix) in [
+        ("aarch64", "aarch64", "aarch64"), ("arm", "armv7-eabihf", "arm"), ("thumb", "armv7-eabihf", "arm"), ("x86_64", "x86-64", "x86_64"),
+        ("i386", "x86-i686", "i686"), ("mips", "mips32", "mips"), ("mips64el", "mips64el", "mips64el"),
+    ] {
+        if toolchain(directory, prefix).is_none() { continue; }
+        let output = Command::new("python3").arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/random_diff.py"))
+            .args([NIGHTCRAWLER, arch, "--seed", "7", "--count", "4000"]).output().unwrap();
+        let report = String::from_utf8_lossy(&output.stdout);
+        assert!(report.contains(" 0 failures"), "{arch}: {report}{}", String::from_utf8_lossy(&output.stderr));
+    }
 }

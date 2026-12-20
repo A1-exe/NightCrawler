@@ -3,17 +3,21 @@
 
 use crate::arm::{fp, neon};
 use crate::emu::{EmuExit, Emulator};
-use crate::il::fp::{INT_ARM, NAN_ARM};
-use crate::il::{mask, sext, slots, Builder, Code, Helper, Stop, Val};
+use crate::il::fp::INT_ARM;
+use crate::il::{mask, sext, slots, Builder, Code, Helper, Stop, Val, KEEP_MODE};
 use crate::lift::nzcv::Flags;
 use crate::lift::{fetch, FrontEnd};
 use crate::mmu::VirtAddr;
-use crate::state::{FP, FPCR, FPSR, NEXT_PC, RESERVED, RESERVED_SIZE, TLS};
+use crate::state::{FP, FPCR, FPSR, MODE, NEXT_PC, RESERVED, RESERVED_SIZE, TLS};
 
 const SP: usize = 31;
 
 pub struct Aarch64 {
     flags: Flags,
+    mode: u64,
+    // Rule for results that are no number
+    nan: u64,
+    nan_kind: u64,
 }
 
 fn field(instr: u32, low: u32, count: u32) -> u32 { instr >> low & ((1 << count) - 1) }
@@ -156,7 +160,10 @@ pub fn reverse_bits(b: &mut Builder, w: u8, x: Val) -> Val {
 }
 
 impl Aarch64 {
-    pub fn new() -> Self { Self { flags: Flags::new() } }
+    pub fn new(mode: u64) -> Self {
+        let (nan, nan_kind) = fp::nan_rules(mode);
+        Self { flags: Flags::new(), mode, nan, nan_kind }
+    }
 
     // General register, where 31 reads as zero
     fn x(&self, b: &mut Builder, reg: u32) -> Val {
@@ -550,10 +557,14 @@ impl Aarch64 {
                         run: read_system, args: [register as u64 & 0x7FFF, rt as u64, 0], reads: 0,
                         writes: if rt == 31 { 0 } else { 1 << rt }, addresses: 0, exact: false,
                     }),
-                    1 => b.helper(Helper {
-                        run: write_system, args: [register as u64 & 0x7FFF, rt as u64, 0],
-                        reads: if rt == 31 { 0 } else { 1 << rt }, writes: slots(&[FPCR, FPSR]), addresses: 0, exact: false,
-                    }),
+                    1 => {
+                        b.helper(Helper {
+                            run: write_system, args: [register as u64 & 0x7FFF, rt as u64, 0],
+                            reads: if rt == 31 { 0 } else { 1 << rt }, writes: slots(&[FPCR, FPSR, MODE]), addresses: 0, exact: false,
+                        });
+                        // The code behind it may follow another rule for NaN
+                        b.jump(b.pc.wrapping_add(4), KEEP_MODE);
+                    }
                     _ => return false,
                 }
             }
@@ -881,7 +892,7 @@ impl Aarch64 {
             let (mut x, y, mut z) = (self.f(b, w, rn), self.f(b, w, rm), self.f(b, w, field(instr, 10, 5)));
             if negate { z = b.alu_c(Code::Xor, 64, z, sign); }
             if negate != subtract { x = b.alu_c(Code::Xor, 64, x, sign); }
-            let result = b.fp(Code::FMa, w, x, y, z, NAN_ARM);
+            let result = b.fp(Code::FMa, w, x, y, z, self.nan);
             self.set_f(b, rd, result);
             return true;
         }
@@ -901,7 +912,7 @@ impl Aarch64 {
                     self.set_x(b, rd, result);
                 }
                 (0, 2 | 3) => {
-                    let (x, kind) = (self.xw(b, to as u8, rn), b.c(fields));
+                    let (x, kind) = (self.xw(b, to as u8, rn), b.c(fields | 5 << 16));
                     let result = b.call_fp(fp::call_from_int, x, kind, kind);
                     self.set_f(b, rd, result);
                 }
@@ -943,16 +954,16 @@ impl Aarch64 {
                 if !matches!(w, 32 | 64) { return false; }
                 let (x, y) = (self.f(b, w, rn), self.f(b, w, rm));
                 let result = match field(instr, 12, 4) {
-                    0 => b.fp(Code::FMul, w, x, y, y, NAN_ARM),
-                    1 => b.fp(Code::FDiv, w, x, y, y, NAN_ARM),
-                    2 => b.fp(Code::FAdd, w, x, y, y, NAN_ARM),
-                    3 => b.fp(Code::FSub, w, x, y, y, NAN_ARM),
+                    0 => b.fp(Code::FMul, w, x, y, y, self.nan),
+                    1 => b.fp(Code::FDiv, w, x, y, y, self.nan),
+                    2 => b.fp(Code::FAdd, w, x, y, y, self.nan),
+                    3 => b.fp(Code::FSub, w, x, y, y, self.nan),
                     opcode @ 4..=7 => {
-                        let kind = b.c(w as u64 | (opcode as u64 & 1 ^ 1) << 8 | (opcode as u64 >> 1 & 1) << 9);
+                        let kind = b.c(w as u64 | (opcode as u64 & 1 ^ 1) << 8 | (opcode as u64 >> 1 & 1) << 9 | self.nan_kind);
                         b.call_fp(fp::call_min_max, x, y, kind)
                     }
                     8 => {
-                        let product = b.fp(Code::FMul, w, x, y, y, NAN_ARM);
+                        let product = b.fp(Code::FMul, w, x, y, y, self.nan);
                         b.alu_c(Code::Xor, 64, product, 1 << (w - 1))
                     }
                     _ => return false,
@@ -980,8 +991,8 @@ impl Aarch64 {
             let to = match opcode & 3 { 0 => 32, 1 => 64, 3 => 16, _ => return false };
             if w == 0 || to == w { return false; }
             let x = self.f(b, w, rn);
-            let result = if w >= 32 && to >= 32 { b.fp(Code::FConvert, w, x, x, x, NAN_ARM) } else {
-                let kind = b.c(w as u64 | (to as u64) << 8);
+            let result = if w >= 32 && to >= 32 { b.fp(Code::FConvert, w, x, x, x, self.nan) } else {
+                let kind = b.c(w as u64 | (to as u64) << 8 | self.nan_kind);
                 b.call_fp(fp::call_convert, x, kind, kind)
             };
             self.set_f(b, rd, result);
@@ -994,11 +1005,11 @@ impl Aarch64 {
             0 => x,
             1 => b.and_c(x, sign - 1),
             2 => b.alu_c(Code::Xor, 64, x, sign),
-            3 => b.fp(Code::FSqrt, w, x, x, x, NAN_ARM),
+            3 => b.fp(Code::FSqrt, w, x, x, x, self.nan),
             // FRINTN, P, M, Z, A, X, I
             8..=12 | 14 | 15 => {
                 let (mode, exact) = match opcode { 14 => (5, 1), 15 => (5, 0), _ => (opcode as u64 - 8, 0) };
-                let kind = b.c(w as u64 | mode << 8 | exact << 11);
+                let kind = b.c(w as u64 | mode << 8 | exact << 11 | self.nan_kind);
                 b.call_fp(fp::call_round, x, kind, kind)
             }
             _ => return false,
@@ -1034,7 +1045,7 @@ impl Aarch64 {
                     // An unsigned 32-bit integer fits a signed wider one
                     b.fp(Code::FFromInt, 64, x, x, x, w as u64)
                 } else {
-                    let kind = b.c(w as u64 | 64 << 8);
+                    let kind = b.c(w as u64 | 64 << 8 | 5 << 16);
                     b.call_fp(fp::call_from_int, x, kind, kind)
                 };
                 self.set_f(b, rd, result);
@@ -1129,7 +1140,7 @@ impl Aarch64 {
                             let sign = if size & 2 != 0 { 1u64 << 63 } else { 0 };
                             let out: [Val; 2] = std::array::from_fn(|i| {
                                 let x = b.alu_c(Code::Xor, 64, n[i], sign);
-                                b.fp(Code::FMa, 64, x, m[i], old[i], NAN_ARM)
+                                b.fp(Code::FMa, 64, x, m[i], old[i], self.nan)
                             });
                             self.set_vector(b, true, rd, out[0], out[1]);
                             return true;
@@ -1138,7 +1149,7 @@ impl Aarch64 {
                     };
                     let out: [Val; 2] = std::array::from_fn(|i| {
                         if i == 1 && !q { return n[1]; }
-                        if w == 64 { b.fp(code[1], 64, n[i], m[i], m[i], NAN_ARM) } else { b.fp(code[0], 32, n[i], m[i], m[i], NAN_ARM) }
+                        if w == 64 { b.fp(code[1], 64, n[i], m[i], m[i], self.nan) } else { b.fp(code[0], 32, n[i], m[i], m[i], self.nan) }
                     });
                     self.set_vector(b, q, rd, out[0], out[1]);
                     return true;
@@ -1492,6 +1503,8 @@ impl FrontEnd for Aarch64 {
         if !known { b.stop(Stop::Illegal, instr as u64); }
         Ok(next)
     }
+
+    fn mode(&self) -> u64 { self.mode }
 }
 
 #[cfg(test)]

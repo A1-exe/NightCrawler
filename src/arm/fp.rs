@@ -2,13 +2,22 @@
 // repeats, how conversions round and saturate, and the estimate instructions.
 
 use crate::emu::Emulator;
-use crate::il::fp::{fix_nan, NAN_ARM, ROUND_SHIFT};
+use crate::il::fp::{fix_nan, NAN_ARM, NAN_CANONICAL, ROUND_SHIFT};
 use crate::il::mask;
 use crate::softfloat::{self as soft, Env, Format, Round, D, DZ, H, NV, NX, OF, S, UF};
-use crate::state::{FPCR, FPSR, MXCSR};
+use crate::state::{FPCR, FPSR, MODE, MXCSR};
 
 // Bits of the control register
 const DEFAULT_NAN: u64 = 1 << 25;
+// Bit of the decoder mode that says the same, because the rule for NaN is a part of
+// the translated code
+pub const NAN_MODE: u64 = 2;
+
+// Rule for results that are no number in a decoder mode, and the same for the
+// functions below
+pub fn nan_rules(mode: u64) -> (u64, u64) {
+    if mode & NAN_MODE != 0 { (NAN_CANONICAL, ALWAYS_DEFAULT) } else { (NAN_ARM, 0) }
+}
 const FLUSH: u64 = 1 << 24;
 // Saturation flag of the status register
 pub const QC: u64 = 1 << 27;
@@ -35,6 +44,8 @@ pub fn set_control(emu: &mut Emulator, val: u64) {
     emu.regs.set(FPCR, val & 0x07F7_9F00);
     let rounding = [0, 2, 1, 3][(val >> 22 & 3) as usize];
     let flush = if val & FLUSH != 0 { 1 << 15 | 1 << 6 } else { 0 };
+    let mode = if val & DEFAULT_NAN != 0 { NAN_MODE } else { 0 };
+    emu.regs.set(MODE, emu.regs.get(MODE) & !NAN_MODE | mode);
     emu.regs.set(MXCSR, emu.regs.get(MXCSR) & 0x3F | 0x1F80 | rounding << ROUND_SHIFT | flush);
 }
 
@@ -330,13 +341,16 @@ pub fn recip_table(scaled: u64) -> u64 { ((1 << 19) / (scaled * 2 + 1) + 1) / 2 
 // ---- Functions for `Code::Call` ----
 //
 // They run with the guest's settings in the host register, so the environment
-// comes from there and the flags go back there.
+// comes from there and the flags go back there. `kind` describes the operation.
 
-pub fn with_host<T>(f: impl FnOnce(&mut FpEnv) -> T) -> T {
+// Bit of `kind` that asks for the default NaN in place of an operand
+pub const ALWAYS_DEFAULT: u64 = 1 << 40;
+
+pub fn with_host<T>(kind: u64, f: impl FnOnce(&mut FpEnv) -> T) -> T {
     let mut host = 0u32;
     unsafe { std::arch::asm!("stmxcsr [{}]", in(reg) &mut host, options(nostack)); }
     let rm = [Round::NearestEven, Round::Down, Round::Up, Round::ToZero][(host >> ROUND_SHIFT & 3) as usize];
-    let mut env = FpEnv { env: Env { rm, flags: 0 }, default_nan: false, flush: host >> 15 & 1 != 0, saturated: false };
+    let mut env = FpEnv { env: Env { rm, flags: 0 }, default_nan: kind & ALWAYS_DEFAULT != 0, flush: host >> 15 & 1 != 0, saturated: false };
     let result = f(&mut env);
     if env.env.flags != 0 {
         host |= host_flags(env.env.flags) as u32;
@@ -354,12 +368,12 @@ fn rounding(mode: u64, env: &FpEnv) -> Round {
 // `kind` holds the width, then 1 for the maximum, then 1 for the variant that
 // prefers numbers
 pub extern "C" fn call_min_max(a: u64, b: u64, kind: u64) -> u64 {
-    with_host(|env| env.min_max(kind as u8, a, b, kind >> 8 & 1 != 0, kind >> 9 & 1 != 0))
+    with_host(kind, |env| env.min_max(kind as u8, a, b, kind >> 8 & 1 != 0, kind >> 9 & 1 != 0))
 }
 
 // `kind` holds the width, the rounding mode, and 1 to report inexact results
 pub extern "C" fn call_round(a: u64, kind: u64, _: u64) -> u64 {
-    with_host(|env| {
+    with_host(kind, |env| {
         let rm = rounding(kind >> 8 & 7, env);
         env.round(kind as u8, a, rm, kind >> 11 & 1 != 0)
     })
@@ -368,7 +382,7 @@ pub extern "C" fn call_round(a: u64, kind: u64, _: u64) -> u64 {
 // `kind` holds the width of the number, the width of the integer, the rounding
 // mode, 1 for signed integers, and the number of fraction bits
 pub extern "C" fn call_to_int(a: u64, kind: u64, _: u64) -> u64 {
-    with_host(|env| {
+    with_host(kind, |env| {
         let rm = rounding(kind >> 16 & 7, env);
         env.to_int(kind as u8, (kind >> 8) as u8, a, kind >> 19 & 1 != 0, rm, (kind >> 24) as u32)
     })
@@ -376,12 +390,15 @@ pub extern "C" fn call_to_int(a: u64, kind: u64, _: u64) -> u64 {
 
 // The same order for the other direction
 pub extern "C" fn call_from_int(a: u64, kind: u64, _: u64) -> u64 {
-    with_host(|env| env.from_int((kind >> 8) as u8, kind as u8, a, kind >> 19 & 1 != 0, (kind >> 24) as u32))
+    with_host(kind, |env| {
+        env.env.rm = rounding(kind >> 16 & 7, env);
+        env.from_int((kind >> 8) as u8, kind as u8, a, kind >> 19 & 1 != 0, (kind >> 24) as u32)
+    })
 }
 
 // `kind` holds both widths
 pub extern "C" fn call_convert(a: u64, kind: u64, _: u64) -> u64 {
-    with_host(|env| env.convert(kind as u8, (kind >> 8) as u8, a))
+    with_host(kind, |env| env.convert(kind as u8, (kind >> 8) as u8, a))
 }
 
 #[cfg(test)]

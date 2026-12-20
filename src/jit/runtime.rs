@@ -175,13 +175,13 @@ extern "C" fn slow_forget(emu: *mut Emulator, start: u64, end: u64) {
 extern "C" fn run_helper(emu: *mut Emulator, helper: *const Helper, remaining: u64) -> u64 {
     let (emu, helper) = unsafe { (&mut *emu, &*helper) };
     emu.instret = emu.budget_end - remaining;
-    let version = emu.memory.code_version;
+    let (version, mode) = (emu.memory.code_version, emu.regs.get(MODE));
     match emu.run_helper(helper) {
         Err(exit) => {
             emu.failure = Some(exit);
             1
         }
-        Ok(()) if emu.taint.any() || emu.memory.code_version != version => 2,
+        Ok(()) if emu.taint.any() || (emu.memory.code_version, emu.regs.get(MODE)) != (version, mode) => 2,
         Ok(()) => 0,
     }
 }
@@ -398,6 +398,7 @@ pub fn emit_dispatch(a: &mut Asm, opts: &Options, key: u8) {
 
 // Key of a block in the lookup table, and the position of its entry
 pub fn table_key(opts: &Options, pc: u64, mode: u64) -> (u64, usize) {
+    let mode = if opts.has_modes { mode } else { 0 };
     (pc.wrapping_add(mode << 48), (pc >> opts.shift) as usize & (TABLE_SIZE - 1))
 }
 

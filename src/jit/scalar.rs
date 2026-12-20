@@ -62,7 +62,7 @@ enum Cold {
     Load { slow: Label, back: Label, addr: u8, into: Place, w: u8, extend: u8, wide: u64, exit: Exit },
     Store { slow: Label, back: Label, addr: u8, val: Src, w: u8, exit: Exit },
     // Leave for another block, with the edge to report
-    Go { at: Label, target: u64, mode: Option<u64>, edge: Option<usize>, exit: Exit },
+    Go { at: Label, target: u64, mode: Option<u64>, changes: bool, edge: Option<usize>, exit: Exit },
     Trap { at: Label, stop: u64, operand: Src, exit: Exit },
     Edge { at: Label, back: Label, index: Option<usize> },
     FixNan { at: Label, back: Label, rule: u64, operands: [Src; 3], x: u8 },
@@ -716,7 +716,9 @@ impl Gen<'_> {
                 let at = self.a.label();
                 let cond = self.decide(test);
                 self.a.jump_if(cond, at);
-                self.cold.push(Cold::Go { at, target: op.imm, mode: self.mode, edge: taken, exit });
+                let mode = if op.code == Leave && op.c as u64 != KEEP_MODE { Some(op.c as u64) } else { self.mode };
+                let changes = mode != self.mode;
+                self.cold.push(Cold::Go { at, target: op.imm, mode, changes, edge: taken, exit });
                 if let Some(index) = passed { self.count_edge(index); }
             }
             Trap => {
@@ -1415,9 +1417,10 @@ impl Gen<'_> {
                     self.a.jump_if(Cond::AboveEqual, back);
                     self.give_up(&exit);
                 }
-                Cold::Go { at, target, mode, edge, exit } => {
+                Cold::Go { at, target, mode, changes, edge, exit } => {
                     self.a.bind(at);
                     self.settle(&exit);
+                    if let (true, Some(mode)) = (changes, mode) { self.set_slot(MODE, mode); }
                     if let Some(index) = edge {
                         let first = self.a.label();
                         let on = self.a.label();
