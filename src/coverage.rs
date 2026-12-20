@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
-use crate::state::Bank;
+use crate::state::{Bank, Touched};
 
 pub const MAP_SIZE: usize = 1 << 16;
 
@@ -29,12 +29,14 @@ pub enum Mode {
 
 pub struct Coverage {
     pub mode: Mode,
-    // Executions of each edge, up to 255. The bytes of a group's lanes interleave.
+    // One byte per edge: 0 for an edge that never ran, otherwise 256 minus the
+    // number of times, up to 255. Generated code then counts with a single
+    // subtraction, whose flags report both the first time and the limit. The
+    // bytes of a group's lanes interleave.
     pub counts: *mut u8,
+    // Edges that any lane counted, so that a reset need not scan the whole map
+    touched: *mut Touched,
     bank: Arc<Bank>,
-    // Edges with a count, so that a reset need not scan the whole map
-    pub touched: Box<[u16; MAP_SIZE]>,
-    pub touched_len: usize,
     // Operands that differed, in the order of their first occurrence
     pub comparisons: Vec<(u64, u64)>,
     known: HashSet<(u64, u64)>,
@@ -74,9 +76,8 @@ impl Coverage {
         Self {
             mode: Mode::Off,
             counts: bank.counts(lane),
+            touched: bank.touched(),
             bank: bank.clone(),
-            touched: vec![0; MAP_SIZE].try_into().unwrap(),
-            touched_len: 0,
             comparisons: Vec::new(),
             known: HashSet::new(),
             per_instruction: HashMap::new(),
@@ -84,8 +85,17 @@ impl Coverage {
     }
 
     pub fn clear(&mut self) {
-        for i in 0..self.touched_len { *self.counter(self.touched[i] as usize) = 0; }
-        self.touched_len = 0;
+        let touched = unsafe { &mut *self.touched };
+        let mut kept = 0;
+        for i in 0..touched.len {
+            let index = touched.list[i];
+            *self.counter(index as usize) = 0;
+            if self.bank.lanes > 1 && !self.is_fresh(index as usize) {
+                touched.list[kept] = index;
+                kept += 1;
+            }
+        }
+        touched.len = kept;
         if !self.comparisons.is_empty() {
             self.comparisons.clear();
             self.known.clear();
@@ -101,7 +111,13 @@ impl Coverage {
 
     fn count(&self, index: usize) -> u8 {
         assert!(index < MAP_SIZE);
-        unsafe { *self.counts.add(index * self.bank.lanes) }
+        unsafe { (*self.counts.add(index * self.bank.lanes)).wrapping_neg() }
+    }
+
+    // Whether no lane has counted this edge
+    fn is_fresh(&self, index: usize) -> bool {
+        let row = self.bank.counts(0);
+        (0..self.bank.lanes).all(|lane| unsafe { *row.add(index * self.bank.lanes + lane) } == 0)
     }
 
     #[inline(always)]
@@ -113,13 +129,16 @@ impl Coverage {
 
     #[inline(always)]
     pub fn hit(&mut self, index: usize) {
-        let count = self.counter(index);
-        let before = *count;
-        *count = before.saturating_add(1);
-        if before == 0 {
-            self.touched[self.touched_len] = index as u16;
-            self.touched_len += 1;
+        let before = *self.counter(index);
+        if before == 0 && self.is_fresh(index) {
+            let touched = unsafe { &mut *self.touched };
+            touched.list[touched.len] = index as u16;
+            touched.len += 1;
         }
+        *self.counter(index) = match before {
+            1 => 1,
+            _ => before.wrapping_sub(1),
+        };
     }
 
     // Record the operands of the comparison at `pc`
@@ -141,7 +160,9 @@ impl Coverage {
 
     // Edges of this run with their buckets
     pub fn edges(&self) -> impl Iterator<Item = (usize, u8)> + '_ {
-        self.touched[..self.touched_len].iter().map(|&i| (i as usize, bucket(self.count(i as usize))))
+        let touched = unsafe { &*self.touched };
+        let counts = touched.list[..touched.len].iter().map(|&i| (i as usize, bucket(self.count(i as usize))));
+        counts.filter(|&(_, bucket)| bucket != 0)
     }
 
     // Number that identifies the edges and buckets, whatever their order
@@ -186,16 +207,23 @@ mod tests {
 
     #[test]
     fn counts_saturate_and_clear() {
-        let mut coverage = Coverage::new(&Bank::new(4), 2);
+        let bank = Bank::new(4);
+        let mut coverage = Coverage::new(&bank, 2);
         coverage.edge(0x1000, 0x1004);
-        assert_eq!(coverage.touched_len, 0);
+        assert_eq!(coverage.edges().count(), 0);
         coverage.mode = Mode::Edges;
+        let mut other = Coverage::new(&bank, 3);
+        other.mode = Mode::Edges;
+        other.edge(0x1000, 0x1004);
         for _ in 0..1000 { coverage.edge(0x1000, 0x1004); }
         coverage.edge(0x1000, 0x1010);
         let edges: Vec<_> = coverage.edges().collect();
         assert_eq!(edges, [(edge_index(0x1000, 0x1004), 128), (edge_index(0x1000, 0x1010), 1)]);
         coverage.clear();
         assert!((0..MAP_SIZE).all(|index| coverage.count(index) == 0));
+        assert_eq!(other.edges().collect::<Vec<_>>(), [(edge_index(0x1000, 0x1004), 1)]);
+        other.clear();
+        assert_eq!(unsafe { (*bank.touched()).len }, 0);
     }
 
     #[test]

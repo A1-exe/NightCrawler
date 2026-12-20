@@ -52,6 +52,13 @@ pub const HOST_SLOTS: usize = 128;
 pub const MXCSR: usize = SLOTS;
 pub const MXCSR_DEFAULT: u64 = 0x1F80;
 
+// Edges that at least one lane of a group has counted
+#[repr(C)]
+pub struct Touched {
+    pub len: usize,
+    pub list: [u16; MAP_SIZE],
+}
+
 // Host memory for the registers and the edge counters of a group
 pub struct Bank {
     pages: Pages,
@@ -61,7 +68,8 @@ pub struct Bank {
 impl Bank {
     pub fn new(lanes: usize) -> Arc<Self> {
         assert!(lanes.is_power_of_two());
-        Arc::new(Self { pages: Pages::new(((SLOTS + HOST_SLOTS) * 8 + MAP_SIZE) * lanes), lanes })
+        let len = ((SLOTS + HOST_SLOTS) * 8 + MAP_SIZE) * lanes + size_of::<Touched>();
+        Arc::new(Self { pages: Pages::new(len), lanes })
     }
 
     fn slots(&self, lane: usize) -> *mut u64 {
@@ -71,6 +79,10 @@ impl Bank {
     // Counter of edge 0. The counters of the lanes lie next to each other.
     pub fn counts(&self, lane: usize) -> *mut u8 {
         unsafe { self.pages.base.add((SLOTS + HOST_SLOTS) * 8 * self.lanes + lane) }
+    }
+
+    pub fn touched(&self) -> *mut Touched {
+        unsafe { self.counts(0).add(MAP_SIZE * self.lanes) as *mut Touched }
     }
 }
 
@@ -133,6 +145,9 @@ impl Taint {
     pub fn new() -> Self {
         Self { live: 0, live_v: 0, bits: [0; SLOTS], origins: [0; SLOTS + 32] }
     }
+
+    // Whether any of these slots holds undefined bits
+    pub fn overlaps(&self, slots: u128) -> bool { self.live & slots != 0 }
 
     #[inline(always)]
     pub fn any(&self) -> bool {

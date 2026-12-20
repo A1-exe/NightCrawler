@@ -110,7 +110,13 @@ impl Blocks {
 
 // How to run translated blocks
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EngineKind { Interpreter, Jit, Vector }
+pub enum EngineKind {
+    Interpreter,
+    Jit,
+    Vector,
+    // Run generated code and the interpreter, and compare them
+    Verify,
+}
 
 // State of one guest process on one lane
 pub struct Emulator {
@@ -139,6 +145,10 @@ pub struct Emulator {
     pub instret_limit: u64,
     // Count at which `run` looks after threads, timers and the limit
     pub next_event: u64,
+    // Count at which the running piece of generated code has to stop
+    pub budget_end: u64,
+    // Error of a helper that generated code called
+    pub failure: Option<EmuExit>,
 
     // Threads and signals
     pub process: Process,
@@ -210,6 +220,8 @@ impl Emulator {
             instret: 0,
             instret_limit: u64::MAX,
             next_event: u64::MAX,
+            budget_end: 0,
+            failure: None,
             process: Process::new(),
             check_heap: true,
             heap_calls: HashMap::new(),
@@ -255,6 +267,8 @@ impl Emulator {
                 instret: self.instret,
                 instret_limit: self.instret_limit,
                 next_event: self.next_event,
+                budget_end: 0,
+                failure: None,
                 process: self.process.clone(),
                 check_heap: self.check_heap,
                 heap_calls: self.heap_calls.clone(),
@@ -402,6 +416,7 @@ impl Emulator {
                 EngineKind::Interpreter => self.translation().and_then(|block| {
                     self.interpret(&block, self.next_event - self.instret)
                 }),
+                EngineKind::Verify => self.run_verified(),
                 _ => self.run_generated(),
             };
             match result {

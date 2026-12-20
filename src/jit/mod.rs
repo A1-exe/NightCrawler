@@ -1,7 +1,244 @@
-use crate::emu::{EmuExit, Emulator};
+// Runs blocks as machine code.
+//
+// The engine translates each block on its first visit and links it to the
+// blocks around it, so that a loop never leaves generated code. The interpreter
+// steps in where generated code gives up: accesses that fault or that touch
+// uninitialized memory, undefined bits in registers, and the last few
+// instructions before an event.
 
-pub struct Engine {}
+pub mod asm;
+pub mod runtime;
+pub mod scalar;
+pub mod verify;
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use crate::coverage::Mode;
+use crate::emu::{EmuExit, Emulator};
+use crate::host::CodePages;
+use crate::il::{Block, Code, Stop};
+use crate::jit::runtime::*;
+use crate::state::MODE;
+
+// Size of the code area. Only the pages in use cost memory.
+const CODE_SIZE: usize = 128 << 20;
+// Room that one block may need
+const RESERVE: usize = 1 << 20;
+
+// Cached translation of one block
+#[derive(Clone)]
+struct Entry {
+    // Address of the code in the executable mapping, or 0 if only the
+    // interpreter can run this block
+    code: u64,
+    // Distance to the code behind the budget check
+    body: u64,
+    block: Arc<Block>,
+}
+
+// Translations of one version of the code
+struct Cache {
+    entries: HashMap<(u64, u64), Entry>,
+    // Pairs of key and address for indirect jumps
+    table: Box<[[u64; 2]]>,
+}
+
+impl Cache {
+    fn new() -> Self {
+        Self { entries: HashMap::new(), table: vec![[!0, 0]; TABLE_SIZE].into_boxed_slice() }
+    }
+}
+
+pub struct Engine {
+    opts: Options,
+    pages: CodePages,
+    used: usize,
+    // End of the thunks, where the blocks start
+    start: usize,
+    caches: HashMap<u64, Cache>,
+    links: Vec<Link>,
+    // Number of times that the code area overflowed
+    generation: u64,
+    // Return after each block, and the last block that ran. `verify` uses this
+    // to find faulty ones.
+    single: bool,
+    last: Option<Arc<Block>>,
+}
+
+type Enter = extern "C" fn(code: u64, slots: *mut u64, contents: *mut u8, permissions: *mut u8, budget: i64) -> Pair;
+
+// Longest run without a look at the clock. It keeps the budget positive.
+const MAX_BUDGET: u64 = 1 << 48;
+
+impl Engine {
+    pub fn new(emu: &Emulator) -> Self {
+        let mut opts = Options::new(emu);
+        let pages = CodePages::new(CODE_SIZE);
+        let thunks = write_thunks(&mut opts, 0);
+        let mut engine = Self { opts, pages, used: 0, start: 0, caches: HashMap::new(), links: Vec::new(), generation: 0, single: false, last: None };
+        engine.append(&thunks);
+        engine.start = engine.used;
+        engine
+    }
+
+    fn append(&mut self, code: &[u8]) -> usize {
+        let at = self.used;
+        assert!(at + code.len() <= self.pages.len);
+        // SAFETY: the assertion keeps the copy inside the mapping
+        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), self.pages.write.add(at), code.len()); }
+        self.used = (at + code.len()).next_multiple_of(16);
+        at
+    }
+
+    // Let a jump lead to `target`
+    fn patch(&mut self, at: usize, target: usize) {
+        let distance = (target as i64 - (at + 4) as i64) as i32;
+        unsafe { (self.pages.write.add(at) as *mut i32).write_unaligned(distance); }
+    }
+
+    // The translation of the code at the program counter
+    fn translate(&mut self, emu: &mut Emulator) -> Result<Entry, EmuExit> {
+        let (version, key) = (emu.memory.code_version, (emu.pc(), emu.regs.get(MODE)));
+        if let Some(entry) = self.caches.get(&version).and_then(|cache| cache.entries.get(&key)) { return Ok(entry.clone()); }
+        let block = emu.translation()?;
+        if self.used + RESERVE > self.pages.len {
+            // Start over with an empty code area
+            self.used = self.start;
+            self.caches.clear();
+            self.links.clear();
+            self.generation += 1;
+        }
+        let mut entry = Entry { code: 0, body: 0, block: block.clone() };
+        if let Some(mut unit) = scalar::compile(&block, &self.opts, self.used, self.links.len()) {
+            let at = self.append(&unit.code);
+            entry.code = self.pages.exec as u64 + at as u64;
+            entry.body = unit.body as u64;
+            self.links.append(&mut unit.links);
+        }
+        self.caches.entry(version).or_insert_with(Cache::new).entries.insert(key, entry.clone());
+        Ok(entry)
+    }
+
+    pub fn run(&mut self, emu: *mut Emulator) -> Result<(), EmuExit> {
+        // SAFETY: generated code reaches the emulator through a raw pointer, so
+        // this function never holds a reference across a call of it
+        let emu = || unsafe { &mut *emu };
+        prepare_slots(emu());
+        let enter: Enter = unsafe { std::mem::transmute(self.pages.exec.add(self.opts.thunks.enter)) };
+        let layout = emu().memory.layout();
+        let slots = emu().regs.base;
+        // Jump that waits for the translation at the program counter
+        let mut waiting: Option<(u64, u64, usize)> = None;
+        loop {
+            let left = emu().next_event.saturating_sub(emu().instret).min(MAX_BUDGET);
+            if left == 0 { return Ok(()); }
+            let version = emu().memory.code_version;
+            let entry = self.translate(emu())?;
+            if entry.code == 0 {
+                emu().interpret(&entry.block, left)?;
+                waiting = None;
+                continue;
+            }
+            let cache = self.caches.get_mut(&version).unwrap();
+            let (key, at) = table_key(&self.opts, emu().pc(), emu().regs.get(MODE));
+            cache.table[at] = [key, entry.code];
+            let table = cache.table.as_ptr() as u64;
+            if let Some((from, generation, at)) = waiting.take() {
+                if (from, generation) == (version, self.generation) {
+                    self.patch(at, (entry.code - self.pages.exec as u64) as usize);
+                }
+            }
+            let tainted = emu().taint.any();
+            let block = &entry.block;
+            let single = (tainted || self.single) && left >= block.insns as u64;
+            if tainted && (emu().taint.overlaps(block.reads) || !block.helpers.is_empty() || !single) {
+                emu().interpret(block, left)?;
+                continue;
+            }
+            emu().regs.set(TABLE, table);
+            let source = emu().jump_source;
+            emu().regs.set(JUMP_SOURCE, source);
+
+            // With undefined bits around, the code must return after one block.
+            // A negative budget makes the next check fail.
+            let (code, budget) = match single {
+                true => (entry.code + entry.body, -(MAX_BUDGET as i64)),
+                false => (entry.code, left as i64),
+            };
+            let base = emu().instret;
+            emu().budget_end = base.wrapping_add(budget as u64);
+            let Pair { first, second } = enter(code, slots, layout.contents, layout.permissions, budget);
+            let emu = emu();
+            let spent = budget.wrapping_sub(emu.regs.get(BUDGET) as i64) as u64;
+            emu.jump_source = emu.regs.get(JUMP_SOURCE);
+            if single {
+                // The check that the code skipped would have subtracted these
+                let ran = spent.wrapping_add(block.insns as u64);
+                emu.instret = base + ran;
+                if tainted { emu.define_written(block, ran); }
+            } else {
+                emu.instret = base + spent;
+            }
+
+            match Reason::from(first) {
+                Reason::Link => {
+                    let link = self.links[second as usize];
+                    emu.set_pc(link.pc);
+                    waiting = Some((version, self.generation, link.at));
+                }
+                Reason::Miss | Reason::Continue => {}
+                Reason::Budget if single => {}
+                Reason::Budget => {
+                    let block = emu.translation()?;
+                    emu.interpret(&block, emu.next_event - emu.instret)?;
+                }
+                Reason::Interpret => {
+                    let block = emu.translation()?;
+                    emu.interpret(&block, emu.next_event - emu.instret)?;
+                }
+                Reason::Stop => {
+                    let operand = emu.regs.get(EXIT_ARG);
+                    return Err(Emulator::stopped(Stop::from(second), emu.pc(), operand));
+                }
+                Reason::Error => return Err(emu.failure.take().expect("a helper failed")),
+            }
+            if self.single {
+                self.last = Some(entry.block.clone());
+                return Ok(());
+            }
+        }
+    }
+}
 
 impl Emulator {
-    pub fn run_generated(&mut self) -> Result<(), EmuExit> { todo!() }
+    // After the first `count` instructions of a block: the slots that they wrote
+    // now hold defined values
+    fn define_written(&mut self, block: &Block, count: u64) {
+        if !self.taint.overlaps(block.writes) { return; }
+        let mut started = 0;
+        for op in &block.ops {
+            match op.code {
+                Code::Insn if started == count => return,
+                Code::Insn => started += 1,
+                Code::Set => self.taint.set(op.imm as usize, 0, 0),
+                _ => {}
+            }
+        }
+    }
+
+    // Run generated code up to the next event
+    pub fn run_generated(&mut self) -> Result<(), EmuExit> {
+        if self.coverage.mode == Mode::Trace {
+            let block = self.translation()?;
+            return self.interpret(&block, self.next_event - self.instret);
+        }
+        let mut engine = match self.jit.take() {
+            Some(engine) if engine.opts.edges == (self.coverage.mode == Mode::Edges) => engine,
+            _ => Box::new(Engine::new(self)),
+        };
+        let result = engine.run(self);
+        self.jit = Some(engine);
+        result
+    }
 }

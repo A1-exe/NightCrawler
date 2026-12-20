@@ -5,7 +5,7 @@
 use crate::coverage::Mode;
 use crate::emu::{EmuExit, Emulator};
 use crate::il::taint::{compares, undefined, Bits};
-use crate::il::{eval, fp, is_integer, mask, Block, Code, Stop, KEEP_MODE};
+use crate::il::{eval, fp, is_integer, mask, Block, Code, Helper, Stop, KEEP_MODE};
 use crate::mmu::{Undefined, VirtAddr};
 use crate::state::{FP, MODE, MXCSR, PC, SLOTS};
 
@@ -25,6 +25,23 @@ impl Emulator {
         let result = self.interpret_with(block, limit, &mut scratch);
         self.scratch = scratch;
         result
+    }
+
+    // Run a helper and track undefined bits on its behalf
+    pub fn run_helper(&mut self, helper: &Helper) -> Result<(), EmuExit> {
+        if helper.exact || !self.taint.any() { return (helper.run)(self, helper.args); }
+        let mut origin = None;
+        for slot in 0..SLOTS {
+            if helper.addresses >> slot & 1 != 0 { self.require(slot)?; }
+            if helper.reads >> slot & 1 != 0 && self.taint.get(slot) != 0 { origin.get_or_insert(self.taint.origin(slot)); }
+        }
+        (helper.run)(self, helper.args)?;
+        for slot in (0..SLOTS).filter(|slot| helper.writes >> slot & 1 != 0) {
+            // Only data may stay undefined
+            let data = slot < 32 || slot >= FP;
+            self.taint.set(slot, if data && origin.is_some() { !0 } else { 0 }, origin.unwrap_or(0));
+        }
+        Ok(())
     }
 
     fn interpret_with(&mut self, block: &Block, limit: u64, scratch: &mut Scratch) -> Result<(), EmuExit> {
@@ -75,12 +92,12 @@ impl Emulator {
             } else {
                 match op.code {
                     Code::Insn => {
+                        // Everything before this point took effect
+                        if i > 0 { self.instret += 1; }
                         if done == limit {
                             self.regs.set(PC, op.imm);
                             return Ok(());
                         }
-                        // Everything before this point took effect
-                        if i > 0 { self.instret += 1; }
                         done += 1;
                         pc = op.imm;
                         continue;
@@ -139,23 +156,7 @@ impl Emulator {
                     Code::Helper => {
                         let helper = &block.helpers[op.imm as usize];
                         self.regs.set(PC, pc);
-                        let mut origin = None;
-                        if tainted && !helper.exact {
-                            for slot in 0..SLOTS {
-                                if helper.addresses >> slot & 1 != 0 { self.require(slot)?; }
-                                if helper.reads >> slot & 1 != 0 && self.taint.get(slot) != 0 {
-                                    origin.get_or_insert(self.taint.origin(slot));
-                                }
-                            }
-                        }
-                        (helper.run)(self, helper.args)?;
-                        if tainted && !helper.exact {
-                            for slot in (0..SLOTS).filter(|slot| helper.writes >> slot & 1 != 0) {
-                                // Only data may stay undefined
-                                let data = slot < 32 || slot >= FP;
-                                self.taint.set(slot, if data && origin.is_some() { !0 } else { 0 }, origin.unwrap_or(0));
-                            }
-                        }
+                        self.run_helper(helper)?;
                         if self.taint.any() { start_taint!(i); }
                         continue;
                     }

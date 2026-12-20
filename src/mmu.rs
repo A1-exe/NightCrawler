@@ -24,6 +24,9 @@ pub enum PermBit {
     Freed           = 1 << 5,
     // Uninitialized byte whose exact state stands in `Mmu::shadows`
     Shadowed        = 1 << 6,
+    // Writable byte in a block that no write has touched since the last reset.
+    // The first write to such a block has to note it for the next reset.
+    Clean           = 1 << 7,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -112,8 +115,8 @@ pub enum MmuError {
     OutOfMemory(String),
 }
 
-// Host memory behind a group of lanes: the contents, then one word per dirty
-// block, then the permissions. All three interleave the lanes word by word.
+// Host memory behind a group of lanes: the contents, then the permissions. Both
+// interleave the lanes word by word.
 struct Storage {
     pages: Pages,
     size: usize,
@@ -123,13 +126,8 @@ struct Storage {
 impl Storage {
     fn new(size: usize, lanes: usize) -> Self {
         assert!(lanes.is_power_of_two());
-        let map = Self::dirty_size(size, lanes);
         // The spare page lets generated code load a whole vector at the very end
-        Self { pages: Pages::new(2 * size * lanes + map + PAGE_SIZE), size, lanes }
-    }
-
-    fn dirty_size(size: usize, lanes: usize) -> usize {
-        (size / DIRTY_BLOCK_SIZE * WORD * lanes).next_multiple_of(64)
+        Self { pages: Pages::new(2 * size * lanes + PAGE_SIZE), size, lanes }
     }
 }
 
@@ -138,8 +136,6 @@ impl Storage {
 pub struct Layout {
     pub contents: *mut u8,
     pub permissions: *mut u8,
-    // Distance from the dirty words back from `permissions`
-    pub dirty: usize,
     pub size: usize,
     pub lanes: usize,
 }
@@ -168,8 +164,10 @@ pub struct Mmu {
     store: Arc<Storage>,
     pub lane: usize,
 
-    // Blocks that this lane changed since the fork or the last reset
+    // Blocks that this lane changed since the fork or the last reset, and one bit
+    // for each block that tells whether the list holds it
     dirty: Vec<u32>,
+    dirty_map: Vec<u64>,
     // Blocks that were already in use at the fork
     inherited: Arc<Vec<u32>>,
 
@@ -237,6 +235,7 @@ impl Mmu {
             store:       Arc::new(Storage::new(size, 1)),
             lane:        0,
             dirty:       Vec::new(),
+            dirty_map:   vec![0; Self::map_len(size)],
             inherited:   Arc::new(Vec::new()),
             alloc_base:  VirtAddr(0x10000),
             alloc_end:   size,
@@ -251,6 +250,10 @@ impl Mmu {
             code:        Vec::new(),
             code_version: 0,
         }
+    }
+
+    fn map_len(size: usize) -> usize {
+        (size / DIRTY_BLOCK_SIZE).div_ceil(64)
     }
 
     // Fork from the existing MMU
@@ -270,6 +273,7 @@ impl Mmu {
                 store: store.clone(),
                 lane,
                 dirty: Vec::new(),
+                dirty_map: vec![0; Self::map_len(self.len())],
                 inherited: blocks.clone(),
                 alloc_base: self.alloc_base,
                 alloc_end: self.alloc_end,
@@ -291,23 +295,22 @@ impl Mmu {
         }).collect()
     }
 
-    // Copy the contents and permissions of one block from another address space
+    // Copy the contents and permissions of one block from another address space.
+    // The block then counts as clean.
+    #[inline(always)]
     fn copy_block(&mut self, other: &Mmu, block: usize) {
         let start = block * DIRTY_BLOCK_SIZE;
         let (into, from) = (self.layout(), other.layout());
-        let copy = |target: *mut u8, source: *const u8| unsafe {
-            if into.lanes == 1 && from.lanes == 1 {
-                core::ptr::copy_nonoverlapping(source.add(start), target.add(start), DIRTY_BLOCK_SIZE);
-                return;
+        let word = |base: *mut u8, lanes: usize, i: usize| unsafe { (base.add(start * lanes) as *mut u64).add(i * lanes) };
+        let writable = u64::from_ne_bytes([PermBit::Write as u8; 8]);
+        const SHIFT: u32 = (PermBit::Clean as u8 / PermBit::Write as u8).trailing_zeros();
+        for i in 0..DIRTY_BLOCK_SIZE / WORD {
+            unsafe {
+                *word(into.contents, into.lanes, i) = *word(from.contents, from.lanes, i);
+                let perms = *word(from.permissions, from.lanes, i);
+                *word(into.permissions, into.lanes, i) = perms | (perms & writable) << SHIFT;
             }
-            let target = target.add(start * into.lanes) as *mut u64;
-            let source = source.add(start * from.lanes) as *const u64;
-            for i in 0..DIRTY_BLOCK_SIZE / WORD {
-                *target.add(i * into.lanes) = *source.add(i * from.lanes);
-            }
-        };
-        copy(self.contents(), other.contents());
-        copy(self.permissions(), other.permissions());
+        }
     }
 
     // Reset the address space to the state of another address space
@@ -315,7 +318,7 @@ impl Mmu {
         let dirty = std::mem::take(&mut self.dirty);
         for &block in &dirty {
             self.copy_block(other, block as usize);
-            *self.dirty_word(block as usize) = 0;
+            self.dirty_map[block as usize / 64] = 0;
         }
         self.dirty = dirty;
         self.dirty.clear();
@@ -348,12 +351,24 @@ impl Mmu {
         }
     }
 
+    // First address where the contents or permissions of two address spaces
+    // differ, among the blocks that either one changed
+    pub fn first_difference(&self, other: &Mmu) -> Option<usize> {
+        let word = |base: *mut u8, lanes: usize, at: usize| unsafe { *(base.add(at * lanes) as *const u64) };
+        let (one, two) = (self.layout(), other.layout());
+        let keep = u64::from_ne_bytes([!(PermBit::Clean as u8); 8]);
+        self.dirty.iter().chain(&other.dirty).find_map(|&block| {
+            let start = block as usize * DIRTY_BLOCK_SIZE;
+            (start..start + DIRTY_BLOCK_SIZE).step_by(WORD).find(|&at| {
+                word(one.contents, one.lanes, at) != word(two.contents, two.lanes, at)
+                    || (word(one.permissions, one.lanes, at) ^ word(two.permissions, two.lanes, at)) & keep != 0
+            })
+        })
+    }
+
     pub fn layout(&self) -> Layout {
         let (size, lanes) = (self.store.size, self.store.lanes);
-        Layout {
-            contents: self.contents(), permissions: self.permissions(),
-            dirty: Storage::dirty_size(size, lanes), size, lanes,
-        }
+        Layout { contents: self.contents(), permissions: self.permissions(), size, lanes }
     }
 
     fn contents(&self) -> *mut u8 {
@@ -361,14 +376,7 @@ impl Mmu {
     }
 
     fn permissions(&self) -> *mut u8 {
-        let (size, lanes) = (self.store.size, self.store.lanes);
-        unsafe { self.contents().add(size * lanes + Storage::dirty_size(size, lanes)) }
-    }
-
-    // Nonzero if this lane changed the block
-    fn dirty_word(&mut self, block: usize) -> &mut u64 {
-        let (size, lanes) = (self.store.size, self.store.lanes);
-        unsafe { &mut *(self.contents().add((size + block * WORD) * lanes) as *mut u64) }
+        unsafe { self.contents().add(self.store.size * self.store.lanes) }
     }
 
     // Distance of a guest byte from the start of its lane
@@ -410,7 +418,7 @@ impl Mmu {
 
     #[inline(always)]
     fn perm(&self, at: usize) -> Perm {
-        self.perms(at..at + 1)[0]
+        Perm(self.perms(at..at + 1)[0].0 & !(PermBit::Clean as u8))
     }
 
     // Copy from guest memory, whatever its permissions
@@ -439,11 +447,18 @@ impl Mmu {
     pub fn mark(&mut self, range: Range<usize>) {
         if range.is_empty() { return; }
         for block in range.start / DIRTY_BLOCK_SIZE..=(range.end - 1) / DIRTY_BLOCK_SIZE {
-            let state = self.dirty_word(block);
-            if *state == 0 {
-                *state = !0;
-                self.dirty.push(block as u32);
-            }
+            if self.dirty_map[block / 64] >> (block % 64) & 1 == 0 { self.mark_block(block); }
+        }
+    }
+
+    fn mark_block(&mut self, block: usize) {
+        self.dirty_map[block / 64] |= 1 << (block % 64);
+        self.dirty.push(block as u32);
+        let keep = u64::from_ne_bytes([!(PermBit::Clean as u8); 8]);
+        let lanes = self.store.lanes;
+        unsafe {
+            let perms = self.permissions().add(block * DIRTY_BLOCK_SIZE * lanes) as *mut u64;
+            for i in 0..DIRTY_BLOCK_SIZE / WORD { *perms.add(i * lanes) &= keep; }
         }
     }
 
@@ -603,7 +618,8 @@ impl Mmu {
         // Both addresses are multiples of 16, so whole words correspond
         for piece in self.pieces(source.clone()) {
             let into = piece.start - source.start + target.start..piece.end - source.start + target.start;
-            let (bytes, perms) = (self.bytes(piece.clone()).to_vec(), self.perms(piece).to_vec());
+            let bytes = self.bytes(piece.clone()).to_vec();
+            let perms: Vec<Perm> = piece.map(|at| self.perm(at)).collect();
             self.bytes_mut(into.clone()).copy_from_slice(&bytes);
             self.perms_mut(into).copy_from_slice(&perms);
         }
@@ -874,6 +890,14 @@ impl Mmu {
         Ok(())
     }
 
+    // Store on behalf of generated code. Returns false if the interpreter should
+    // do it instead, because the store faults or changes code.
+    pub fn try_store(&mut self, addr: u64, val: u64, size: usize) -> bool {
+        let Ok(range) = self.range(VirtAddr(addr as usize), size, Perm(0)) else { return false };
+        let code = self.pieces(range.clone()).flat_map(|piece| self.perms(piece)).any(|p| p.0 & PermBit::Execute as u8 != 0);
+        !code && self.store_from(VirtAddr(addr as usize), &val.to_le_bytes()[..size]).is_ok()
+    }
+
     // Store sizeof T bytes from `val` to `addr` as a guest instruction would
     #[inline(always)]
     pub fn write<T: Prim>(&mut self, addr: VirtAddr, val: T) -> Result<(), MmuError> {
@@ -1099,6 +1123,12 @@ mod tests {
         assert_eq!(fork.alloc_base, base.alloc_base);
         assert_eq!(fork.allocations, base.allocations);
         assert!(fork.dirty.is_empty());
-        assert!((0..SIZE / DIRTY_BLOCK_SIZE).all(|block| *fork.dirty_word(block) == 0));
+        assert!(fork.dirty_map.iter().all(|&word| word == 0));
+
+        // The first write to a block after the reset counts again
+        fork.write(kept, 7u8).unwrap();
+        assert_eq!(fork.dirty.len(), 1);
+        fork.reset(&base);
+        assert!(state(&fork) == state(&base));
     }
 }

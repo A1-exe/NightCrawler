@@ -20,7 +20,7 @@ use crate::state::SLOTS;
 
 pub type Val = u32;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum Code {
     // The constant `imm`, and the register slot `imm`
@@ -107,6 +107,12 @@ impl Code {
     pub fn has_effect(self) -> bool { self as u8 >= Code::Insn as u8 }
     pub fn ends_block(self) -> bool { self as u8 >= Code::Jump as u8 }
     pub fn is_packed(self) -> bool { (Code::PAdd as u8..=Code::PFDiv as u8).contains(&(self as u8)) }
+    pub fn is_float(self) -> bool {
+        (Code::FAdd as u8..=Code::FToInt as u8).contains(&(self as u8)) || self >= Code::PFAdd && self <= Code::PFDiv
+    }
+    // Operations whose operands belong into vector registers
+    pub fn is_vector(self) -> bool { self != Code::FFromInt && (self.is_float() || self.is_packed()) }
+    pub fn is_comparison(self) -> bool { self >= Code::Eq && self <= Code::LeS }
     // Whether this operation may leave the block before its end
     pub fn may_exit(self) -> bool {
         matches!(self, Code::Load | Code::Store | Code::Helper | Code::Branch | Code::Leave | Code::Trap)
@@ -149,6 +155,25 @@ pub struct Op {
     pub imm: u64,
 }
 
+// Marks an operand that an operation does not have
+pub const NO_OPERAND: Val = Val::MAX;
+
+impl Op {
+    // The values that this operation reads
+    pub fn operands(&self) -> [Val; 3] {
+        use Code::*;
+        let (a, b, c, none) = (self.a, self.b, self.c, NO_OPERAND);
+        match self.code {
+            Const | Get | Insn | Helper | Jump => [none; 3],
+            Clz | Ctz | Popcnt | Bswap | Zext | Sext | Load | FSqrt | FConvert | FFromInt | FToInt | PShl | PShr | PSar
+                | PMask | Set | Branch | Leave | JumpTo => [a, none, none],
+            Exit => [none, b, none],
+            Select | FMa | Call => [a, b, c],
+            _ => [a, b, none],
+        }
+    }
+}
+
 pub type Function = extern "C" fn(u64, u64, u64) -> u64;
 
 pub type HelperFn = fn(&mut Emulator, [u64; 3]) -> Result<(), EmuExit>;
@@ -179,6 +204,9 @@ pub struct Block {
     pub helpers: Vec<Helper>,
     // Number of guest instructions
     pub insns: u32,
+    // Slots that the operations read and write, helpers aside
+    pub reads: u128,
+    pub writes: u128,
 }
 
 pub const fn mask(w: u8) -> u64 {
@@ -314,7 +342,9 @@ impl Builder {
     pub fn finish(mut self, pc: u64, mode: u64) -> Block {
         self.flush();
         debug_assert!(self.ops.last().is_some_and(|op| op.code.ends_block()));
-        Block { pc, mode, ops: self.ops, helpers: self.helpers, insns: self.insns }
+        let touched = |code| self.ops.iter().filter(|op| op.code == code).fold(0, |acc, op| acc | 1 << op.imm);
+        let (reads, writes) = (touched(Code::Get), touched(Code::Set));
+        Block { pc, mode, ops: self.ops, helpers: self.helpers, insns: self.insns, reads, writes }
     }
 
     pub fn push(&mut self, code: Code, w: u8, a: Val, b: Val, c: Val, imm: u64) -> Val {
@@ -457,7 +487,19 @@ impl Builder {
     pub fn xor(&mut self, a: Val, b: Val) -> Val { self.op(Code::Xor, 64, a, b, b, 0) }
     pub fn not(&mut self, w: u8, a: Val) -> Val { self.alu_c(Code::Xor, w, a, mask(w)) }
     // Turn a truth value around
-    pub fn flip(&mut self, a: Val) -> Val { self.alu_c(Code::Xor, 64, a, 1) }
+    pub fn flip(&mut self, a: Val) -> Val {
+        let op = self.ops[a as usize];
+        let (code, swap) = match op.code {
+            Code::Eq => (Code::Ne, false),
+            Code::Ne => (Code::Eq, false),
+            Code::LtU => (Code::LeU, true),
+            Code::LeU => (Code::LtU, true),
+            Code::LtS => (Code::LeS, true),
+            Code::LeS => (Code::LtS, true),
+            _ => return self.alu_c(Code::Xor, 64, a, 1),
+        };
+        if swap { self.alu(code, op.w, op.b, op.a) } else { self.alu(code, op.w, op.a, op.b) }
+    }
     pub fn shl(&mut self, w: u8, a: Val, n: u64) -> Val { self.alu_c(Code::Shl, w, a, n) }
     pub fn shr(&mut self, w: u8, a: Val, n: u64) -> Val { self.alu_c(Code::Shr, w, a, n) }
     pub fn un(&mut self, code: Code, w: u8, a: Val) -> Val { self.op(code, w, a, a, a, 0) }

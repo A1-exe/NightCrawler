@@ -144,6 +144,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Options, String>
                 "interpreter" => EngineKind::Interpreter,
                 "jit" => EngineKind::Jit,
                 "vector" => EngineKind::Vector,
+                "verify" => EngineKind::Verify,
                 _ => return Err(format!("unknown engine '{val}'")),
             }),
             "--mem" => opts.memory = number(&arg, val)? as usize,
@@ -178,7 +179,7 @@ fn main() {
         emu.echo = !opts.fuzz;
         emu.check_heap = opts.check_heap;
         emu.strace = opts.strace;
-        emu.engine = opts.engine.unwrap_or(if opts.fuzz { EngineKind::Interpreter } else { EngineKind::Interpreter });
+        emu.engine = opts.engine.unwrap_or(if opts.fuzz { EngineKind::Jit } else { EngineKind::Jit });
         emu.load(&opts.command[0], &opts.command, &[], stdin)?;
         Ok(emu)
     };

@@ -1,0 +1,1500 @@
+// Code generator for one lane.
+//
+// Each block becomes a straight run of machine code with its rare cases behind
+// it. Values live in host registers for as long as possible. Every guest
+// register write goes to its slot, except where the block replaces it before
+// anything but a fault could see it; the code that leaves the block early then
+// does the missing writes.
+//
+// Register use:
+//   rbp  slots of this lane              r14  0x0404040404040404, the read bits
+//   r12  guest memory                    r15  instructions until the next event
+//   r13  permissions of guest memory     rax, rcx, rdx, xmm14, xmm15  scratch
+// All other registers hold values of the block.
+
+use std::sync::Arc;
+
+use crate::coverage::{edge_index, EDGE_FACTOR};
+use crate::il::fp::{nan_rule, INT_HOST, INT_ROUND, NAN_ARM, NAN_HOST};
+use crate::il::opt::{Analysis, Plan, NEVER};
+use crate::il::{Block, Code, Op, Val, KEEP_MODE, NO_OPERAND};
+use crate::jit::asm::*;
+use crate::jit::runtime::*;
+use crate::state::{FP, MODE, PC, SLOTS};
+
+const NONE: u8 = 0xFF;
+const G_POOL: [u8; 7] = [RBX, RSI, RDI, R8, R9, R10, R11];
+const X_POOL: std::ops::Range<u8> = 0..14;
+const X_TEMP: u8 = 14;
+const X_ZERO: u8 = 15;
+
+// Everything that holds a copy of a value
+#[derive(Clone, Copy)]
+struct Place {
+    g: u8,
+    x: u8,
+    spill: u8,
+    slot: u8,
+}
+
+const NOWHERE: Place = Place { g: NONE, x: NONE, spill: NONE, slot: NONE };
+
+// One copy of a value, for code that runs later
+#[derive(Clone, Copy, Debug)]
+enum Src { G(u8), X(u8), Spill(u8), Slot(u8), Const(u64) }
+
+// How to leave the block in the middle of it
+#[derive(Clone)]
+struct Exit {
+    // Instruction to continue at
+    pc: u64,
+    // Instructions that the block counted but did not finish
+    refund: u32,
+    // Register writes that the block still owes
+    state: Vec<(u8, Src)>,
+}
+
+#[derive(Clone, Copy)]
+enum Address { In(u8), Sum(u8, Rm), Const(u64) }
+
+// Code that goes behind the block
+enum Cold {
+    Load { slow: Label, back: Label, addr: u8, into: Place, w: u8, extend: u8, wide: u64, exit: Exit },
+    Store { slow: Label, back: Label, addr: u8, val: Src, w: u8, exit: Exit },
+    // Leave for another block, with the edge to report
+    Go { at: Label, target: u64, mode: Option<u64>, edge: Option<usize>, exit: Exit },
+    Trap { at: Label, stop: u64, operand: Src, exit: Exit },
+    Edge { at: Label, back: Label, index: Option<usize> },
+    FixNan { at: Label, back: Label, rule: u64, operands: [Src; 3], x: u8 },
+    FixInt { at: Label, back: Label, imm: u64, operand: Src, g: u8 },
+    Divide { at: Label, back: Label, op: Op, dividend: Src, minus: bool, rem: bool },
+    Helper { at: Label, back: Option<Label>, done: Exit, failed: u32, mode: Option<u64> },
+}
+
+pub struct Gen<'a> {
+    a: Asm,
+    block: &'a Arc<Block>,
+    info: Analysis,
+    opts: &'a Options,
+    // Value in each register
+    g: [Val; 16],
+    x: [Val; 16],
+    // Registers that the current operation uses
+    lock_g: u16,
+    lock_x: u16,
+    places: Vec<Place>,
+    next: Vec<u32>,
+    // Value that each slot holds, if the block knows it
+    slots: [Val; SLOTS],
+    waiting: Vec<(u8, Val)>,
+    spilled: [Val; SPILLS],
+    cold: Vec<Cold>,
+    links: Vec<Link>,
+    // Current operation and instruction
+    i: usize,
+    pc: u64,
+    done: u32,
+    mode: Option<u64>,
+    failed: bool,
+}
+
+// Machine code of one block
+pub struct Unit {
+    pub code: Vec<u8>,
+    // Offset of the code behind the check of the instruction budget
+    pub body: usize,
+    pub links: Vec<Link>,
+}
+
+// Returns None for a block with too many live values
+pub fn compile(block: &Arc<Block>, opts: &Options, origin: usize, first_link: usize) -> Option<Unit> {
+    let count = block.ops.len();
+    let mut gen = Gen {
+        a: Asm::new(origin),
+        block,
+        info: Analysis::new(&block.ops),
+        opts,
+        g: [NO_OPERAND; 16],
+        x: [NO_OPERAND; 16],
+        lock_g: 0,
+        lock_x: 0,
+        places: vec![NOWHERE; count],
+        next: vec![NEVER; count],
+        slots: [NO_OPERAND; SLOTS],
+        waiting: Vec::new(),
+        spilled: [NO_OPERAND; SPILLS],
+        cold: Vec::new(),
+        links: Vec::new(),
+        i: 0,
+        pc: block.pc,
+        done: 0,
+        mode: Some(block.mode),
+        failed: false,
+    };
+    let bail = gen.a.label();
+    gen.a.alu_imm(Alu::Sub, 64, Rm::R(R15), block.insns as i32);
+    gen.a.jump_if(Cond::Sign, bail);
+    let body = gen.a.here() - origin;
+    for i in 0..count { gen.operation(i); }
+    gen.cold_code(first_link);
+
+    gen.a.bind(bail);
+    gen.a.alu_imm(Alu::Add, 64, Rm::R(R15), block.insns as i32);
+    gen.set_slot(PC, block.pc);
+    gen.leave(Reason::Budget);
+    if gen.failed { return None; }
+    Some(Unit { code: gen.a.finish(), body, links: gen.links })
+}
+
+impl Gen<'_> {
+    fn stride(&self) -> i32 { self.opts.lanes as i32 * 8 }
+    fn slot(&self, slot: usize) -> Rm { mem(RBP, slot as i32 * self.stride()) }
+
+    // Store a constant into a slot
+    fn set_slot(&mut self, slot: usize, val: u64) {
+        let rm = self.slot(slot);
+        if val as i64 == val as i32 as i64 {
+            self.a.store_imm(64, rm, val as i32);
+        } else {
+            self.a.constant(RAX, val);
+            self.a.store(64, rm, RAX);
+        }
+    }
+
+    fn leave(&mut self, reason: Reason) {
+        self.a.constant(RAX, reason as u64);
+        self.a.jump_at(self.opts.thunks.exit);
+    }
+
+    // ---- Values ----
+
+    fn known(&self, val: Val) -> Option<u64> {
+        let op = &self.block.ops[val as usize];
+        (op.code == Code::Const).then_some(op.imm)
+    }
+
+    // The value as an immediate operand of `w` bits
+    fn immediate(&self, val: Val, w: u8) -> Option<i32> {
+        let val = self.known(val)?;
+        (w <= 32 || val as i64 == val as i32 as i64).then_some(val as i32)
+    }
+
+    fn alive(&self, val: Val) -> bool { self.next[val as usize] != NEVER }
+
+    // Whether nothing reads the value after the current operation
+    fn dies(&self, val: Val) -> bool {
+        self.info.uses(self.i).iter().find(|&&(v, _)| v == val).map_or(!self.alive(val), |&(_, next)| next == NEVER)
+    }
+
+    // A copy of the value that stays valid until the next operation
+    fn source(&self, val: Val) -> Src {
+        let place = self.places[val as usize];
+        if let Some(val) = self.known(val) { return Src::Const(val); }
+        match place {
+            Place { g, .. } if g != NONE => Src::G(g),
+            Place { x, .. } if x != NONE => Src::X(x),
+            Place { spill, .. } if spill != NONE => Src::Spill(spill),
+            Place { slot, .. } => {
+                assert!(slot != NONE, "value {val} of operation {} got lost", self.i);
+                Src::Slot(slot)
+            }
+        }
+    }
+
+    fn spill_slot(&self, at: u8) -> Rm { mem(RSP, at as i32 * 8) }
+
+    // Copy a value into a general register, which may be a scratch register
+    fn fetch(&mut self, g: u8, from: Src) {
+        match from {
+            Src::G(from) => self.a.mov(g, from),
+            Src::X(x) => self.a.vmov_to(64, Rm::R(g), x),
+            Src::Spill(at) => self.a.load(64, g, self.spill_slot(at)),
+            Src::Slot(slot) => self.a.load(64, g, self.slot(slot as usize)),
+            Src::Const(val) => self.a.constant(g, val),
+        }
+    }
+
+    fn put(&mut self, to: Rm, from: Src) {
+        match from {
+            Src::G(g) => self.a.store(64, to, g),
+            Src::X(x) => self.a.vmov_to(64, to, x),
+            Src::Const(val) if val as i64 == val as i32 as i64 => self.a.store_imm(64, to, val as i32),
+            _ => {
+                self.fetch(RAX, from);
+                self.a.store(64, to, RAX);
+            }
+        }
+    }
+
+    // ---- Register allocation ----
+
+    fn release(&mut self, val: Val) {
+        let place = std::mem::replace(&mut self.places[val as usize], NOWHERE);
+        if place.g != NONE { self.g[place.g as usize] = NO_OPERAND; }
+        if place.x != NONE { self.x[place.x as usize] = NO_OPERAND; }
+        if place.spill != NONE { self.spilled[place.spill as usize] = NO_OPERAND; }
+        if place.slot != NONE { self.slots[place.slot as usize] = NO_OPERAND; }
+    }
+
+    fn new_spill(&mut self, val: Val) -> u8 {
+        match self.spilled.iter().position(|&v| v == NO_OPERAND) {
+            Some(at) => {
+                self.spilled[at] = val;
+                self.places[val as usize].spill = at as u8;
+                at as u8
+            }
+            None => {
+                self.failed = true;
+                0
+            }
+        }
+    }
+
+    // Before a slot changes, save the value that only the slot holds
+    fn vacate_slot(&mut self, slot: usize) {
+        let old = std::mem::replace(&mut self.slots[slot], NO_OPERAND);
+        if old == NO_OPERAND { return; }
+        let place = self.places[old as usize];
+        if self.alive(old) && place.g == NONE && place.x == NONE && place.spill == NONE {
+            let at = self.new_spill(old);
+            self.a.load(64, RAX, self.slot(slot));
+            self.a.store(64, self.spill_slot(at), RAX);
+        }
+        self.places[old as usize].slot = NONE;
+    }
+
+    // Write a value to its guest register
+    fn write_slot(&mut self, slot: usize, val: Val) {
+        self.waiting.retain(|&(at, _)| at as usize != slot);
+        if self.slots[slot] == val { return; }
+        // The source may be the very slot that another one needs
+        self.vacate_slot(slot);
+        let from = self.source(val);
+        self.put(self.slot(slot), from);
+        if self.known(val).is_none() && self.places[val as usize].slot == NONE && self.alive(val) {
+            self.places[val as usize].slot = slot as u8;
+            self.slots[slot] = val;
+        }
+    }
+
+    // Make sure that a value survives the loss of its register
+    fn save(&mut self, val: Val) {
+        let place = self.places[val as usize];
+        if self.known(val).is_some() || place.spill != NONE || place.slot != NONE { return; }
+        // A waiting write may as well happen now, unless something still needs
+        // what the slot holds
+        let free = |slot: u8| {
+            let old = self.slots[slot as usize];
+            old == NO_OPERAND || !self.alive(old)
+        };
+        if let Some(&(slot, _)) = self.waiting.iter().find(|&&(slot, v)| v == val && free(slot)) {
+            self.write_slot(slot as usize, val);
+            return;
+        }
+        let from = self.source(val);
+        let at = self.new_spill(val);
+        self.put(self.spill_slot(at), from);
+    }
+
+    // Find a register, and evict the value with the most distant use if needed
+    fn pick(&self, regs: &[Val; 16], pool: impl Iterator<Item = u8> + Clone, locked: u16) -> u8 {
+        let free = pool.clone().find(|&r| regs[r as usize] == NO_OPERAND && locked >> r & 1 == 0);
+        free.unwrap_or_else(|| {
+            pool.filter(|&r| locked >> r & 1 == 0).max_by_key(|&r| self.next[regs[r as usize] as usize]).expect("a free register")
+        })
+    }
+
+    fn alloc_g(&mut self) -> u8 {
+        let g = self.pick(&self.g, G_POOL.into_iter(), self.lock_g);
+        let old = self.g[g as usize];
+        if old != NO_OPERAND {
+            if self.places[old as usize].x == NONE { self.save(old); }
+            self.places[old as usize].g = NONE;
+            self.g[g as usize] = NO_OPERAND;
+        }
+        self.lock_g |= 1 << g;
+        g
+    }
+
+    fn alloc_x(&mut self) -> u8 {
+        let x = self.pick(&self.x, X_POOL, self.lock_x);
+        let old = self.x[x as usize];
+        if old != NO_OPERAND {
+            if self.places[old as usize].g == NONE { self.save(old); }
+            self.places[old as usize].x = NONE;
+            self.x[x as usize] = NO_OPERAND;
+        }
+        self.lock_x |= 1 << x;
+        x
+    }
+
+    // Bring a value into a general register
+    fn use_g(&mut self, val: Val) -> u8 {
+        let g = self.places[val as usize].g;
+        if g != NONE {
+            self.lock_g |= 1 << g;
+            return g;
+        }
+        let from = self.source(val);
+        if let Src::X(x) = from { self.lock_x |= 1 << x; }
+        let g = self.alloc_g();
+        self.fetch(g, from);
+        self.g[g as usize] = val;
+        self.places[val as usize].g = g;
+        g
+    }
+
+    // Bring a value into a vector register
+    fn use_x(&mut self, val: Val) -> u8 {
+        let x = self.places[val as usize].x;
+        if x != NONE {
+            self.lock_x |= 1 << x;
+            return x;
+        }
+        let from = self.source(val);
+        if let Src::G(g) = from { self.lock_g |= 1 << g; }
+        let x = self.alloc_x();
+        match from {
+            Src::G(g) => self.a.vmov_from(64, x, Rm::R(g)),
+            Src::X(_) => unreachable!(),
+            Src::Spill(at) => self.a.vmov_from(64, x, self.spill_slot(at)),
+            Src::Slot(slot) => self.a.vmov_from(64, x, self.slot(slot as usize)),
+            Src::Const(0) => self.a.vop(false, 0xEF, x, x, Rm::R(x)),
+            Src::Const(val) => {
+                self.a.constant(RAX, val);
+                self.a.vmov_from(64, x, Rm::R(RAX));
+            }
+        }
+        self.x[x as usize] = val;
+        self.places[val as usize].x = x;
+        x
+    }
+
+    // Use a value where a register or memory operand fits
+    fn use_rm(&mut self, val: Val) -> Rm {
+        if self.known(val).is_none() && self.dies(val) {
+            match self.source(val) {
+                Src::Spill(at) => return self.spill_slot(at),
+                Src::Slot(slot) => return self.slot(slot as usize),
+                _ => {}
+            }
+        }
+        Rm::R(self.use_g(val))
+    }
+
+    // A register with a copy of the value that the operation may overwrite
+    fn take(&mut self, val: Val) -> u8 {
+        let g = self.places[val as usize].g;
+        if g != NONE && self.dies(val) {
+            self.lock_g |= 1 << g;
+            self.g[g as usize] = NO_OPERAND;
+            self.places[val as usize].g = NONE;
+            // The value remains reachable only if something else holds it
+            return g;
+        }
+        let from = self.source(val);
+        match from {
+            Src::G(g) => self.lock_g |= 1 << g,
+            Src::X(x) => self.lock_x |= 1 << x,
+            _ => {}
+        }
+        let into = self.alloc_g();
+        self.fetch(into, from);
+        into
+    }
+
+    fn define_g(&mut self, g: u8) {
+        let val = self.i as Val;
+        if self.info.first_use[self.i] == NEVER { return; }
+        self.g[g as usize] = val;
+        self.places[self.i].g = g;
+    }
+
+    fn define_x(&mut self, x: u8) {
+        let val = self.i as Val;
+        if self.info.first_use[self.i] == NEVER { return; }
+        self.x[x as usize] = val;
+        self.places[self.i].x = x;
+    }
+
+    fn exit_at(&self, pc: u64, finished: u32) -> Exit {
+        let state = self.waiting.iter().map(|&(slot, val)| (slot, self.source(val))).collect();
+        Exit { pc, refund: self.block.insns - finished, state }
+    }
+
+    // The exit that repeats the current instruction
+    fn retry(&self) -> Exit { self.exit_at(self.pc, self.done - 1) }
+
+    // ---- Operations ----
+
+    fn operation(&mut self, i: usize) {
+        let op = self.block.ops[i];
+        self.i = i;
+        self.lock_g = 0;
+        self.lock_x = 0;
+        self.next[i] = self.info.first_use[i];
+        match self.info.plan[i] {
+            Plan::Skip | Plan::Fused => return,
+            Plan::Alias => {
+                // Take over everything that holds the operand
+                let place = std::mem::replace(&mut self.places[op.a as usize], NOWHERE);
+                let val = i as Val;
+                if place.g != NONE { self.g[place.g as usize] = val; }
+                if place.x != NONE { self.x[place.x as usize] = val; }
+                if place.spill != NONE { self.spilled[place.spill as usize] = val; }
+                self.places[i] = place;
+                self.next[op.a as usize] = NEVER;
+                return;
+            }
+            Plan::Emit => {}
+        }
+        self.emit(&op);
+        for at in 0..self.info.uses(i).len() {
+            let (val, next) = self.info.uses(i)[at];
+            self.next[val as usize] = next;
+            if next == NEVER { self.release(val); }
+        }
+        let expired: Vec<u8> = self.info.expiries(i).collect();
+        if !expired.is_empty() { self.waiting.retain(|(slot, _)| !expired.contains(slot)); }
+    }
+
+    fn emit(&mut self, op: &Op) {
+        use Code::*;
+        let w = op.w;
+        match op.code {
+            Const => {}
+            Get => {
+                let slot = op.imm as usize;
+                self.vacate_slot(slot);
+                self.slots[slot] = self.i as Val;
+                self.places[self.i].slot = slot as u8;
+            }
+            Insn => {
+                self.pc = op.imm;
+                self.done += 1;
+            }
+            Set => {
+                let slot = op.imm as usize;
+                if slot == MODE { self.mode = self.known(op.a); }
+                if self.info.waits[self.i] {
+                    self.waiting.retain(|&(at, _)| at as usize != slot);
+                    self.waiting.push((slot as u8, op.a));
+                    return;
+                }
+                // Keep a value at hand that the block reads again
+                if self.known(op.a).is_none() && !self.dies(op.a) {
+                    if let Src::Spill(_) | Src::Slot(_) = self.source(op.a) {
+                        if slot >= FP { self.use_x(op.a); } else { self.use_g(op.a); }
+                    }
+                }
+                self.write_slot(slot, op.a);
+            }
+            And | Or | Xor if self.in_vectors(op) => {
+                let opcode = match op.code { And => 0xDB, Or => 0xEB, _ => 0xEF };
+                let (a, b) = (self.use_x(op.a), self.use_x(op.b));
+                let x = self.alloc_x();
+                self.a.vop(false, opcode, x, a, Rm::R(b));
+                self.define_x(x);
+            }
+            Add => self.addition(op),
+            Sub | And | Or | Xor => {
+                let kind = match op.code { Sub => Alu::Sub, And => Alu::And, Or => Alu::Or, _ => Alu::Xor };
+                // Start from the operand that the operation uses up
+                let swap = op.code != Sub && self.known(op.b).is_none() && !self.dies(op.a) && self.dies(op.b)
+                    && self.places[op.b as usize].g != NONE;
+                let (a, b) = if swap { (op.b, op.a) } else { (op.a, op.b) };
+                let wide = if op.code == Sub && w <= 32 { 32 } else { 64 };
+                if op.code == And && self.immediate(b, 32).is_some() && self.known(b).unwrap() >> 32 == 0 {
+                    // Clears the upper half as well
+                    let imm = self.known(b).unwrap();
+                    if matches!(imm, 0xFF | 0xFFFF | 0xFFFF_FFFF) {
+                        let width = imm.count_ones() as u8;
+                        let a = self.use_rm(a);
+                        let g = self.alloc_g();
+                        self.a.load(width, g, a);
+                        self.define_g(g);
+                        return;
+                    }
+                    let g = self.take(a);
+                    self.a.alu_imm(Alu::And, 32, Rm::R(g), imm as i32);
+                    self.define_g(g);
+                    return;
+                }
+                let g = match self.immediate(b, wide) {
+                    Some(imm) => {
+                        let g = self.take(a);
+                        self.a.alu_imm(kind, wide, Rm::R(g), imm);
+                        g
+                    }
+                    None => {
+                        let b = self.use_rm(b);
+                        let g = self.take(a);
+                        self.a.alu(kind, wide, g, b);
+                        g
+                    }
+                };
+                if op.code == Sub { self.truncate(g, w); }
+                self.define_g(g);
+            }
+            Mul => {
+                let wide = if w <= 32 { 32 } else { 64 };
+                let g = match self.immediate(op.b, wide) {
+                    Some(imm) => {
+                        let a = self.use_rm(op.a);
+                        let g = self.alloc_g();
+                        self.a.imul_imm(wide, g, a, imm);
+                        g
+                    }
+                    None => {
+                        let b = self.use_rm(op.b);
+                        let g = self.take(op.a);
+                        self.a.imul(wide, g, b);
+                        g
+                    }
+                };
+                self.truncate(g, w);
+                self.define_g(g);
+            }
+            MulHU | MulHS => {
+                let (a, b) = (self.use_g(op.a), self.use_g(op.b));
+                let g = self.alloc_g();
+                if w == 64 {
+                    self.a.mov(RAX, a);
+                    self.a.unary(if op.code == MulHU { Unary::Mul } else { Unary::Imul }, 64, Rm::R(b));
+                    self.a.mov(g, RDX);
+                } else {
+                    if op.code == MulHU {
+                        self.a.load(64, RAX, Rm::R(a));
+                        self.a.imul(64, RAX, Rm::R(b));
+                    } else {
+                        self.a.load_signed(w, 64, RAX, Rm::R(a));
+                        self.a.load_signed(w, 64, RCX, Rm::R(b));
+                        self.a.imul(64, RAX, Rm::R(RCX));
+                    }
+                    self.a.shift_imm(Shift::Shr, 64, Rm::R(RAX), w);
+                    self.a.load(w, g, Rm::R(RAX));
+                }
+                self.define_g(g);
+            }
+            DivU | DivS | RemU | RemS => self.division(op),
+            Shl | Shr | Sar | Ror => self.shift(op),
+            Clz | Ctz | Popcnt | Bswap => {
+                let a = self.use_g(op.a);
+                let g = self.alloc_g();
+                let wide = if w <= 32 { 32 } else { 64 };
+                match op.code {
+                    Clz => {
+                        self.a.lzcnt(wide, g, Rm::R(a));
+                        if w < 32 { self.a.alu_imm(Alu::Sub, 32, Rm::R(g), 32 - w as i32); }
+                    }
+                    Ctz if w < 32 => {
+                        // A marker bit stops the count
+                        self.a.mov(RAX, a);
+                        self.a.alu_imm(Alu::Or, 32, Rm::R(RAX), 1 << w);
+                        self.a.tzcnt(32, g, Rm::R(RAX));
+                    }
+                    Ctz => self.a.tzcnt(wide, g, Rm::R(a)),
+                    Popcnt => self.a.popcnt(wide, g, Rm::R(a)),
+                    _ => {
+                        self.a.mov(g, a);
+                        self.a.bswap(wide, g);
+                        if w == 16 { self.a.shift_imm(Shift::Shr, 32, Rm::R(g), 16); }
+                    }
+                }
+                self.define_g(g);
+            }
+            Zext => {
+                let a = self.use_rm(op.a);
+                let g = self.alloc_g();
+                self.a.load(w, g, a);
+                self.define_g(g);
+            }
+            Sext => {
+                let a = self.use_rm(op.a);
+                let g = self.alloc_g();
+                let to = op.imm as u8;
+                self.a.load_signed(w, if to <= 32 { 32 } else { 64 }, g, a);
+                self.truncate(g, to);
+                self.define_g(g);
+            }
+            Eq | Ne | LtU | LeU | LtS | LeS => {
+                let operands = self.comparison(op);
+                let g = self.alloc_g();
+                let cond = self.compare(op, operands);
+                self.a.set(cond, RAX);
+                self.a.load(8, g, Rm::R(RAX));
+                self.define_g(g);
+            }
+            Select => {
+                let test = self.condition(op.a);
+                let (b, g) = if op.b == op.c { (self.use_rm(op.b), self.take(op.b)) } else {
+                    let b = self.use_g(op.b);
+                    (Rm::R(b), self.take(op.c))
+                };
+                let cond = self.decide(test);
+                self.a.cmov(cond, 64, g, b);
+                self.define_g(g);
+            }
+            Load => self.load(op),
+            Store => self.store(op),
+            FAdd | FSub | FMul | FDiv | FSqrt | FMa | FConvert => self.float(op),
+            FEq | FLt | FLe | FUnordered => {
+                let (a, b) = (self.use_x(op.a), self.use_x(op.b));
+                let g = self.alloc_g();
+                let (first, second) = if matches!(op.code, FLt | FLe) { (b, a) } else { (a, b) };
+                let opcode = if op.imm & 1 != 0 { 0x2F } else { 0x2E };
+                self.a.vex(if w == 64 { P66 } else { P0 }, M0F, false, false, opcode, first, 0, Rm::R(second));
+                match op.code {
+                    FLt => self.a.set(Cond::Above, RAX),
+                    FLe => self.a.set(Cond::AboveEqual, RAX),
+                    FUnordered => self.a.set(Cond::Parity, RAX),
+                    _ => {
+                        self.a.set(Cond::Equal, RAX);
+                        self.a.set(Cond::NoParity, RCX);
+                        self.a.alu(Alu::And, 32, RAX, Rm::R(RCX));
+                    }
+                }
+                self.a.load(8, g, Rm::R(RAX));
+                self.define_g(g);
+            }
+            FFromInt => {
+                let a = self.use_rm(op.a);
+                let x = self.alloc_x();
+                self.zero();
+                let prefix = if op.imm == 32 { PF3 } else { PF2 };
+                self.a.vex(prefix, M0F, w == 64, false, 0x2A, x, X_ZERO, a);
+                self.define_x(x);
+            }
+            FToInt => {
+                let a = self.use_x(op.a);
+                let g = self.alloc_g();
+                let to = op.imm as u8;
+                let opcode = if op.imm & INT_ROUND != 0 { 0x2D } else { 0x2C };
+                self.a.vex(if w == 32 { PF3 } else { PF2 }, M0F, to == 64, false, opcode, g, 0, Rm::R(a));
+                if op.imm & 0xFF00 != INT_HOST {
+                    // Subtracting one overflows only for the smallest integer
+                    self.a.alu_imm(Alu::Cmp, to, Rm::R(g), 1);
+                    let (at, back) = (self.a.label(), self.a.label());
+                    self.a.jump_if(Cond::Overflow, at);
+                    self.a.bind(back);
+                    self.cold.push(Cold::FixInt { at, back, imm: op.imm | (w as u64) << 24, operand: Src::X(a), g });
+                }
+                self.define_g(g);
+            }
+            code if code.is_packed() => self.packed(op),
+            Call => {
+                let operands = [op.a, op.b, op.c].map(|v| self.source(v));
+                self.arguments(&operands);
+                let g = self.alloc_g();
+                self.a.constant(RAX, op.imm);
+                self.a.call_at(self.opts.thunks.call);
+                self.a.mov(g, RAX);
+                self.define_g(g);
+            }
+            Forget => {
+                if !self.opts.forgets { return; }
+                let (a, b) = (self.source(op.a), self.source(op.b));
+                self.fetch(RAX, a);
+                self.fetch(RDX, b);
+                self.a.call_at(self.opts.thunks.forget);
+            }
+            Helper => self.helper(op),
+            Branch | Leave => {
+                let next = self.pc.wrapping_add(op.c as i32 as u64);
+                let reports = op.code == Branch && self.opts.edges;
+                let edge = |to| reports.then(|| edge_index(self.pc, to));
+                let (taken, passed) = (edge(op.imm), edge(next));
+                if self.known(op.a) == Some(0) {
+                    if let Some(index) = passed { self.count_edge(index); }
+                    return;
+                }
+                let test = self.condition(op.a);
+                let exit = self.exit_at(op.imm, self.done);
+                let at = self.a.label();
+                let cond = self.decide(test);
+                self.a.jump_if(cond, at);
+                self.cold.push(Cold::Go { at, target: op.imm, mode: self.mode, edge: taken, exit });
+                if let Some(index) = passed { self.count_edge(index); }
+            }
+            Trap => {
+                let test = self.condition(op.a);
+                let exit = self.retry();
+                let at = self.a.label();
+                let operand = self.source(op.b);
+                let cond = self.decide(test);
+                self.a.jump_if(cond, at);
+                self.cold.push(Cold::Trap { at, stop: op.imm, operand, exit });
+            }
+            Jump => {
+                let mode = if op.c as u64 == KEEP_MODE { None } else { Some(op.c as u64) };
+                match mode {
+                    Some(mode) => {
+                        if self.mode != Some(mode) { self.set_slot(MODE, mode); }
+                        self.link(op.imm, mode);
+                    }
+                    None => {
+                        self.set_slot(PC, op.imm);
+                        self.a.jump_at(self.opts.thunks.dispatch);
+                    }
+                }
+            }
+            JumpTo => self.jump_to(op),
+            Exit => {
+                let operand = self.source(op.b);
+                self.put(self.slot(EXIT_ARG), operand);
+                self.set_slot(PC, self.pc);
+                // This instruction never finishes
+                self.a.alu_imm(Alu::Add, 64, Rm::R(R15), 1);
+                self.a.constant(RDX, op.imm);
+                self.leave(Reason::Stop);
+            }
+            code => unreachable!("{code:?}"),
+        }
+    }
+
+    // Clear everything above the low `w` bits. Operations of 32 bits did that.
+    fn truncate(&mut self, g: u8, w: u8) {
+        if w < 32 { self.a.load(w, g, Rm::R(g)); }
+    }
+
+    fn zero(&mut self) { self.a.vop(false, 0xEF, X_ZERO, X_ZERO, Rm::R(X_ZERO)); }
+
+    // Whether a bitwise operation belongs into vector registers
+    fn in_vectors(&self, op: &Op) -> bool {
+        let ready = |val: Val| {
+            let place = self.places[val as usize];
+            place.g == NONE && (place.x != NONE || place.slot != NONE && place.slot as usize >= FP)
+        };
+        self.info.for_vectors[self.i] && (ready(op.a) || ready(op.b))
+    }
+
+    fn addition(&mut self, op: &Op) {
+        let w = op.w;
+        let wide = if w <= 32 { 32 } else { 64 };
+        if let Some(imm) = self.immediate(op.b, wide) {
+            if self.dies(op.a) || self.places[op.a as usize].g == NONE {
+                let g = self.take(op.a);
+                self.a.alu_imm(Alu::Add, wide, Rm::R(g), imm);
+                self.truncate(g, w);
+                self.define_g(g);
+                return;
+            }
+            let a = self.use_g(op.a);
+            let g = self.alloc_g();
+            self.a.lea(wide, g, mem(a, imm));
+            self.truncate(g, w);
+            self.define_g(g);
+            return;
+        }
+        let g = if self.dies(op.a) || self.dies(op.b) {
+            let (a, b) = if self.dies(op.a) { (op.a, op.b) } else { (op.b, op.a) };
+            let b = self.use_rm(b);
+            let g = self.take(a);
+            self.a.alu(Alu::Add, wide, g, b);
+            g
+        } else {
+            let (a, b) = (self.use_g(op.a), self.use_g(op.b));
+            let g = self.alloc_g();
+            self.a.lea(wide, g, indexed(a, b, 1, 0));
+            g
+        };
+        self.truncate(g, w);
+        self.define_g(g);
+    }
+
+    fn shift(&mut self, op: &Op) {
+        let w = op.w;
+        let wide = if w <= 32 { 32 } else { 64 };
+        let kind = match op.code {
+            Code::Shl => Shift::Shl,
+            Code::Shr => Shift::Shr,
+            Code::Sar => Shift::Sar,
+            _ => Shift::Ror,
+        };
+        if let Some(count) = self.known(op.b) {
+            let count = count as u8 & (w - 1);
+            let g = self.take(op.a);
+            match kind {
+                Shift::Sar if w < 32 => {
+                    self.a.load_signed(w, 32, g, Rm::R(g));
+                    self.a.shift_imm(kind, 32, Rm::R(g), count);
+                    self.truncate(g, w);
+                }
+                Shift::Ror => self.a.shift_imm(kind, w, Rm::R(g), count),
+                _ => {
+                    if kind == Shift::Shl && count == 1 {
+                        self.a.lea(wide, g, indexed(g, g, 1, 0));
+                    } else {
+                        self.a.shift_imm(kind, wide, Rm::R(g), count);
+                    }
+                    if kind == Shift::Shl { self.truncate(g, w); }
+                }
+            }
+            self.define_g(g);
+            return;
+        }
+        let b = self.use_g(op.b);
+        if kind == Shift::Ror || w < 32 {
+            let g = self.take(op.a);
+            self.a.mov(RCX, b);
+            if kind == Shift::Ror {
+                self.a.shift_cl(kind, w, Rm::R(g));
+            } else {
+                self.a.alu_imm(Alu::And, 32, Rm::R(RCX), w as i32 - 1);
+                if kind == Shift::Sar { self.a.load_signed(w, 32, g, Rm::R(g)); }
+                self.a.shift_cl(kind, 32, Rm::R(g));
+                if kind != Shift::Shr { self.truncate(g, w); }
+            }
+            self.define_g(g);
+            return;
+        }
+        let a = self.use_rm(op.a);
+        let g = self.alloc_g();
+        self.a.shift_by(kind, wide, g, a, b);
+        self.define_g(g);
+    }
+
+    fn division(&mut self, op: &Op) {
+        let signed = matches!(op.code, Code::DivS | Code::RemS);
+        let rem = matches!(op.code, Code::RemU | Code::RemS);
+        let w = op.w;
+        let wide = if w <= 32 { 32 } else { 64 };
+        let (a, b) = (self.use_g(op.a), self.use_g(op.b));
+        let g = self.alloc_g();
+        let back = self.a.label();
+        let divisor = if signed && w < 32 {
+            self.a.load_signed(w, 32, RAX, Rm::R(a));
+            self.a.load_signed(w, 32, RCX, Rm::R(b));
+            RCX
+        } else {
+            self.a.mov(RAX, a);
+            b
+        };
+        let fallback = self.known(op.b);
+        if fallback.is_none_or(|b| b == 0) {
+            self.a.test(wide, Rm::R(divisor), divisor);
+            let at = self.a.label();
+            self.a.jump_if(Cond::Equal, at);
+            self.cold.push(Cold::Divide { at, back, op: *op, dividend: Src::G(a), minus: false, rem });
+        }
+        if signed && fallback.is_none_or(|b| b == crate::il::mask(w)) {
+            self.a.alu_imm(Alu::Cmp, wide, Rm::R(divisor), -1);
+            let at = self.a.label();
+            self.a.jump_if(Cond::Equal, at);
+            self.cold.push(Cold::Divide { at, back, op: *op, dividend: Src::G(a), minus: true, rem });
+        }
+        if signed {
+            self.a.sign_to_rdx(wide);
+            self.a.unary(Unary::Idiv, wide, Rm::R(divisor));
+        } else {
+            self.a.alu(Alu::Xor, 32, RDX, Rm::R(RDX));
+            self.a.unary(Unary::Div, wide, Rm::R(divisor));
+        }
+        if rem { self.a.mov(RAX, RDX); }
+        if w < 32 { self.a.load(w, RAX, Rm::R(RAX)); }
+        self.a.bind(back);
+        self.a.mov(g, RAX);
+        self.define_g(g);
+    }
+
+    // ---- Conditions ----
+
+    // Fetch the operands of a comparison: both sides, and whether they changed
+    // places
+    fn comparison(&mut self, op: &Op) -> (Rm, Result<u8, i32>, bool) {
+        let width = op.w.max(8);
+        if let Some(imm) = self.immediate(op.b, width) {
+            if self.known(op.a).is_none() { return (self.use_rm(op.a), Err(imm), false); }
+        }
+        if let Some(imm) = self.immediate(op.a, width) { return (self.use_rm(op.b), Err(imm), true); }
+        let (a, b) = (self.use_g(op.a), self.use_g(op.b));
+        (Rm::R(a), Ok(b), false)
+    }
+
+    fn compare(&mut self, op: &Op, (first, second, swapped): (Rm, Result<u8, i32>, bool)) -> Cond {
+        let w = op.w;
+        match (second, first) {
+            (Err(0), Rm::R(g)) => self.a.test(w, first, g),
+            (Err(imm), _) => self.a.alu_imm(Alu::Cmp, w, first, imm),
+            (Ok(g), _) => self.a.alu_store(Alu::Cmp, w, first, g),
+        }
+        let cond = match op.code {
+            Code::Eq => Cond::Equal,
+            Code::Ne => Cond::NotEqual,
+            Code::LtU => Cond::Below,
+            Code::LeU => Cond::BelowEqual,
+            Code::LtS => Cond::Less,
+            _ => Cond::LessEqual,
+        };
+        match (swapped, cond) {
+            (true, Cond::Below) => Cond::Above,
+            (true, Cond::BelowEqual) => Cond::AboveEqual,
+            (true, Cond::Less) => Cond::Greater,
+            (true, Cond::LessEqual) => Cond::GreaterEqual,
+            _ => cond,
+        }
+    }
+
+    // Prepare to test a truth value, without touching the flags yet
+    fn condition(&mut self, val: Val) -> (Option<Op>, (Rm, Result<u8, i32>, bool)) {
+        if self.info.plan[val as usize] == Plan::Fused {
+            let op = self.block.ops[val as usize];
+            return (Some(op), self.comparison(&op));
+        }
+        let g = self.use_g(val);
+        (None, (Rm::R(g), Err(0), false))
+    }
+
+    fn decide(&mut self, (op, operands): (Option<Op>, (Rm, Result<u8, i32>, bool))) -> Cond {
+        match op {
+            Some(op) => self.compare(&op, operands),
+            None => {
+                let Rm::R(g) = operands.0 else { unreachable!() };
+                self.a.test(64, Rm::R(g), g);
+                Cond::NotEqual
+            }
+        }
+    }
+
+    // ---- Memory ----
+
+    // Fetch the registers that make up an address
+    fn address(&mut self, val: Val) -> Address {
+        let op = self.block.ops[val as usize];
+        if self.info.plan[val as usize] == Plan::Fused {
+            let wide = if op.w <= 32 { 32 } else { 64 };
+            let base = self.use_g(op.a);
+            let parts = match self.immediate(op.b, wide) {
+                Some(imm) => mem(base, imm),
+                None => indexed(base, self.use_g(op.b), 1, 0),
+            };
+            return Address::Sum(wide, parts);
+        }
+        match self.known(val) {
+            Some(val) => Address::Const(val),
+            None => Address::In(self.use_g(val)),
+        }
+    }
+
+    // Bring an address into one register. Sums go to RAX.
+    fn finish_address(&mut self, address: Address) -> u8 {
+        match address {
+            Address::In(g) => return g,
+            Address::Sum(wide, parts) => self.a.lea(wide, RAX, parts),
+            Address::Const(val) => self.a.constant(RAX, val),
+        }
+        RAX
+    }
+
+    // Check the bounds of an access and return where its data and permissions
+    // lie in the host. Groups need RCX as an index.
+    fn locate(&mut self, addr: u8, w: u8, slow: Label) -> (Rm, Rm) {
+        match i32::try_from(self.opts.size - 8) {
+            Ok(limit) => self.a.alu_imm(Alu::Cmp, 64, Rm::R(addr), limit),
+            Err(_) => self.a.alu(Alu::Cmp, 64, addr, self.slot(LIMIT)),
+        }
+        self.a.jump_if(Cond::Above, slow);
+        if self.opts.lanes == 1 { return (indexed(R12, addr, 1, 0), indexed(R13, addr, 1, 0)); }
+        assert!(self.opts.lanes == 4);
+        if w == 64 {
+            self.a.test_imm(8, Rm::R(addr), 7);
+            self.a.jump_if(Cond::NotEqual, slow);
+            return (indexed(R12, addr, 4, 0), indexed(R13, addr, 4, 0));
+        }
+        self.a.load(32, RCX, Rm::R(addr));
+        self.a.alu_imm(Alu::And, 32, Rm::R(RCX), 7);
+        if w > 8 {
+            self.a.alu_imm(Alu::Cmp, 32, Rm::R(RCX), 8 - w as i32 / 8);
+            self.a.jump_if(Cond::Above, slow);
+        }
+        // 4 * (addr - low) + low
+        self.a.unary(Unary::Neg, 64, Rm::R(RCX));
+        self.a.lea(64, RCX, indexed(RCX, RCX, 2, 0));
+        self.a.lea(64, RCX, indexed(RCX, addr, 4, 0));
+        (indexed(R12, RCX, 1, 0), indexed(R13, RCX, 1, 0))
+    }
+
+    fn load(&mut self, op: &Op) {
+        let w = op.w;
+        let extend = self.info.extend[self.i];
+        let to_x = self.info.for_vectors[self.i] && w >= 32 && extend == 0;
+        let address = self.address(op.a);
+        let mut into = NOWHERE;
+        if to_x { into.x = self.alloc_x(); } else { into.g = self.alloc_g(); }
+        let (slow, back) = (self.a.label(), self.a.label());
+        let exit = self.retry();
+        let addr = self.finish_address(address);
+        let (data, perms) = self.locate(addr, w, slow);
+        match w {
+            8 => {
+                self.a.test_imm(8, perms, 4);
+                self.a.jump_if(Cond::Equal, slow);
+            }
+            16 | 32 => {
+                let bits = if w == 16 { 0x0404 } else { 0x0404_0404 };
+                self.a.load(w, RDX, perms);
+                self.a.alu_imm(Alu::And, 32, Rm::R(RDX), bits);
+                self.a.alu_imm(Alu::Cmp, 32, Rm::R(RDX), bits);
+                self.a.jump_if(Cond::NotEqual, slow);
+            }
+            _ => {
+                self.a.mov(RDX, R14);
+                self.a.alu(Alu::And, 64, RDX, perms);
+                self.a.alu(Alu::Cmp, 64, RDX, Rm::R(R14));
+                self.a.jump_if(Cond::NotEqual, slow);
+            }
+        }
+        if to_x {
+            self.a.vmov_from(w, into.x, data);
+        } else {
+            self.extended_load(into.g, data, w, extend);
+        }
+        self.a.bind(back);
+        self.cold.push(Cold::Load { slow, back, addr, into, w, extend, wide: op.imm, exit });
+        if to_x { self.define_x(into.x) } else { self.define_g(into.g) }
+    }
+
+    fn extended_load(&mut self, g: u8, from: Rm, w: u8, extend: u8) {
+        if extend == 0 {
+            self.a.load(w, g, from);
+        } else {
+            self.a.load_signed(w, if extend <= 32 { 32 } else { 64 }, g, from);
+            self.truncate(g, extend);
+        }
+    }
+
+    fn store(&mut self, op: &Op) {
+        let w = op.w;
+        let address = self.address(op.a);
+        // A constant, or the register that holds the value
+        let val = match self.known(op.b) {
+            Some(val) if w <= 32 || val as i64 == val as i32 as i64 => Src::Const(val),
+            _ => match self.source(op.b) {
+                Src::X(x) if w >= 32 => {
+                    self.lock_x |= 1 << x;
+                    Src::X(x)
+                }
+                _ => Src::G(self.use_g(op.b)),
+            },
+        };
+        let (slow, back) = (self.a.label(), self.a.label());
+        let exit = self.retry();
+        let addr = self.finish_address(address);
+        let (data, perms) = self.locate(addr, w, slow);
+        // Writable, initialized, not executable, and already on the reset list
+        match w {
+            64 => {
+                let temp = RDX;
+                self.a.load(64, temp, perms);
+                self.a.alu(Alu::Cmp, 64, temp, Rm::At(self.opts.thunks.writable));
+            }
+            16 => {
+                self.a.load(16, RDX, perms);
+                self.a.alu_imm(Alu::Cmp, 32, Rm::R(RDX), 0x0606);
+            }
+            _ => self.a.alu_imm(Alu::Cmp, w, perms, 0x0606_0606),
+        }
+        self.a.jump_if(Cond::NotEqual, slow);
+        match val {
+            Src::Const(val) => self.a.store_imm(w, data, val as i32),
+            Src::X(x) => self.a.vmov_to(w, data, x),
+            Src::G(g) => self.a.store(w, data, g),
+            _ => unreachable!(),
+        }
+        self.a.bind(back);
+        self.cold.push(Cold::Store { slow, back, addr, val, w, exit });
+    }
+
+    // ---- Floating point ----
+
+    // Hand operands to a thunk
+    fn arguments(&mut self, operands: &[Src]) {
+        for (at, &from) in operands.iter().enumerate() { self.put(self.slot(ARGS + at), from); }
+    }
+
+    // Check a result for NaN and let the guest's rule decide what it looks like
+    fn check_nan(&mut self, op: &Op, x: u8) {
+        if op.imm & 0xFF == NAN_HOST { return; }
+        let rule = nan_rule(op);
+        let to = (rule >> 24) as u8;
+        self.a.vex(if to == 64 { P66 } else { P0 }, M0F, false, false, 0x2E, x, 0, Rm::R(x));
+        let (at, back) = (self.a.label(), self.a.label());
+        self.a.jump_if(Cond::Parity, at);
+        self.a.bind(back);
+        let source = |val: Val| if val == NO_OPERAND { Src::Const(0) } else { self.source(val) };
+        let operands = op.operands().map(source);
+        self.cold.push(Cold::FixNan { at, back, rule, operands, x });
+    }
+
+    fn float(&mut self, op: &Op) {
+        let prefix = if op.w == 32 { PF3 } else { PF2 };
+        let x;
+        match op.code {
+            Code::FMa => {
+                let (a, b, c) = (self.use_x(op.a), self.use_x(op.b), self.use_x(op.c));
+                x = self.alloc_x();
+                self.a.vmovq(x, a);
+                self.a.vex(P66, M38, op.w == 64, false, 0xA9, x, b, Rm::R(c));
+            }
+            Code::FSqrt | Code::FConvert => {
+                let a = self.use_x(op.a);
+                x = self.alloc_x();
+                self.zero();
+                self.a.vex(prefix, M0F, false, false, if op.code == Code::FSqrt { 0x51 } else { 0x5A }, x, X_ZERO, Rm::R(a));
+            }
+            _ => {
+                let (a, b) = (self.use_x(op.a), self.use_x(op.b));
+                // Rules that choose an operand need both of them afterwards
+                let reuse = self.dies(op.a) && op.a != op.b && op.imm & 0xFF < NAN_ARM;
+                if reuse {
+                    self.x[a as usize] = NO_OPERAND;
+                    self.places[op.a as usize].x = NONE;
+                    x = a;
+                } else {
+                    x = self.alloc_x();
+                }
+                let opcode = match op.code { Code::FAdd => 0x58, Code::FSub => 0x5C, Code::FMul => 0x59, _ => 0x5E };
+                self.a.vex(prefix, M0F, false, false, opcode, x, a, Rm::R(b));
+                if reuse && op.imm & 0xFF != NAN_HOST {
+                    // Nobody looks at the operands under these rules
+                    let rule = nan_rule(op);
+                    self.a.vex(if op.w == 64 { P66 } else { P0 }, M0F, false, false, 0x2E, x, 0, Rm::R(x));
+                    let (at, back) = (self.a.label(), self.a.label());
+                    self.a.jump_if(Cond::Parity, at);
+                    self.a.bind(back);
+                    self.cold.push(Cold::FixNan { at, back, rule, operands: [Src::Const(0); 3], x });
+                    self.define_x(x);
+                    return;
+                }
+            }
+        }
+        self.check_nan(op, x);
+        self.define_x(x);
+    }
+
+    fn packed(&mut self, op: &Op) {
+        use Code::*;
+        let w = op.w;
+        let size = w.trailing_zeros() as usize - 3;
+        // Opcode and whether it belongs to the 0F38 map, by element size
+        const NO: (u8, bool) = (0, false);
+        let opcode = match op.code {
+            PAdd => [0xFC, 0xFD, 0xFE, 0xD4].map(|o| (o, false))[size],
+            PSub => [0xF8, 0xF9, 0xFA, 0xFB].map(|o| (o, false))[size],
+            PMul => [NO, (0xD5, false), (0x40, true), NO][size],
+            PEq => [(0x74, false), (0x75, false), (0x76, false), (0x29, true)][size],
+            PGtS => [(0x64, false), (0x65, false), (0x66, false), (0x37, true)][size],
+            PMinU => [(0xDA, false), (0x3A, true), (0x3B, true), NO][size],
+            PMaxU => [(0xDE, false), (0x3E, true), (0x3F, true), NO][size],
+            PMinS => [(0x38, true), (0xEA, false), (0x39, true), NO][size],
+            PMaxS => [(0x3C, true), (0xEE, false), (0x3D, true), NO][size],
+            PZipLow | PZipHigh => [(0x60, false), (0x61, false), (0x62, false), NO][size],
+            _ => NO,
+        };
+        if opcode != NO {
+            let (a, b) = (self.use_x(op.a), self.use_x(op.b));
+            let x = self.alloc_x();
+            if opcode.1 { self.a.vop38(false, opcode.0, x, a, Rm::R(b)) } else { self.a.vop(false, opcode.0, x, a, Rm::R(b)) }
+            if op.code == PZipHigh {
+                // Both halves came out next to each other
+                self.a.vex_imm(P66, M0F, false, false, 0x73, 3, x, Rm::R(x), 8);
+            }
+            self.define_x(x);
+            return;
+        }
+        match op.code {
+            PShl | PShr | PSar if w >= 16 && (w < 64 || op.code != PSar) => {
+                let a = self.use_x(op.a);
+                let x = self.alloc_x();
+                let kind = match op.code { PShl => Shift::Shl, PShr => Shift::Shr, _ => Shift::Sar };
+                self.a.vshift(false, kind, w, x, a, op.imm as u8);
+                self.define_x(x);
+            }
+            PMask => {
+                let a = self.use_x(op.a);
+                let g = self.alloc_g();
+                match w {
+                    8 | 16 => {
+                        let from = if w == 16 { X_TEMP } else { a };
+                        if w == 16 { self.a.vop(false, 0x63, X_TEMP, a, Rm::R(a)); }
+                        self.a.vex(P66, M0F, false, false, 0xD7, g, 0, Rm::R(from));
+                        if w == 8 { self.a.load(8, g, Rm::R(g)) } else { self.a.alu_imm(Alu::And, 32, Rm::R(g), 15) }
+                    }
+                    32 => {
+                        self.a.vex(P0, M0F, false, false, 0x50, g, 0, Rm::R(a));
+                        self.a.alu_imm(Alu::And, 32, Rm::R(g), 3);
+                    }
+                    _ => {
+                        self.a.vmov_to(64, Rm::R(g), a);
+                        self.a.shift_imm(Shift::Shr, 64, Rm::R(g), 63);
+                    }
+                }
+                self.define_g(g);
+            }
+            PFAdd | PFSub | PFMul | PFDiv => {
+                let (a, b) = (self.use_x(op.a), self.use_x(op.b));
+                let x = self.alloc_x();
+                let opcode = match op.code { PFAdd => 0x58, PFSub => 0x5C, PFMul => 0x59, _ => 0x5E };
+                // The upper halves must not raise exceptions of their own
+                if op.code == PFDiv {
+                    self.a.vex(P0, M0F, false, false, 0x16, X_TEMP, a, Rm::R(a));
+                    self.a.vex(P0, M0F, false, false, 0x16, X_ZERO, b, Rm::R(b));
+                } else {
+                    self.a.vmovq(X_TEMP, a);
+                    self.a.vmovq(X_ZERO, b);
+                }
+                self.a.vex(P0, M0F, false, false, opcode, x, X_TEMP, Rm::R(X_ZERO));
+                self.define_x(x);
+            }
+            _ => {
+                // Rust evaluates the rest
+                let operands = op.operands().map(|v| if v == NO_OPERAND { Src::Const(0) } else { self.source(v) });
+                self.arguments(&operands);
+                let x = self.alloc_x();
+                self.a.constant(RAX, &self.block.ops[self.i] as *const Op as u64);
+                self.a.call_at(self.opts.thunks.eval);
+                self.a.vmov_from(64, x, Rm::R(RAX));
+                self.define_x(x);
+            }
+        }
+    }
+
+    // ---- Control flow ----
+
+    fn count_edge(&mut self, index: usize) {
+        let (at, back) = (self.a.label(), self.a.label());
+        let counter = self.counter(index);
+        self.a.alu_imm(Alu::Sub, 8, counter, 1);
+        self.a.jump_if(Cond::BelowEqual, at);
+        self.a.bind(back);
+        self.cold.push(Cold::Edge { at, back, index: Some(index) });
+    }
+
+    // Address of an edge counter. Groups need RDX for it.
+    fn counter(&mut self, index: usize) -> Rm {
+        if self.opts.lanes == 1 { return mem(RBP, COUNTS_OFFSET + index as i32); }
+        self.a.load(64, RDX, self.slot(COUNTS));
+        mem(RDX, (index * self.opts.lanes) as i32)
+    }
+
+    fn jump_to(&mut self, op: &Op) {
+        let target = self.use_g(op.a);
+        self.a.store(64, self.slot(PC), target);
+        if self.opts.edges {
+            self.a.constant(RCX, self.pc.rotate_left(32));
+            self.a.alu(Alu::Xor, 64, RCX, Rm::R(target));
+            self.a.constant(RAX, EDGE_FACTOR);
+            self.a.imul(64, RCX, Rm::R(RAX));
+            self.a.shift_imm(Shift::Shr, 64, Rm::R(RCX), 48);
+            let (at, back) = (self.a.label(), self.a.label());
+            let counter = if self.opts.lanes == 1 { indexed(RBP, RCX, 1, COUNTS_OFFSET) } else {
+                self.a.load(64, RDX, self.slot(COUNTS));
+                indexed(RDX, RCX, self.opts.lanes as u8, 0)
+            };
+            self.a.alu_imm(Alu::Sub, 8, counter, 1);
+            self.a.jump_if(Cond::BelowEqual, at);
+            self.a.bind(back);
+            self.cold.push(Cold::Edge { at, back, index: None });
+        }
+        self.set_slot(JUMP_SOURCE, self.pc);
+        if self.opts.has_modes {
+            self.a.jump_at(self.opts.thunks.dispatch);
+            return;
+        }
+        emit_dispatch(&mut self.a, self.opts, target);
+    }
+
+    // Continue at a known block
+    fn link(&mut self, pc: u64, mode: u64) {
+        self.links.push(Link { at: self.a.here() + 1, pc, mode });
+        // The engine fills in the distance once the target exists
+        self.a.jump_at(0);
+    }
+
+    fn helper(&mut self, op: &Op) {
+        let helper = &self.block.helpers[op.imm as usize];
+        for slot in (0..SLOTS).filter(|slot| helper.writes >> slot & 1 != 0) { self.vacate_slot(slot); }
+        debug_assert!(self.waiting.is_empty());
+        self.set_slot(PC, self.pc);
+        let following = self.block.ops[self.i + 1];
+        let (next, mode) = match following.code {
+            Code::Insn => (following.imm, self.mode),
+            Code::Jump if following.c as u64 != KEEP_MODE => (following.imm, Some(following.c as u64)),
+            Code::Jump => (following.imm, None),
+            _ => (self.pc, None),
+        };
+        debug_assert!(matches!(following.code, Code::Insn | Code::Jump | Code::JumpTo), "{:?} after a helper", following.code);
+        let failed = self.block.insns - (self.done - 1);
+        self.a.constant(RAX, helper as *const crate::il::Helper as u64);
+        self.a.lea(64, RDX, mem(R15, failed as i32));
+        self.a.call_at(self.opts.thunks.helper);
+        self.a.test(32, Rm::R(RAX), RAX);
+        let at = self.a.label();
+        self.a.jump_if(Cond::NotEqual, at);
+        let refund = self.block.insns - self.done;
+        // A register decides where the block goes on, so it cannot stop here
+        let back = (following.code == Code::JumpTo).then(|| self.a.bound_label());
+        self.cold.push(Cold::Helper { at, back, done: Exit { pc: next, refund, state: Vec::new() }, failed, mode });
+        if helper.writes >> MODE & 1 != 0 { self.mode = None; }
+    }
+
+    // ---- Rare cases ----
+
+    // Do the register writes that the block still owes
+    fn settle(&mut self, exit: &Exit) {
+        // First read all slots, because the writes below may change them
+        let mut pushed = 0;
+        for &(_, from) in &exit.state {
+            if let Src::Slot(slot) = from {
+                self.a.load(64, RAX, self.slot(slot as usize));
+                self.a.push(RAX);
+                pushed += 1;
+            }
+        }
+        for &(slot, from) in &exit.state {
+            let from = match from {
+                Src::Slot(_) => continue,
+                Src::Spill(at) => {
+                    self.a.load(64, RAX, mem(RSP, (at as i32 + pushed) * 8));
+                    Src::G(RAX)
+                }
+                _ => from,
+            };
+            self.put(self.slot(slot as usize), from);
+        }
+        for &(slot, from) in exit.state.iter().rev() {
+            if let Src::Slot(_) = from {
+                self.a.pop(RAX);
+                self.a.store(64, self.slot(slot as usize), RAX);
+            }
+        }
+        if exit.refund != 0 { self.a.alu_imm(Alu::Add, 64, Rm::R(R15), exit.refund as i32); }
+    }
+
+    // Let the interpreter repeat an instruction
+    fn give_up(&mut self, exit: &Exit) {
+        self.settle(exit);
+        self.set_slot(PC, exit.pc);
+        self.leave(Reason::Interpret);
+    }
+
+    fn cold_code(&mut self, first_link: usize) {
+        for cold in std::mem::take(&mut self.cold) {
+            match cold {
+                Cold::Load { slow, back, addr, into, w, extend, wide, exit } => {
+                    self.a.bind(slow);
+                    self.a.mov(RAX, addr);
+                    self.a.constant(RDX, wide);
+                    self.a.call_at(self.opts.thunks.load[w.trailing_zeros() as usize - 3]);
+                    let failed = self.a.label();
+                    self.a.jump_if(Cond::Below, failed);
+                    if into.x != NONE { self.a.vmov_from(64, into.x, Rm::R(RAX)) } else { self.extended_load(into.g, Rm::R(RAX), w, extend) }
+                    self.a.jump(back);
+                    self.a.bind(failed);
+                    self.give_up(&exit);
+                }
+                Cold::Store { slow, back, addr, val, w, exit } => {
+                    self.a.bind(slow);
+                    self.a.mov(RAX, addr);
+                    self.fetch(RDX, val);
+                    self.a.call_at(self.opts.thunks.store[w.trailing_zeros() as usize - 3]);
+                    self.a.jump_if(Cond::AboveEqual, back);
+                    self.give_up(&exit);
+                }
+                Cold::Go { at, target, mode, edge, exit } => {
+                    self.a.bind(at);
+                    self.settle(&exit);
+                    if let Some(index) = edge {
+                        let first = self.a.label();
+                        let on = self.a.label();
+                        let counter = self.counter(index);
+                        self.a.alu_imm(Alu::Sub, 8, counter, 1);
+                        self.a.jump_if(Cond::BelowEqual, first);
+                        self.a.bind(on);
+                        self.cold.push(Cold::Edge { at: first, back: on, index: Some(index) });
+                    }
+                    match mode {
+                        Some(mode) => self.link(target, mode),
+                        None => {
+                            self.set_slot(PC, target);
+                            self.a.jump_at(self.opts.thunks.dispatch);
+                        }
+                    }
+                }
+                Cold::Trap { at, stop, operand, exit } => {
+                    self.a.bind(at);
+                    self.put(self.slot(EXIT_ARG), operand);
+                    self.settle(&exit);
+                    self.set_slot(PC, exit.pc);
+                    self.a.constant(RDX, stop);
+                    self.leave(Reason::Stop);
+                }
+                Cold::Edge { .. } => self.cold.push(cold),
+                Cold::FixNan { at, back, rule, operands, x } => {
+                    self.a.bind(at);
+                    self.arguments(&operands);
+                    self.a.vmov_to(64, self.slot(ARGS + 3), x);
+                    self.a.constant(RAX, rule);
+                    self.a.call_at(self.opts.thunks.fix_nan);
+                    self.a.vmov_from(64, x, Rm::R(RAX));
+                    self.a.jump(back);
+                }
+                Cold::FixInt { at, back, imm, operand, g } => {
+                    self.a.bind(at);
+                    self.arguments(&[operand]);
+                    self.a.constant(RAX, imm);
+                    self.a.call_at(self.opts.thunks.fix_int);
+                    self.a.mov(g, RAX);
+                    self.a.jump(back);
+                }
+                Cold::Divide { at, back, op, dividend, minus, rem } => {
+                    self.a.bind(at);
+                    match (minus, rem) {
+                        (false, false) => self.a.constant(RAX, crate::il::mask(op.w)),
+                        (false, true) => self.fetch(RAX, dividend),
+                        (true, true) => self.a.constant(RAX, 0),
+                        (true, false) => {
+                            self.fetch(RAX, dividend);
+                            self.a.unary(Unary::Neg, if op.w <= 32 { 32 } else { 64 }, Rm::R(RAX));
+                            self.truncate(RAX, op.w);
+                        }
+                    }
+                    self.a.jump(back);
+                }
+                Cold::Helper { at, back, done, failed, mode } => {
+                    self.a.bind(at);
+                    self.a.alu_imm(Alu::Cmp, 32, Rm::R(RAX), 1);
+                    let finished = self.a.label();
+                    self.a.jump_if(Cond::NotEqual, back.unwrap_or(finished));
+                    self.a.alu_imm(Alu::Add, 64, Rm::R(R15), failed as i32);
+                    self.leave(Reason::Error);
+                    self.a.bind(finished);
+                    self.settle(&done);
+                    self.set_slot(PC, done.pc);
+                    if let Some(mode) = mode { if self.mode_changed(mode) { self.set_slot(MODE, mode); } }
+                    self.leave(Reason::Continue);
+                }
+            }
+        }
+        for cold in std::mem::take(&mut self.cold) {
+            let Cold::Edge { at, back, index } = cold else { unreachable!() };
+            self.a.bind(at);
+            // The flags still tell the first time from the limit
+            if let Some(index) = index { self.a.constant(RCX, index as u64); }
+            self.a.call_at(self.opts.thunks.edge);
+            self.a.jump(back);
+        }
+        // Links that have no target yet ask the engine for it
+        for at in 0..self.links.len() {
+            let stub = self.a.here();
+            self.a.constant(RDX, (first_link + at) as u64);
+            self.leave(Reason::Link);
+            let field = self.links[at].at;
+            let distance = (stub as i64 - (field + 4) as i64) as i32;
+            let start = field - self.a.origin;
+            self.a.code[start..start + 4].copy_from_slice(&distance.to_le_bytes());
+        }
+    }
+
+    fn mode_changed(&self, mode: u64) -> bool { self.opts.has_modes && mode != self.block.mode }
+}
