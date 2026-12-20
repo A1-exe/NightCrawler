@@ -1,0 +1,187 @@
+// Coverage feedback.
+//
+// Every conditional branch and every indirect jump reports the pair of its own
+// address and its destination. A hash of the pair selects a counter. Direct
+// jumps add nothing, because the code behind them reports its own branches.
+//
+// While tracing, the emulator also records the operands of comparisons. They
+// show the fuzzer which values the program looks for.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU8, Ordering};
+
+pub const MAP_SIZE: usize = 1 << 16;
+
+// Comparisons that one instruction, and one run, may record
+const MAX_PER_INSTRUCTION: u32 = 16;
+const MAX_COMPARISONS: usize = 8192;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Off,
+    Edges,
+    // Edges and the operands of comparisons
+    Trace,
+}
+
+pub struct Coverage {
+    pub mode: Mode,
+    // Executions of each edge, up to 255
+    pub counts: Box<[u8; MAP_SIZE]>,
+    // Edges with a count, so that a reset need not scan the whole map
+    pub touched: Box<[u16; MAP_SIZE]>,
+    pub touched_len: usize,
+    // Operands that differed, in the order of their first occurrence
+    pub comparisons: Vec<(u64, u64)>,
+    known: HashSet<(u64, u64)>,
+    per_instruction: HashMap<u64, u32>,
+}
+
+// Factor that spreads nearby addresses over the whole map
+pub const EDGE_FACTOR: u64 = 0x9E37_79B9_7F4A_7C15;
+
+// Position of the edge between two addresses
+#[inline(always)]
+pub fn edge_index(from: u64, to: u64) -> usize {
+    ((from.rotate_left(32) ^ to).wrapping_mul(EDGE_FACTOR) >> 48) as usize
+}
+
+// Group counts, so that a loop with 40 rounds looks like one with 41
+fn bucket(count: u8) -> u8 {
+    match count {
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        3 => 4,
+        4..=7 => 8,
+        8..=15 => 16,
+        16..=31 => 32,
+        32..=127 => 64,
+        128..=255 => 128,
+    }
+}
+
+impl Coverage {
+    pub fn new() -> Self {
+        Self {
+            mode: Mode::Off,
+            counts: vec![0; MAP_SIZE].try_into().unwrap(),
+            touched: vec![0; MAP_SIZE].try_into().unwrap(),
+            touched_len: 0,
+            comparisons: Vec::new(),
+            known: HashSet::new(),
+            per_instruction: HashMap::new(),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        for &index in &self.touched[..self.touched_len] { self.counts[index as usize] = 0; }
+        self.touched_len = 0;
+        if !self.comparisons.is_empty() {
+            self.comparisons.clear();
+            self.known.clear();
+            self.per_instruction.clear();
+        }
+    }
+
+    #[inline(always)]
+    pub fn edge(&mut self, from: u64, to: u64) {
+        if self.mode == Mode::Off { return; }
+        let index = edge_index(from, to);
+        let count = &mut self.counts[index];
+        if *count == 0 {
+            self.touched[self.touched_len] = index as u16;
+            self.touched_len += 1;
+        }
+        *count = count.saturating_add(1);
+    }
+
+    // Record the operands of the comparison at `pc`
+    #[inline(always)]
+    pub fn compare(&mut self, pc: u64, a: u64, b: u64) {
+        if self.mode == Mode::Trace { self.record(pc, a, b); }
+    }
+
+    #[cold]
+    fn record(&mut self, pc: u64, a: u64, b: u64) {
+        // Zero and one mostly stand for the result of an earlier comparison
+        if a == b || (a <= 1 && b <= 1) || self.comparisons.len() >= MAX_COMPARISONS { return; }
+        let seen = self.per_instruction.entry(pc).or_insert(0);
+        if *seen < MAX_PER_INSTRUCTION && self.known.insert((a, b)) {
+            *seen += 1;
+            self.comparisons.push((a, b));
+        }
+    }
+
+    // Edges of this run with their buckets
+    pub fn edges(&self) -> impl Iterator<Item = (usize, u8)> + '_ {
+        self.touched[..self.touched_len].iter().map(|&i| (i as usize, bucket(self.counts[i as usize])))
+    }
+
+    // Number that identifies the edges and buckets, whatever their order
+    pub fn signature(&self) -> u64 {
+        self.edges().fold(0, |acc, (index, bucket)| {
+            let mixed = ((index as u64) << 8 | bucket as u64).wrapping_mul(EDGE_FACTOR);
+            acc.wrapping_add((mixed ^ mixed >> 29).wrapping_mul(0xBF58_476D_1CE4_E5B9))
+        })
+    }
+}
+
+// Edges that any run of a fuzzing session has covered
+pub struct Seen(Vec<AtomicU8>);
+
+impl Seen {
+    pub fn new() -> Self {
+        Self((0..MAP_SIZE).map(|_| AtomicU8::new(0)).collect())
+    }
+
+    // Whether the run did anything new
+    #[inline]
+    pub fn lacks(&self, run: &Coverage) -> bool {
+        run.edges().any(|(index, bucket)| self.0[index].load(Ordering::Relaxed) & bucket == 0)
+    }
+
+    // Add the run, and report whether it was the first to do something. Only one
+    // of several threads that find the same thing gets a positive answer.
+    pub fn add(&self, run: &Coverage) -> bool {
+        run.edges().fold(false, |new, (index, bucket)| {
+            new | (self.0[index].fetch_or(bucket, Ordering::Relaxed) & bucket == 0)
+        })
+    }
+
+    pub fn count(&self) -> usize {
+        self.0.iter().filter(|b| b.load(Ordering::Relaxed) != 0).count()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_saturate_and_clear() {
+        let mut coverage = Coverage::new();
+        coverage.edge(0x1000, 0x1004);
+        assert_eq!(coverage.touched_len, 0);
+        coverage.mode = Mode::Edges;
+        for _ in 0..1000 { coverage.edge(0x1000, 0x1004); }
+        coverage.edge(0x1000, 0x1010);
+        let edges: Vec<_> = coverage.edges().collect();
+        assert_eq!(edges, [(edge_index(0x1000, 0x1004), 128), (edge_index(0x1000, 0x1010), 1)]);
+        coverage.clear();
+        assert!(coverage.counts.iter().all(|&count| count == 0));
+    }
+
+    #[test]
+    fn each_discovery_counts_once() {
+        let (seen, mut coverage) = (Seen::new(), Coverage::new());
+        coverage.mode = Mode::Edges;
+        coverage.edge(0x1000, 0x1004);
+        assert!(seen.lacks(&coverage) && seen.add(&coverage));
+        assert!(!seen.lacks(&coverage) && !seen.add(&coverage));
+        // Another bucket of the same edge is news
+        coverage.edge(0x1000, 0x1004);
+        assert!(seen.add(&coverage));
+        assert_eq!(seen.count(), 1);
+    }
+}

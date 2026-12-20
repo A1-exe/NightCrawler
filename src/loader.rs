@@ -1,0 +1,256 @@
+// Build a Linux process image: ELF segments, program interpreter, heap and stack
+
+use elf::abi::{EM_RISCV, ET_DYN, ET_EXEC, PT_INTERP, PT_LOAD, PT_PHDR};
+use elf::{endian::LittleEndian, file::Class, ElfBytes};
+
+use crate::emu::{EmuExit, Emulator, Register};
+use crate::files::{FileType, Files};
+use crate::heap::{heap_symbols, HeapCall};
+use crate::mmu::{page_align, Perm, PermBit, VirtAddr, PAGE_SIZE};
+
+// Auxiliary vector keys, from the kernel's auxvec.h
+const AT_NULL: u64 = 0;
+const AT_PHDR: u64 = 3;
+const AT_PHENT: u64 = 4;
+const AT_PHNUM: u64 = 5;
+const AT_PAGESZ: u64 = 6;
+const AT_BASE: u64 = 7;
+const AT_FLAGS: u64 = 8;
+const AT_ENTRY: u64 = 9;
+const AT_UID: u64 = 11;
+const AT_EUID: u64 = 12;
+const AT_GID: u64 = 13;
+const AT_EGID: u64 = 14;
+const AT_HWCAP: u64 = 16;
+const AT_SECURE: u64 = 23;
+const AT_RANDOM: u64 = 25;
+const AT_EXECFN: u64 = 31;
+
+pub const STACK_SIZE: usize = 1024 * 1024;
+
+// Position-independent programs have no preferred address
+const PIE_BASE: usize = 0x10_0000;
+
+// Letters of the single-letter extensions, one bit each: IMAFDCBV
+const HWCAP: u64 = {
+    let letters = b"IMAFDCBV";
+    let mut bits = 0;
+    let mut i = 0;
+    while i < letters.len() {
+        bits |= 1 << (letters[i] - b'A');
+        i += 1;
+    }
+    bits
+};
+
+struct Image {
+    entry: usize,
+    // Address that the first segment landed at, minus its link-time address
+    bias: usize,
+    phdr: usize,
+    phnum: usize,
+    end: usize,
+    interpreter: Option<String>,
+    // Allocation functions that this file defines
+    heap_calls: Vec<(usize, HeapCall)>,
+}
+
+fn load_error(message: impl Into<String>) -> EmuExit {
+    EmuExit::LoadError(message.into())
+}
+
+impl Emulator {
+    // Translate a guest path to a host path. The sysroot shadows the host, and
+    // the host's own libraries stay hidden because they target another machine.
+    pub fn host_path(&self, path: &str) -> String {
+        if !path.starts_with('/') || self.sysroot.is_empty() {
+            return path.to_string();
+        }
+        let shadowed = format!("{}{}", self.sysroot, path);
+        let system = ["/lib/", "/lib64/", "/usr/lib/", "/usr/lib64/", "/etc/ld.so."];
+        if system.iter().any(|dir| path.starts_with(dir)) || std::path::Path::new(&shadowed).exists() {
+            shadowed
+        } else {
+            path.to_string()
+        }
+    }
+
+    // Map the PT_LOAD segments of one ELF file
+    fn map_image(&mut self, path: &str) -> Result<Image, EmuExit> {
+        let contents = std::fs::read(path).map_err(|e| load_error(format!("Cannot read {path}: {e}")))?;
+        let parse_error = |what: &str| load_error(format!("{path}: {what}"));
+
+        let file = ElfBytes::<LittleEndian>::minimal_parse(&contents)
+            .map_err(|e| parse_error(&format!("not a valid ELF file: {e}")))?;
+        if file.ehdr.e_machine != EM_RISCV || file.ehdr.class != Class::ELF64 {
+            return Err(parse_error("not a 64-bit RISC-V program"));
+        }
+        let segments = file.segments().ok_or_else(|| parse_error("no program headers"))?;
+        let loads = || segments.iter().filter(|s| s.p_type == PT_LOAD);
+
+        let low = loads().map(|s| s.p_vaddr).min().ok_or_else(|| parse_error("no loadable segments"))? as usize;
+        let high = loads().try_fold(0, |end, s| Some(end.max(s.p_vaddr.checked_add(s.p_memsz)?)))
+            .filter(|&end| end <= self.memory.len() as u64)
+            .ok_or_else(|| parse_error("segments do not fit in guest memory"))? as usize;
+
+        let bias = match file.ehdr.e_type {
+            ET_EXEC => {
+                self.memory.alloc_base.0 = self.memory.alloc_base.0.max(page_align(high));
+                0
+            }
+            ET_DYN => {
+                let align = loads().map(|s| s.p_align).max().unwrap_or(0).max(PAGE_SIZE as u64) as usize;
+                if !align.is_power_of_two() { return Err(parse_error("bad segment alignment")); }
+                let low = low & !(align - 1);
+                self.memory.alloc_base.0 = self.memory.alloc_base.0.max(PIE_BASE);
+                self.memory.reserve(page_align(high) - low, align)?.0 - low
+            }
+            _ => return Err(parse_error("not an executable")),
+        };
+
+        for segment in loads() {
+            let offset = segment.p_offset as usize;
+            let data = offset.checked_add(segment.p_filesz as usize)
+                .and_then(|end| contents.get(offset..end))
+                .filter(|data| data.len() as u64 <= segment.p_memsz)
+                .ok_or_else(|| parse_error("segment lies outside the file"))?;
+            // ELF segment flags use the same bits as PermBit
+            let perm = Perm(segment.p_flags as u8 & 0b111);
+            // The permissions end with the segment, not with its last page, so
+            // overflows out of global data fault
+            let addr = VirtAddr(bias + segment.p_vaddr as usize);
+            self.memory.map(addr, segment.p_memsz as usize, data, perm)?;
+            if perm.0 & PermBit::Execute as u8 != 0 {
+                self.add_image(addr.0, segment.p_memsz as usize, offset, path);
+            }
+        }
+
+        // Programs find their own headers through the auxiliary vector
+        let headers = file.ehdr.e_phoff;
+        let phdr = segments.iter().find(|s| s.p_type == PT_PHDR).map(|s| s.p_vaddr)
+            .or_else(|| loads().find(|s| (s.p_offset..s.p_offset + s.p_filesz).contains(&headers))
+                .map(|s| s.p_vaddr + headers - s.p_offset))
+            .unwrap_or(0) as usize;
+
+        let interpreter = segments.iter().find(|s| s.p_type == PT_INTERP).map(|s| {
+            let end = (s.p_offset + s.p_filesz) as usize;
+            let name = contents.get(s.p_offset as usize..end).unwrap_or_default();
+            String::from_utf8_lossy(name).trim_end_matches('\0').to_string()
+        });
+
+        Ok(Image {
+            entry: bias + file.ehdr.e_entry as usize,
+            bias,
+            phdr: bias + phdr,
+            phnum: segments.iter().count(),
+            end: bias + high,
+            interpreter,
+            heap_calls: heap_symbols(&contents).iter().map(|s| (bias + s.address, s.call)).collect(),
+        })
+    }
+
+    // Load a program and set up everything that the kernel prepares for it
+    pub fn load(&mut self, path: &str, args: &[String], env: &[String], stdin: FileType) -> Result<(), EmuExit> {
+        let program = self.map_image(path)?;
+        self.program = std::fs::canonicalize(path).map_or(path.to_string(), |p| p.to_string_lossy().into_owned());
+
+        // The heap starts after the program and may take a quarter of memory.
+        // A one-page gap catches overflows from global data into the heap.
+        let heap = self.memory.reserve(self.memory.len() / 4, PAGE_SIZE)?.0 + PAGE_SIZE;
+        self.brk = VirtAddr(heap);
+        self.brk_region = heap..self.memory.alloc_base.0;
+        if self.check_heap {
+            // malloc no longer moves the program break, so it needs little room
+            let middle = page_align(heap + (self.brk_region.end - heap) / 8);
+            self.memory.set_arena(middle..self.brk_region.end);
+            self.brk_region.end = middle;
+            for (address, call) in program.heap_calls {
+                self.hook_heap_call(address, call)?;
+            }
+        }
+
+        let (entry, interpreter_base) = match &program.interpreter {
+            Some(name) => {
+                let image = self.map_image(&self.host_path(name)).map_err(|e| match e {
+                    EmuExit::LoadError(e) => load_error(format!("{e} (set --sysroot to a RISC-V root directory)")),
+                    e => e,
+                })?;
+                // ld.so allocates from the unused tail of its last data page
+                // before libc provides malloc, so that tail must be writable
+                let rw = Perm(PermBit::Read as u8 | PermBit::Write as u8);
+                self.memory.set_perms(VirtAddr(image.end), page_align(image.end) - image.end, rw)?;
+                (image.entry, image.bias)
+            }
+            None => (program.entry, 0),
+        };
+
+        // Signal handlers return to this code: li a7, 139; ecall
+        let trampoline = self.memory.reserve(PAGE_SIZE, PAGE_SIZE)?;
+        let code: Vec<u8> = [0x08b0_0893u32, 0x0000_0073].iter().flat_map(|i| i.to_le_bytes()).collect();
+        let rx = Perm(PermBit::Read as u8 | PermBit::Execute as u8);
+        self.memory.map(trampoline, code.len(), &code, rx)?;
+        self.process.trampoline = trampoline.0 as u64;
+
+        // The page that `reserve` skips below the stack stops runaway recursion
+        self.memory.reserve(PAGE_SIZE, PAGE_SIZE)?;
+        let stack = self.memory.alloc(STACK_SIZE)?.0;
+        self.memory.reserve(0, PAGE_SIZE)?;
+        self.stack = stack..stack + STACK_SIZE;
+        let mut top = stack + STACK_SIZE;
+
+        let mut push = |emu: &mut Self, bytes: &[u8]| -> Result<u64, EmuExit> {
+            top = top.checked_sub(bytes.len()).filter(|&t| t > stack)
+                .ok_or_else(|| load_error("arguments exceed the stack"))?;
+            emu.memory.write_from(VirtAddr(top), bytes)?;
+            Ok(top as u64)
+        };
+        let mut push_strings = |emu: &mut Self, strings: &[String]| -> Result<Vec<u64>, EmuExit> {
+            strings.iter().map(|s| push(emu, &[s.as_bytes(), b"\0"].concat())).collect()
+        };
+        let env = push_strings(self, env)?;
+        let args = push_strings(self, args)?;
+        let exec_name = push(self, &[path.as_bytes(), b"\0"].concat())?;
+        // glibc derives its stack canary from these bytes. They stay constant so
+        // that runs repeat exactly.
+        let random = push(self, b"NightCrawler\x5a\xa5\x3c\xc3")?;
+
+        let auxv: [(u64, u64); 16] = [
+            (AT_PHDR, program.phdr as u64),
+            (AT_PHENT, 56),
+            (AT_PHNUM, program.phnum as u64),
+            (AT_PAGESZ, PAGE_SIZE as u64),
+            (AT_BASE, interpreter_base as u64),
+            (AT_FLAGS, 0),
+            (AT_ENTRY, program.entry as u64),
+            (AT_UID, 1000),
+            (AT_EUID, 1000),
+            (AT_GID, 1000),
+            (AT_EGID, 1000),
+            (AT_HWCAP, HWCAP),
+            (AT_SECURE, 0),
+            (AT_RANDOM, random),
+            (AT_EXECFN, exec_name),
+            (AT_NULL, 0),
+        ];
+
+        // argc, argv, NULL, envp, NULL, auxv
+        let mut frame = vec![args.len() as u64];
+        frame.extend(&args);
+        frame.push(0);
+        frame.extend(&env);
+        frame.push(0);
+        frame.extend(auxv.iter().flat_map(|&(key, val)| [key, val]));
+        let bytes: Vec<u8> = frame.iter().flat_map(|word| word.to_le_bytes()).collect();
+        // The ABI requires a 16-byte aligned stack pointer at entry
+        let padding = (random as usize - bytes.len()) % 16;
+        let sp = random - (bytes.len() + padding) as u64;
+        self.memory.write_from(VirtAddr(sp as usize), &bytes)?;
+
+        self.set_reg(Register::Sp, sp);
+        self.set_reg(Register::Pc, entry as u64);
+
+        self.files = Files::new(stdin);
+        self.directory = std::env::current_dir().map_or("/".to_string(), |dir| dir.to_string_lossy().into_owned());
+        Ok(())
+    }
+}

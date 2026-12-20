@@ -14,6 +14,13 @@ pub enum PermBit {
     Write           = 1 << 1,
     Read            = 1 << 2,
     ReadAfterWrite  = 1 << 3,
+    // Padding between the end of an allocation and the next 8-byte boundary. An
+    // aligned load may touch it together with the last bytes of the allocation.
+    Tail            = 1 << 4,
+    // Part of a freed allocation
+    Freed           = 1 << 5,
+    // Uninitialized byte whose exact state stands in `Mmu::shadows`
+    Shadowed        = 1 << 6,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -64,6 +71,63 @@ Notes:
 // Size in bytes
 const DIRTY_BLOCK_SIZE: usize = 0x80;
 
+// How strictly to treat reads of uninitialized (ReadAfterWrite) memory.
+//
+// Compilers emit loads that touch bytes the program never stored, such as the
+// padding inside a struct that one wide load copies. Those reads are harmless
+// until the program acts on the value, but a permission check at the load
+// cannot tell the difference. Two modes therefore let undefined bits travel
+// through registers (see taint.rs) and report them only where they matter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UninitMode {
+    // Never report. Uninitialized memory is readable right away.
+    Off,
+    // A guest store makes every 8-byte word that it touches readable, which
+    // tolerates code that inspects whole words. Undefined bits from words
+    // without any store travel through registers.
+    Word,
+    // Undefined bits travel through registers, and a store initializes nothing
+    // but its own bytes
+    Precise,
+    // Fault when the guest loads a byte that no write has touched
+    Strict,
+}
+
+impl UninitMode {
+    // Whether undefined bits travel through registers
+    pub fn tracks_copies(self) -> bool {
+        matches!(self, UninitMode::Word | UninitMode::Precise)
+    }
+}
+
+// Bits of memory that hold no defined value, and the address they came from
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Undefined {
+    pub bits: u128,
+    pub origin: usize,
+}
+
+// State of one aligned word that received undefined bits from a register
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Shadow {
+    bits: [u8; UNINIT_WORD],
+    origin: usize,
+}
+
+// Limit for the shadow table. Beyond it, stores forget which bits they defined.
+const MAX_SHADOWS: usize = 1 << 20;
+
+// Granularity of `UninitMode::Word`. This must divide DIRTY_BLOCK_SIZE, so that
+// the extra bytes always share a dirty block with the store that opened them.
+const UNINIT_WORD: usize = 8;
+const _: () = assert!(DIRTY_BLOCK_SIZE % UNINIT_WORD == 0);
+
+pub const PAGE_SIZE: usize = 0x1000;
+
+pub const fn page_align(addr: usize) -> usize {
+    (addr + PAGE_SIZE - 1) & !(PAGE_SIZE - 1)
+}
+
 // Track changes in memory state
 pub struct DirtyState {
     // Track the indexes of blocks that have been dirtied
@@ -89,8 +153,11 @@ impl DirtyState {
     // Mark an address as dirty
     pub fn mark(&mut self, addr: VirtAddr, len: Option<usize>) -> Result<(), MmuError> {
         let len: usize = len.unwrap_or(1);
+        if len == 0 {
+            return Ok(());
+        }
         let block_start = addr.0 / DIRTY_BLOCK_SIZE;
-        let block_end = addr.0.checked_add(len).ok_or(MmuError::AddressOverflow(addr, len))? / DIRTY_BLOCK_SIZE;
+        let block_end = addr.0.checked_add(len - 1).ok_or(MmuError::AddressOverflow(addr, len))? / DIRTY_BLOCK_SIZE;
 
         for block in block_start..=block_end {
             let idx = block / 64;
@@ -111,16 +178,13 @@ impl DirtyState {
 
 #[derive(Debug)]
 pub enum MmuError {
-    // Return error that address is invalid
-    InvalidAddr(VirtAddr),
     // Return error that permissions are invalid
+    // Fields: expected permissions, faulting address, access size, actual permissions
     InvalidPerms(Perm, VirtAddr, usize, Perm),
     // Return error that address overflowed
     AddressOverflow(VirtAddr, usize),
     // Return error that MMU is out of memory
     OutOfMemory(String),
-    // Emulator developer error
-    MetaError(String),
 }
 
 // An isolated memory management unit
@@ -141,17 +205,51 @@ pub struct Mmu {
 
     // Active allocations
     allocations: HashMap<VirtAddr, usize>,
+
+    // Address and size of regions that the guest unmapped
+    unmapped: Vec<(usize, usize)>,
+
+    // Changes to `allocations` since the fork: base and previous size
+    allocation_log: Vec<(VirtAddr, Option<usize>)>,
+
+    // Region that the heap allocates from first
+    arena: std::ops::Range<usize>,
+
+    // Freed allocations with their capacity, oldest first. The heap reuses them
+    // only after it runs out of fresh memory, which keeps stale pointers
+    // invalid for as long as possible.
+    quarantine: Vec<(usize, usize)>,
+    // Whether the heap took anything out of the quarantine since the fork
+    reused: bool,
+
+    // State of partly defined words, by address / UNINIT_WORD. An entry counts
+    // only for bytes that carry PermBit::Shadowed.
+    shadows: HashMap<usize, Shadow>,
+    shadows_changed: bool,
+
+    // Policy for uninitialized memory
+    uninit: UninitMode,
 }
 
 impl Mmu {
     // Create new address space with `size` bytes of memory
-    pub fn new(size: usize) -> Self {
+    pub fn new(size: usize, uninit: UninitMode) -> Self {
+        // `reset` copies whole blocks, so the last block must be complete
+        let size = size.next_multiple_of(DIRTY_BLOCK_SIZE);
         Self {
+            uninit,
             memory:      vec![0u8; size],
             permissions: vec![Perm(PermBit::Unknown as u8); size],
             dirty:       DirtyState::new(size),
             alloc_base:  VirtAddr(0x10000),
             allocations: HashMap::new(),
+            unmapped:    Vec::new(),
+            allocation_log: Vec::new(),
+            arena:       0..0,
+            quarantine:  Vec::new(),
+            reused:      false,
+            shadows:     HashMap::new(),
+            shadows_changed: false,
         }
     }
 
@@ -165,6 +263,14 @@ impl Mmu {
             dirty: DirtyState::new(size),
             alloc_base: self.alloc_base,
             allocations: self.allocations.clone(),
+            unmapped: self.unmapped.clone(),
+            allocation_log: Vec::new(),
+            arena: self.arena.clone(),
+            quarantine: self.quarantine.clone(),
+            reused: false,
+            shadows: self.shadows.clone(),
+            shadows_changed: false,
+            uninit: self.uninit,
         }
     }
 
@@ -194,137 +300,415 @@ impl Mmu {
         // Restore allocation base
         self.alloc_base = other.alloc_base;
         
-        // Clear active allocations
-        self.allocations.clear();
-        self.allocations.extend(other.allocations.iter());
+        // Undo the changes to the allocations, latest first
+        for (base, previous) in self.allocation_log.drain(..).rev() {
+            match previous {
+                Some(size) => self.allocations.insert(base, size),
+                None => self.allocations.remove(&base),
+            };
+        }
+        self.unmapped.clone_from(&other.unmapped);
+        self.arena = other.arena.clone();
+        if self.reused {
+            self.quarantine.clone_from(&other.quarantine);
+            self.reused = false;
+        } else {
+            self.quarantine.truncate(other.quarantine.len());
+        }
+        if self.shadows_changed {
+            self.shadows.clone_from(&other.shadows);
+            self.shadows_changed = false;
+        }
+    }
+
+    // Size of the address space
+    pub fn len(&self) -> usize {
+        self.memory.len()
+    }
+
+    pub fn uninit(&self) -> UninitMode {
+        self.uninit
     }
 
     // Get the size of an allocation
     pub fn get_alloc_size(&self, base: VirtAddr) -> Option<usize> {
         self.allocations.get(&base).copied()
     }
-    
+
+    // Take `size` bytes of address space from the bump allocator. This never
+    // reuses an address, so the memory still holds zeros.
+    pub fn reserve(&mut self, size: usize, align: usize) -> Result<VirtAddr, MmuError> {
+        let base = self.alloc_base.0.next_multiple_of(align);
+        let end = base.checked_add(size).ok_or(MmuError::AddressOverflow(VirtAddr(base), size))?;
+        if end > self.memory.len() {
+            return Err(MmuError::OutOfMemory(format!("No room for {size:#x} bytes at {base:#x}")));
+        }
+        self.alloc_base = VirtAddr(end);
+        Ok(VirtAddr(base))
+    }
+
+    // Take whole pages. Once the bump allocator runs out, this reuses pages that
+    // the guest unmapped. Delaying the reuse catches accesses to stale mappings.
+    pub fn reserve_pages(&mut self, size: usize) -> Result<VirtAddr, MmuError> {
+        self.reserve(size, PAGE_SIZE).or_else(|e| {
+            let at = self.unmapped.iter().position(|&(_, len)| len >= size).ok_or(e)?;
+            let (base, len) = self.unmapped[at];
+            if len == size {
+                self.unmapped.remove(at);
+            } else {
+                self.unmapped[at] = (base + size, len - size);
+            }
+            Ok(VirtAddr(base))
+        })
+    }
+
+    // Remove whole pages from the address space
+    pub fn unmap(&mut self, addr: VirtAddr, size: usize) -> Result<(), MmuError> {
+        self.set_perms(addr, size, Perm(PermBit::Unknown as u8))?;
+        let (mut start, mut end) = (addr.0, addr.0 + size);
+        // Merge with neighbours, so that larger mappings fit again
+        self.unmapped.retain(|&(base, len)| {
+            let touches = base <= end && start <= base + len;
+            if touches {
+                start = start.min(base);
+                end = end.max(base + len);
+            }
+            !touches
+        });
+        self.unmapped.push((start, end - start));
+        Ok(())
+    }
+
+    // Give the heap a region of its own
+    pub fn set_arena(&mut self, arena: std::ops::Range<usize>) {
+        self.arena = arena;
+    }
+
     // Allocate a region of memory as uninitialized permissions
     pub fn alloc(&mut self, size: usize) -> Result<VirtAddr, MmuError> {
-        // Size is 0x10 byte aligned (Add padding)
-        let aligned_size = (size + 0xF) & !0xF;
-        
-        // Current allocation base
-        let base = self.alloc_base;
-        
-        // No more memory
-        if base.0 >= self.memory.len() {
-            return Err(MmuError::OutOfMemory("No more memory".to_string()));
-        }
+        self.alloc_aligned(size, 0x10)
+    }
 
-        // Update allocation base
-        self.alloc_base = VirtAddr(self.alloc_base.0.checked_add(aligned_size).ok_or(MmuError::AddressOverflow(self.alloc_base, aligned_size))?);
-
-        // Check if ran out of memory
-        if self.alloc_base.0 > self.memory.len() {
-            return Err(MmuError::OutOfMemory("Ran out of memory".to_string()));
-        }
+    // Allocate `size` bytes at a multiple of `align`, which must be a power of
+    // two and at least 16
+    pub fn alloc_aligned(&mut self, size: usize, align: usize) -> Result<VirtAddr, MmuError> {
+        // Leave a gap of at least 0x10 bytes, so that an overflow never lands in
+        // the next allocation right away
+        let capacity = size.checked_add(0x1F).ok_or(MmuError::AddressOverflow(VirtAddr(0), size))? & !0xF;
+        let base = self.take_memory(capacity, align)?;
 
         // Mark the memory as un-initialized and writable
-        // Notice the use of size instead of aligned_size
-        // This is because compiler optimizations use the padding sometimes
-        self.set_perms(base, size, Perm(PermBit::ReadAfterWrite as u8 | PermBit::Write as u8))?;
+        // Notice the use of size instead of the rounded size
+        // The alignment padding stays inaccessible, so small overflows fault
+        let mut perm = PermBit::ReadAfterWrite as u8 | PermBit::Write as u8;
+        if self.uninit == UninitMode::Off {
+            perm |= PermBit::Read as u8;
+        }
+        self.set_perms(base, size, Perm(perm))?;
+        // Aligned word loads may read past the end of the allocation
+        let tail = size.next_multiple_of(UNINIT_WORD) - size;
+        self.set_perms(VirtAddr(base.0 + size), tail, Perm(PermBit::Tail as u8))?;
 
         // Track the allocation
-        self.allocations.insert(base, size);
-
-        println!("Allocated {:X} bytes at {:X}", size, base.0);
-        println!("Allocations: {:X?}", self.allocations);
+        self.log_allocation(base, Some(size));
 
         Ok(base)
     }
 
+    fn log_allocation(&mut self, base: VirtAddr, size: Option<usize>) {
+        let previous = match size {
+            Some(size) => self.allocations.insert(base, size),
+            None => self.allocations.remove(&base),
+        };
+        self.allocation_log.push((base, previous));
+    }
+
+    // Find room for an allocation: fresh memory from the arena, then freed
+    // memory, then anything that is left
+    fn take_memory(&mut self, capacity: usize, align: usize) -> Result<VirtAddr, MmuError> {
+        let base = self.arena.start.next_multiple_of(align);
+        if base.checked_add(capacity).is_some_and(|end| end <= self.arena.end) {
+            self.arena.start = base + capacity;
+            return Ok(VirtAddr(base));
+        }
+        let fits = |&(base, len): &(usize, usize)| len >= capacity && base % align == 0;
+        if let Some(at) = self.quarantine.iter().position(fits) {
+            let (base, len) = self.quarantine.remove(at);
+            self.reused = true;
+            if len > capacity { self.quarantine.push((base + capacity, len - capacity)); }
+            return Ok(VirtAddr(base));
+        }
+        self.reserve(capacity, align)
+    }
+
+    // Free an allocation. Returns false if none starts at this address.
+    pub fn free(&mut self, base: VirtAddr) -> bool {
+        let Some(size) = self.get_alloc_size(base) else { return false };
+        let _ = self.set_perms(base, size, Perm(PermBit::Freed as u8));
+        self.log_allocation(base, None);
+        self.quarantine.push((base.0, (size + 0x1F) & !0xF));
+        true
+    }
+
+    // Whether this address lies in a freed allocation
+    pub fn is_freed(&self, addr: VirtAddr) -> bool {
+        self.permissions.get(addr.0).is_some_and(|p| p.0 & PermBit::Freed as u8 != 0)
+    }
+
+    // Copy the contents of one allocation to another, together with the state of
+    // every byte
+    pub fn copy_allocation(&mut self, from: VirtAddr, to: VirtAddr, size: usize) -> Result<(), MmuError> {
+        let (source, target) = (self.range(from, size, Perm(0))?, self.range(to, size, Perm(0))?);
+        self.memory.copy_within(source.clone(), target.start);
+        self.permissions.copy_within(source.clone(), target.start);
+        self.dirty.mark(to, Some(size))?;
+        // Both addresses are multiples of 16, so whole words correspond
+        if !self.shadows.is_empty() {
+            for word in 0..size.div_ceil(UNINIT_WORD) {
+                if let Some(&shadow) = self.shadows.get(&(from.0 / UNINIT_WORD + word)) {
+                    self.shadows.insert(to.0 / UNINIT_WORD + word, shadow);
+                    self.shadows_changed = true;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // Byte range of an access, or the error for an access that leaves memory
+    fn range(&self, addr: VirtAddr, size: usize, expected: Perm) -> Result<std::ops::Range<usize>, MmuError> {
+        let end = addr.0.checked_add(size).ok_or(MmuError::AddressOverflow(addr, size))?;
+        if end > self.memory.len() {
+            return Err(MmuError::InvalidPerms(expected, addr, size, Perm(PermBit::Unknown as u8)));
+        }
+        Ok(addr.0..end)
+    }
+
+    // Byte range of an access whose bytes all carry every `expected` permission
+    #[inline(always)]
+    fn checked_range(&self, addr: VirtAddr, size: usize, expected: Perm) -> Result<std::ops::Range<usize>, MmuError> {
+        let range = self.range(addr, size, expected)?;
+        let perms = &self.permissions[range.clone()];
+        let common = perms.iter().fold(0xFF, |acc, p| acc & p.0);
+        if common & expected.0 != expected.0 {
+            // The common case needs no position, so find the byte only now
+            let offset = perms.iter().position(|p| p.0 & expected.0 != expected.0).unwrap();
+            return Err(MmuError::InvalidPerms(expected, VirtAddr(addr.0 + offset), size, perms[offset]));
+        }
+        Ok(range)
+    }
+
     // Set permissions for a region of memory
     pub fn set_perms(&mut self, addr: VirtAddr, size: usize, perm: Perm) -> Result<(), MmuError> {
-        self.permissions.get_mut(addr.0..addr.0.checked_add(size).ok_or(MmuError::AddressOverflow(addr, size))?)
-            .ok_or(MmuError::InvalidPerms(perm, addr, size, Perm(PermBit::Unknown as u8)))? // Attempt to access unallocated memory
-            .iter_mut()
-            .for_each(|p| *p = perm);
-        Ok(())
+        let range = self.range(addr, size, perm)?;
+        self.permissions[range].fill(perm);
+
+        // A reset must restore the permissions as well as the contents
+        self.dirty.mark(addr, Some(size))
     }
 
-    // An administrative function for reading vm memory without permission checks
+    // Make memory uninitialized again, from `end` down to `start` or to the
+    // first byte that the guest cannot write
+    pub fn forget(&mut self, start: usize, end: usize) {
+        if self.uninit == UninitMode::Off || end > self.permissions.len() || start >= end {
+            return;
+        }
+        let write = PermBit::Write as u8;
+        let region = &mut self.permissions[start..end];
+        let first = region.iter().rposition(|p| p.0 & write == 0).map_or(0, |at| at + 1);
+        for p in &mut region[first..] {
+            p.0 = (p.0 | PermBit::ReadAfterWrite as u8) & !(PermBit::Read as u8 | PermBit::Shadowed as u8);
+        }
+        let _ = self.dirty.mark(VirtAddr(start + first), Some(end - start - first));
+    }
+
+    // Change permissions the way mprotect does. Bytes that no write has touched
+    // stay uninitialized instead of becoming readable.
+    pub fn protect(&mut self, addr: VirtAddr, size: usize, perm: Perm) -> Result<(), MmuError> {
+        let range = self.range(addr, size, perm)?;
+        let raw = PermBit::ReadAfterWrite as u8;
+        let read = PermBit::Read as u8;
+        for p in &mut self.permissions[range] {
+            *p = match p.0 & (raw | read) == raw && perm.0 & read != 0 {
+                true => Perm((perm.0 & !read) | raw),
+                false => perm,
+            };
+        }
+        self.dirty.mark(addr, Some(size))
+    }
+
+    // Replace a region with `data` followed by zeros, ignoring the current
+    // permissions. The loader and mmap use this.
+    pub fn map(&mut self, addr: VirtAddr, size: usize, data: &[u8], perm: Perm) -> Result<(), MmuError> {
+        let range = self.range(addr, size, perm)?;
+        let data = &data[..data.len().min(size)];
+        let region = &mut self.memory[range];
+        region[..data.len()].copy_from_slice(data);
+        region[data.len()..].fill(0);
+        self.set_perms(addr, size, perm)
+    }
+
+    // Overwrite bytes whatever their permissions, which stay the same
+    pub fn patch(&mut self, addr: VirtAddr, data: &[u8]) -> Result<(), MmuError> {
+        let range = self.range(addr, data.len(), Perm(PermBit::Write as u8))?;
+        self.memory[range].copy_from_slice(data);
+        self.dirty.mark(addr, Some(data.len()))
+    }
+
+    // Borrow memory after checking that every byte has the expected permissions
     pub fn peek(&self, addr: VirtAddr, size: usize, expected_perms: Perm) -> Result<&[u8], MmuError> {
-        let perms = self.permissions.get(addr.0..addr.0.checked_add(size).ok_or(MmuError::AddressOverflow(addr, size))?).unwrap();
-        
-        for (offset, &p) in perms.iter().enumerate() {
-            if (p.0 & expected_perms.0) != expected_perms.0 {
-                return Err(MmuError::InvalidPerms(expected_perms, VirtAddr(addr.0 + offset), size, p));
-            }
-        }
-
-        Ok(&self.memory[addr.0..addr.0.checked_add(size).ok_or(MmuError::AddressOverflow(addr, size))?])
+        let range = self.checked_range(addr, size, expected_perms)?;
+        Ok(&self.memory[range])
     }
 
-    // Write from `buf` to `addr`
-    // Admin is a special permission that allows writing to non-living allocations
+    // Write from `buf` to `addr`, initializing exactly those bytes
     pub fn write_from(&mut self, addr: VirtAddr, buf: &[u8]) -> Result<(), MmuError> {
-        // Check permissions for all bytes
-        let perms = self.permissions.get_mut(addr.0..addr.0.checked_add(buf.len()).ok_or(MmuError::AddressOverflow(addr, buf.len()))?)
-            .ok_or(MmuError::InvalidPerms(Perm(PermBit::Write as u8), addr, buf.len(), Perm(PermBit::Unknown as u8)))?; // Attempt to access unallocated memory
+        self.write_bytes(addr, buf, 1)
+    }
 
-        // Check if all bytes are writable
-        // Check if any bytes are ReadAfterWrite
-        let mut is_raw = false;
-        for (offset, &p) in perms.iter().enumerate() {
-            if (p.0 & PermBit::Write as u8) == 0 {
-                println!("Attempt to write to non-writable memory at offset 0x{:X} of addr 0x{:X} (@0x{:X}", offset, addr.0, addr.0 + offset);
-                return Err(MmuError::InvalidPerms(Perm(PermBit::Write as u8), addr, buf.len(), p));
-            }
+    // Write from `buf` to `addr` on behalf of a guest store instruction. The
+    // uninit policy decides how many bytes become readable.
+    #[inline(always)]
+    pub fn store_from(&mut self, addr: VirtAddr, buf: &[u8]) -> Result<(), MmuError> {
+        let granule = if self.uninit == UninitMode::Word { UNINIT_WORD } else { 1 };
+        self.write_bytes(addr, buf, granule)
+    }
 
-            is_raw |= (p.0 & PermBit::ReadAfterWrite as u8) != 0;
+    // Write `buf`, then make every uninitialized byte in the aligned blocks of
+    // `granule` bytes around it readable
+    #[inline(always)]
+    fn write_bytes(&mut self, addr: VirtAddr, buf: &[u8], granule: usize) -> Result<(), MmuError> {
+        if buf.is_empty() {
+            return Ok(());
         }
-
-        // Perform write
-        self.memory.get_mut(addr.0..addr.0.checked_add(buf.len()).ok_or(MmuError::AddressOverflow(addr, buf.len()))?)
-            .ok_or(MmuError::InvalidAddr(addr))?
-            .copy_from_slice(buf);
-
-        // Mark dirty blocks
+        let range = self.checked_range(addr, buf.len(), Perm(PermBit::Write as u8))?;
+        self.memory[range.clone()].copy_from_slice(buf);
         self.dirty.mark(addr, Some(buf.len()))?;
 
-        // If any byte is ReadAfterWrite, mark the byte as Read
-        if is_raw {
-            perms.iter_mut().for_each(|p| {
-                if (p.0 & PermBit::ReadAfterWrite as u8) != 0 {
-                    p.0 = (p.0 | (PermBit::Read as u8)) & !(PermBit::ReadAfterWrite as u8);
-                }
-            });
-        }
-        
-
+        let around = range.start & !(granule - 1)..range.end.next_multiple_of(granule);
+        self.initialize(range, around);
         Ok(())
     }
-    
-    // Write sizeof T bytes from `val` to `addr`
+
+    // Make the uninitialized bytes of the word at `addr` readable without
+    // writing them. This lets the guest continue after an uninitialized read.
+    pub fn accept_uninit(&mut self, addr: VirtAddr) {
+        let start = addr.0 & !(UNINIT_WORD - 1);
+        if start < self.permissions.len() {
+            let word = start..start + UNINIT_WORD;
+            self.initialize(word.clone(), word);
+            let _ = self.dirty.mark(VirtAddr(start), Some(UNINIT_WORD));
+        }
+    }
+
+    // Make the bytes of `written` readable, and those bytes of `around` that no
+    // store has touched. Only bytes that carry ReadAfterWrite change, so this
+    // cannot grant access beyond the end of an allocation. The size of memory is
+    // a multiple of the word size, so a rounded range stays inside it.
+    #[inline(always)]
+    fn initialize(&mut self, written: std::ops::Range<usize>, around: std::ops::Range<usize>) {
+        let (raw, shadowed) = (PermBit::ReadAfterWrite as u8, PermBit::Shadowed as u8);
+        let perms = &mut self.permissions[around.clone()];
+        let union = perms.iter().fold(0, |acc, p| acc | p.0);
+        if union & shadowed != 0 {
+            self.initialize_shadowed(written, around);
+        } else if union & raw != 0 {
+            for p in perms.iter_mut().filter(|p| p.0 & raw != 0) {
+                p.0 = (p.0 | PermBit::Read as u8) & !raw;
+            }
+        }
+    }
+
+    // The same for memory that received undefined bits from a register. A store
+    // beside an undefined variable must not define the variable. A word without
+    // a single defined bit is a copy of untouched memory, and opens as such.
+    #[cold]
+    fn initialize_shadowed(&mut self, written: std::ops::Range<usize>, around: std::ops::Range<usize>) {
+        let (read, raw, shadowed) = (PermBit::Read as u8, PermBit::ReadAfterWrite as u8, PermBit::Shadowed as u8);
+        for word in around.start / UNINIT_WORD..around.end.div_ceil(UNINIT_WORD) {
+            let bytes = word * UNINIT_WORD..(word + 1) * UNINIT_WORD;
+            let untouched = self.permissions[bytes.clone()].iter().all(|p| p.0 & shadowed != 0)
+                && self.shadows.get(&word).is_some_and(|s| s.bits == [0xFF; UNINIT_WORD]);
+            for at in bytes.start.max(around.start)..bytes.end.min(around.end) {
+                let p = &mut self.permissions[at];
+                if p.0 & raw != 0 && (p.0 & shadowed == 0 || untouched || written.contains(&at)) {
+                    p.0 = (p.0 | read) & !(raw | shadowed);
+                }
+            }
+        }
+    }
+
+    // Read up to 16 bytes that failed the ordinary permission check because some
+    // of them are undefined or lie just past an allocation. `cause` is the error
+    // of that check, which comes back if the access is invalid after all.
+    #[cold]
+    pub fn read_undefined(&self, addr: VirtAddr, size: usize, cause: MmuError) -> Result<(u128, Undefined), MmuError> {
+        let Ok(range) = self.range(addr, size, Perm(PermBit::Read as u8)) else { return Err(cause) };
+        let mut data = [0u8; 16];
+        data[..size].copy_from_slice(&self.memory[range.clone()]);
+        let mut bits = [0u8; 16];
+        let mut origin = None;
+        for (i, at) in range.enumerate() {
+            let perm = self.permissions[at];
+            let has = |bit: PermBit| perm.0 & bit as u8 != 0;
+            let (state, from) = if has(PermBit::Read) {
+                (0, at)
+            } else if has(PermBit::ReadAfterWrite) && self.uninit.tracks_copies() {
+                match self.shadows.get(&(at / UNINIT_WORD)) {
+                    Some(shadow) if has(PermBit::Shadowed) => (shadow.bits[at % UNINIT_WORD], shadow.origin),
+                    _ => (0xFF, at),
+                }
+            } else if has(PermBit::Tail) && i > 0 && at / UNINIT_WORD == addr.0 / UNINIT_WORD {
+                // The access began inside the allocation and stays in its last word
+                (if self.uninit.tracks_copies() { 0xFF } else { 0 }, at)
+            } else {
+                return Err(MmuError::InvalidPerms(Perm(PermBit::Read as u8), VirtAddr(at), size, perm));
+            };
+            bits[i] = state;
+            if state != 0 { origin.get_or_insert(from); }
+        }
+        Ok((u128::from_le_bytes(data), Undefined { bits: u128::from_le_bytes(bits), origin: origin.unwrap_or(0) }))
+    }
+
+    // Store up to 16 bytes, some of whose bits are undefined
+    #[cold]
+    pub fn write_undefined(&mut self, addr: VirtAddr, buf: &[u8], undefined: Undefined) -> Result<(), MmuError> {
+        self.write_bytes(addr, buf, 1)?;
+        if !self.uninit.tracks_copies() { return Ok(()); }
+        let (read, raw, shadowed) = (PermBit::Read as u8, PermBit::ReadAfterWrite as u8, PermBit::Shadowed as u8);
+        for (i, state) in undefined.bits.to_le_bytes().into_iter().take(buf.len()).enumerate() {
+            if state == 0 { continue; }
+            let at = addr.0 + i;
+            let perm = &mut self.permissions[at];
+            // Keep write-only memory unreadable
+            if perm.0 & read == 0 { continue; }
+            perm.0 = (perm.0 & !read) | raw;
+            let key = at / UNINIT_WORD;
+            if self.shadows.len() < MAX_SHADOWS || self.shadows.contains_key(&key) {
+                perm.0 |= shadowed;
+                let entry = self.shadows.entry(key).or_insert(Shadow { bits: [0; UNINIT_WORD], origin: 0 });
+                entry.bits[at % UNINIT_WORD] = state;
+                entry.origin = undefined.origin;
+                self.shadows_changed = true;
+            }
+        }
+        Ok(())
+    }
+
+    // Store sizeof T bytes from `val` to `addr` as a guest instruction would
+    #[inline(always)]
     pub fn write<T: Prim>(&mut self, addr: VirtAddr, val: T) -> Result<(), MmuError> {
         let tmp = unsafe { 
             core::slice::from_raw_parts(&val as *const T as *const u8, core::mem::size_of::<T>())
         };
 
-        self.write_from(addr, tmp)
+        self.store_from(addr, tmp)
     }
 
     // Read from `addr` into `buf` with expected permissions
+    #[inline(always)]
     pub fn read_with_perms(&self, addr: VirtAddr, buf: &mut [u8], expected_perm: Perm) -> Result<(), MmuError> {
-        // Check if any bytes aren't readable
-        let perms = self.permissions.get(addr.0..addr.0.checked_add(buf.len()).ok_or(MmuError::AddressOverflow(addr, buf.len()))?)
-            .ok_or(MmuError::InvalidPerms(Perm(PermBit::Read as u8), addr, buf.len(), Perm(PermBit::Unknown as u8)))?; // Attempt to access unallocated memory
-        if expected_perm.0 != (PermBit::Unknown as u8) {
-            for (offset, &p) in perms.iter().enumerate() {
-                if (p.0 & expected_perm.0) == 0 {
-                    return Err(MmuError::InvalidPerms(expected_perm, VirtAddr(addr.0 + offset), buf.len(), p));
-                }
-            }
-        }
-
-        buf.copy_from_slice(&self.memory.get(addr.0..addr.0.checked_add(buf.len()).ok_or(MmuError::AddressOverflow(addr, buf.len()))?)
-            .ok_or(MmuError::InvalidAddr(addr))?);
+        let range = self.checked_range(addr, buf.len(), expected_perm)?;
+        buf.copy_from_slice(&self.memory[range]);
         Ok(())
     }
 
@@ -334,6 +718,7 @@ impl Mmu {
     }
 
     // Read of sizeof T bytes from `addr` with expected permissions
+    #[inline(always)]
     pub fn read_perms<T: Prim>(&self, addr: VirtAddr, expected_perms: Perm) -> Result<T, MmuError> {
         let mut tmp = [0u8; 16]; // Largest supported primitive is u128
         self.read_with_perms(addr, &mut tmp[..std::mem::size_of::<T>()], expected_perms)?;
@@ -341,7 +726,181 @@ impl Mmu {
     }
 
     // Read of sizeof T bytes from `addr`
+    #[inline(always)]
     pub fn read<T: Prim>(&self, addr: VirtAddr) -> Result<T, MmuError> {
         self.read_perms(addr, Perm(PermBit::Read as u8))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SIZE: usize = 1024 * 1024;
+
+    fn read_error(mmu: &Mmu, addr: usize) -> Option<usize> {
+        match mmu.read::<u8>(VirtAddr(addr)) {
+            Ok(_) => None,
+            Err(MmuError::InvalidPerms(_, at, _, _)) => Some(at.0),
+            Err(e) => panic!("unexpected error: {e:?}"),
+        }
+    }
+
+    // Offsets within a 16-byte allocation that stay unreadable after a 1-byte
+    // store at `offset`
+    fn unreadable_after_store(mode: UninitMode, offset: usize) -> Vec<usize> {
+        let mut mmu = Mmu::new(SIZE, mode);
+        let base = mmu.alloc(16).unwrap().0;
+        mmu.write(VirtAddr(base + offset), 1u8).unwrap();
+        (0..16).filter(|i| read_error(&mmu, base + i).is_some()).collect()
+    }
+
+    #[test]
+    fn uninit_modes_open_the_right_bytes() {
+        assert_eq!(unreadable_after_store(UninitMode::Off, 2), []);
+        // The whole word around the store opens, and nothing beyond it
+        assert_eq!(unreadable_after_store(UninitMode::Word, 2), [8, 9, 10, 11, 12, 13, 14, 15]);
+        assert_eq!(unreadable_after_store(UninitMode::Word, 7), [8, 9, 10, 11, 12, 13, 14, 15]);
+        assert_eq!(unreadable_after_store(UninitMode::Word, 8), [0, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(unreadable_after_store(UninitMode::Strict, 2).len(), 15);
+    }
+
+    // Syscalls write through `write_from`, and a short read must stay visible
+    #[test]
+    fn word_mode_keeps_syscall_writes_exact() {
+        let mut mmu = Mmu::new(SIZE, UninitMode::Word);
+        let base = mmu.alloc(16).unwrap();
+        mmu.write_from(base, &[1, 2, 3]).unwrap();
+        assert!(mmu.read_into(base, &mut [0; 3]).is_ok());
+        assert_eq!(read_error(&mmu, base.0 + 3), Some(base.0 + 3));
+    }
+
+    // No uninit mode may weaken bounds detection
+    #[test]
+    fn out_of_bounds_access_still_faults() {
+        for mode in [UninitMode::Off, UninitMode::Word, UninitMode::Strict] {
+            for size in [13, 16] {
+                let mut mmu = Mmu::new(SIZE, mode);
+                let base = mmu.alloc(size).unwrap().0;
+                let next = mmu.alloc(size).unwrap().0;
+                let (last, past_end) = (VirtAddr(base + size - 1), VirtAddr(base + size));
+
+                mmu.write(last, 1u8).unwrap();
+                assert!(mmu.read::<u8>(last).is_ok());
+                assert!(mmu.read::<u8>(past_end).is_err());
+                assert!(mmu.write(past_end, 0u8).is_err());
+                assert!(mmu.read::<u16>(last).is_err());
+                assert!(mmu.write(last, 0u16).is_err());
+                assert!(next > base + size, "allocations need a gap");
+            }
+        }
+    }
+
+    // An aligned load may run past the end of an allocation within its last word.
+    // Anything beyond that remains an error.
+    #[test]
+    fn loads_tolerate_the_tail_of_an_allocation() {
+        for mode in [UninitMode::Off, UninitMode::Word, UninitMode::Precise, UninitMode::Strict] {
+            let mut mmu = Mmu::new(SIZE, mode);
+            let base = mmu.alloc(13).unwrap().0;
+            mmu.write_from(VirtAddr(base), &[7; 13]).unwrap();
+            let load = |offset: usize, size: usize| {
+                let addr = VirtAddr(base + offset);
+                let cause = mmu.read_into(addr, &mut vec![0; size]).unwrap_err();
+                mmu.read_undefined(addr, size, cause).map(|(_, undefined)| undefined.bits)
+            };
+            let expected = if mode.tracks_copies() { 0xffffff << 40 } else { 0 };
+            assert_eq!(load(8, 8).unwrap(), expected, "{mode:?}");
+            assert!(load(13, 1).is_err()); // Entirely outside
+            assert!(load(12, 8).is_err()); // Crosses into the next word
+            assert!(mmu.write(VirtAddr(base + 8), 0u64).is_err());
+        }
+    }
+
+    // A copy through registers must carry the state of each bit
+    #[test]
+    fn undefined_bits_survive_a_copy() {
+        let mut mmu = Mmu::new(SIZE, UninitMode::Precise);
+        let base = mmu.alloc(32).unwrap();
+        let undefined = Undefined { bits: 0xF0_00FF, origin: 0x1234 };
+        mmu.write_undefined(base, &[1, 2, 3, 4], undefined).unwrap();
+        assert_eq!(read_error(&mmu, base.0), Some(base.0));
+        assert_eq!(read_error(&mmu, base.0 + 1), None);
+        let cause = mmu.read_into(base, &mut [0; 4]).unwrap_err();
+        assert_eq!(mmu.read_undefined(base, 4, cause).unwrap(), (0x04030201, undefined));
+        // A defined store replaces the old state
+        mmu.write(base, 5u32).unwrap();
+        assert_eq!(read_error(&mmu, base.0), None);
+    }
+
+    #[test]
+    fn freed_memory_stays_invalid_until_the_heap_runs_out() {
+        let mut base = Mmu::new(SIZE, UninitMode::Word);
+        base.set_arena(0x20000..0x20100);
+        base.alloc_base = VirtAddr(SIZE);
+        let kept = base.alloc(16).unwrap();
+
+        let mut mmu = base.fork();
+        let first = mmu.alloc(48).unwrap();
+        let second = mmu.alloc(64).unwrap();
+        assert!(mmu.free(first) && !mmu.free(first));
+        assert!(mmu.is_freed(first) && mmu.read::<u8>(first).is_err() && mmu.write(first, 0u8).is_err());
+        assert!(!mmu.free(VirtAddr(second.0 + 16)));
+        assert!(mmu.alloc(64).unwrap().0 > second.0); // Fresh memory comes first
+        assert_eq!(mmu.alloc(40).unwrap(), first);
+        assert!(mmu.alloc(64).is_err());
+
+        mmu.reset(&base);
+        assert_eq!(mmu.get_alloc_size(kept), Some(16));
+        assert_eq!((mmu.get_alloc_size(first), mmu.quarantine.len()), (None, 0));
+        assert_eq!(mmu.alloc(48).unwrap(), first);
+    }
+
+    #[test]
+    fn explicit_permissions_still_apply() {
+        let mut mmu = Mmu::new(SIZE, UninitMode::Word);
+        let base = mmu.alloc(16).unwrap();
+
+        mmu.set_perms(base, 16, Perm(PermBit::Read as u8)).unwrap();
+        assert!(mmu.write(base, 0u8).is_err());
+
+        mmu.set_perms(base, 16, Perm(PermBit::Write as u8)).unwrap();
+        assert!(mmu.read::<u8>(base).is_err());
+    }
+
+    #[test]
+    fn protect_preserves_uninitialized_bytes() {
+        let mut mmu = Mmu::new(SIZE, UninitMode::Strict);
+        let base = mmu.alloc(16).unwrap();
+        mmu.write(base, 1u8).unwrap();
+        mmu.protect(base, 16, Perm(PermBit::Read as u8)).unwrap();
+        assert!(mmu.read::<u8>(base).is_ok());
+        assert!(mmu.read::<u8>(VirtAddr(base.0 + 1)).is_err());
+        assert!(mmu.write(base, 1u8).is_err());
+    }
+
+    // Differential reset must undo contents, permissions and allocations,
+    // including at the very end of memory
+    #[test]
+    fn reset_restores_everything() {
+        let rw = Perm(PermBit::Read as u8 | PermBit::Write as u8);
+        let mut base = Mmu::new(SIZE, UninitMode::Word);
+        let kept = base.alloc(64).unwrap();
+        base.write(kept, 0x1122u16).unwrap();
+
+        let mut fork = base.fork();
+        let end = VirtAddr(SIZE - 8);
+        fork.write(kept, 0xFFFF_FFFFu32).unwrap();
+        fork.map(end, 8, &[7; 8], rw).unwrap();
+        let scratch = fork.alloc(0x2000).unwrap();
+        fork.write(scratch, 1u64).unwrap();
+
+        fork.reset(&base);
+        assert!(fork.memory == base.memory);
+        assert!(fork.permissions == base.permissions);
+        assert_eq!(fork.alloc_base, base.alloc_base);
+        assert_eq!(fork.allocations, base.allocations);
+        assert!(fork.dirty.blocks.is_empty());
+        assert!(fork.dirty.bitmap.iter().all(|&w| w == 0));
     }
 }
