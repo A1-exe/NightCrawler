@@ -149,6 +149,10 @@ impl Emulator {
                         if let Err(cause) = result { fail!(cause.into()); }
                         continue;
                     }
+                    Code::Require => {
+                        require!(op.a);
+                        continue;
+                    }
                     Code::Forget => {
                         if a < b { self.memory.forget(a as usize, b as usize); }
                         continue;

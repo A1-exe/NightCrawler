@@ -90,6 +90,10 @@ pub enum Code {
     Forget,
     // Run helper number `imm` of this block
     Helper,
+    // `a` decides where the guest continues, so it must have no undefined bits.
+    // This comes before the register writes of the instruction, because the guest
+    // repeats the instruction after the report. Generated code ignores it.
+    Require,
     // Conditional branch of the guest: continue at `imm` if `a` is not zero. The
     // other way leads `c` bytes past the branch.
     Branch,
@@ -175,7 +179,7 @@ impl Op {
         use Code::*;
         let (a, b, c, none) = (self.a, self.b, self.c, NO_OPERAND);
         match self.code {
-            Const | Get | Insn | Helper | Jump => [none; 3],
+            Const | Get | Insn | Helper | Require | Jump => [none; 3],
             Clz | Ctz | Popcnt | Bswap | Zext | Sext | Load | FSqrt | FConvert | FFromInt | FToInt | PShl | PShr | PSar
                 | PMask | Set | Branch | Leave | JumpTo => [a, none, none],
             Exit => [none, b, none],
@@ -564,13 +568,28 @@ impl Builder {
         self.push(Code::Helper, 64, 0, 0, 0, self.helpers.len() as u64 - 1);
     }
 
-    pub fn branch(&mut self, cond: Val, target: u64, next: u64) {
+    // Check a condition or a target for undefined bits. A front end calls this
+    // itself only if a helper follows.
+    pub fn require(&mut self, val: Val) {
+        if self.constant(val).is_some() { return; }
+        let known = self.ops.iter().rev().take_while(|op| op.code != Code::Insn)
+            .any(|op| op.code == Code::Require && op.a == val);
+        if !known { self.push(Code::Require, 64, val, 0, 0, 0); }
+    }
+
+    // Write the registers of an instruction that `val` ends
+    fn commit(&mut self, val: Val) {
+        if !self.pending.is_empty() { self.require(val); }
         self.flush();
+    }
+
+    pub fn branch(&mut self, cond: Val, target: u64, next: u64) {
+        self.commit(cond);
         self.push(Code::Branch, 64, cond, 0, next.wrapping_sub(self.pc) as u32, target);
     }
 
     pub fn leave(&mut self, cond: Val, target: u64) {
-        self.flush();
+        self.commit(cond);
         self.push(Code::Leave, 64, cond, 0, 0, target);
     }
 
@@ -586,7 +605,7 @@ impl Builder {
     }
 
     pub fn jump_to(&mut self, target: Val) {
-        self.flush();
+        self.commit(target);
         self.push(Code::JumpTo, 64, target, 0, 0, 0);
         self.done = true;
     }

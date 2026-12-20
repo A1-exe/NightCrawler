@@ -3,10 +3,12 @@
 use elf::abi::{ET_DYN, ET_EXEC, PT_INTERP, PT_LOAD, PT_PHDR};
 use elf::{endian::AnyEndian, ElfBytes};
 
-use crate::arch::Arch;
+use crate::arch::{Arch, MipsAbi};
 use crate::emu::{EmuExit, Emulator};
 use crate::files::{FileType, Files};
 use crate::heap::{heap_symbols, HeapCall};
+use crate::lift::mips::{NAN_2008, WIDE_FPU};
+use crate::state::MODE;
 use crate::mmu::{page_align, Perm, PermBit, VirtAddr, PAGE_SIZE};
 
 // Auxiliary vector keys, from the kernel's auxvec.h
@@ -79,6 +81,25 @@ struct Image {
     interpreter: Option<String>,
     // Allocation functions that this file defines
     heap_calls: Vec<(usize, HeapCall)>,
+    // Decoder mode of its code
+    mode: u64,
+}
+
+// Which variant of the floating-point unit a MIPS program needs
+fn mips_mode(arch: Arch, file: &ElfBytes<AnyEndian>, contents: &[u8]) -> u64 {
+    const EF_MIPS_FP64: u32 = 0x200;
+    const EF_MIPS_NAN2008: u32 = 0x400;
+    const PT_MIPS_ABIFLAGS: u32 = 0x7000_0003;
+    // The kind of floating-point code follows three sizes of registers
+    let kind = file.segments().into_iter().flatten().find(|s| s.p_type == PT_MIPS_ABIFLAGS)
+        .and_then(|s| contents.get(s.p_offset as usize + 7));
+    let narrow = matches!(arch, Arch::Mips { abi: MipsAbi::O32, .. });
+    let wide = !narrow || match kind {
+        Some(kind) => matches!(kind, 6 | 7),
+        None => file.ehdr.e_flags & EF_MIPS_FP64 != 0,
+    };
+    let nan = file.ehdr.e_flags & EF_MIPS_NAN2008 != 0;
+    wide as u64 * WIDE_FPU | nan as u64 * NAN_2008
 }
 
 fn load_error(message: impl Into<String>) -> EmuExit {
@@ -172,6 +193,7 @@ impl Emulator {
             end: bias + high,
             interpreter,
             heap_calls: heap_symbols(&contents).iter().map(|s| (bias + s.address, s.call)).collect(),
+            mode: if self.arch.is_mips() { mips_mode(self.arch, &file, &contents) } else { 0 },
         })
     }
 
@@ -180,9 +202,10 @@ impl Emulator {
         let program = self.map_image(path)?;
         self.program = std::fs::canonicalize(path).map_or(path.to_string(), |p| p.to_string_lossy().into_owned());
 
-        // The heap starts after the program and may take a quarter of memory.
-        // A one-page gap catches overflows from global data into the heap.
-        let heap = self.memory.reserve(self.memory.len() / 4, PAGE_SIZE)?.0 + PAGE_SIZE;
+        // The heap starts after the program and may take a quarter of the free
+        // memory. A one-page gap catches overflows from global data into the heap.
+        let free = self.memory.len().saturating_sub(self.memory.alloc_base.0);
+        let heap = self.memory.reserve(free / 4, PAGE_SIZE)?.0 + PAGE_SIZE;
         self.brk = VirtAddr(heap);
         self.brk_region = heap..self.memory.alloc_base.0;
         if self.check_heap {
@@ -280,6 +303,7 @@ impl Emulator {
         self.memory.write_from(VirtAddr(sp as usize), &bytes)?;
 
         self.set_gpr(self.arch.abi().stack_pointer, sp);
+        if self.arch.is_mips() { self.regs.set(MODE, program.mode); }
         self.enter_code(entry as u64);
 
         self.files = Files::new(stdin);

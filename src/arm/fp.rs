@@ -332,7 +332,7 @@ pub fn recip_table(scaled: u64) -> u64 { ((1 << 19) / (scaled * 2 + 1) + 1) / 2 
 // They run with the guest's settings in the host register, so the environment
 // comes from there and the flags go back there.
 
-fn with_host<T>(f: impl FnOnce(&mut FpEnv) -> T) -> T {
+pub fn with_host<T>(f: impl FnOnce(&mut FpEnv) -> T) -> T {
     let mut host = 0u32;
     unsafe { std::arch::asm!("stmxcsr [{}]", in(reg) &mut host, options(nostack)); }
     let rm = [Round::NearestEven, Round::Down, Round::Up, Round::ToZero][(host >> ROUND_SHIFT & 3) as usize];

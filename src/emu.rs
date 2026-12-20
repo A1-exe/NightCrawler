@@ -324,7 +324,7 @@ impl Emulator {
     // Set an integer register to a value without undefined bits. Slots of 32-bit
     // architectures keep zeros in their upper halves.
     pub fn set_gpr(&mut self, slot: usize, val: u64) {
-        self.regs.set(slot, if slot < 32 { val & self.word_mask() } else { val });
+        self.regs.set(slot, if slot < 32 { val & crate::il::mask(self.arch.register_bits()) } else { val });
         self.taint.set(slot, 0, 0);
     }
 

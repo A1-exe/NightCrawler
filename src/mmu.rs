@@ -63,6 +63,10 @@ impl UninitMode {
     }
 }
 
+// Marks a load of a whole word that uses only a part of it. The front end checks
+// that part on its own.
+pub const PARTIAL: u64 = 1 << 32;
+
 // Bits of memory that hold no defined value, and the address they came from
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Undefined {
@@ -838,6 +842,7 @@ impl Mmu {
     // the allocation then count as undefined, as long as the piece starts inside.
     // Aligned pieces may also start up to 48 bytes behind the end, because SSE
     // code fetches whole blocks of 64 bytes before it looks at the first piece.
+    // `PARTIAL` accepts any such bytes.
     #[cold]
     pub fn read_undefined(&self, addr: VirtAddr, size: usize, wide: usize, cause: MmuError) -> Result<(u128, Undefined), MmuError> {
         let Ok(range) = self.range(addr, size, Perm(PermBit::Read as u8)) else { return Err(cause) };
@@ -848,7 +853,7 @@ impl Mmu {
         let readable = PermBit::Read as u8 | PermBit::ReadAfterWrite as u8;
         let start = (addr.0 + 1).saturating_sub(wide);
         let inside = |at: usize| self.perm(at).0 & readable != 0;
-        let tolerant = wide > 0 && (inside(start) || start % 16 == 0 && (start.saturating_sub(48)..start).any(inside));
+        let tolerant = wide == PARTIAL as usize || wide > 0 && (inside(start) || start % 16 == 0 && (start.saturating_sub(48)..start).any(inside));
         for (i, at) in range.enumerate() {
             let perm = self.perm(at);
             let has = |bit: PermBit| perm.0 & bit as u8 != 0;
@@ -860,9 +865,13 @@ impl Mmu {
                     _ => (0xFF, at),
                 }
             } else if has(PermBit::Tail) && i > 0 && at / UNINIT_WORD == addr.0 / UNINIT_WORD {
-                // The access began inside the allocation and stays in its last word
-                (if self.uninit.tracks_copies() { 0xFF } else { 0 }, at)
-            } else if tolerant && !has(PermBit::Freed) && !has(PermBit::ReadAfterWrite) && !has(PermBit::Write) {
+                // The access began inside the allocation and stays in its last
+                // word. A store into that word defines all of it in word mode.
+                let written = self.uninit == UninitMode::Word && self.perm(at & !(UNINIT_WORD - 1)).0 & PermBit::Read as u8 != 0;
+                (if self.uninit.tracks_copies() && !written { 0xFF } else { 0 }, at)
+            } else if wide == PARTIAL as usize
+                || tolerant && !has(PermBit::Freed) && !has(PermBit::ReadAfterWrite) && !has(PermBit::Write)
+            {
                 (if self.uninit.tracks_copies() { 0xFF } else { 0 }, at)
             } else {
                 return Err(MmuError::InvalidPerms(Perm(PermBit::Read as u8), VirtAddr(at), size, perm));
@@ -1033,7 +1042,7 @@ mod tests {
                 let cause = mmu.read_into(addr, &mut vec![0; size]).unwrap_err();
                 mmu.read_undefined(addr, size, 0, cause).map(|(_, undefined)| undefined.bits)
             };
-            let expected = if mode.tracks_copies() { 0xffffff << 40 } else { 0 };
+            let expected = if mode == UninitMode::Precise { 0xffffff << 40 } else { 0 };
             assert_eq!(load(8, 8).unwrap(), expected, "{mode:?}");
             assert!(load(13, 1).is_err()); // Entirely outside
             assert!(load(12, 8).is_err()); // Crosses into the next word

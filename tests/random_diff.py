@@ -549,7 +549,170 @@ static void fill_fx(void) {{
 }}
 """
 
-ARCHES = {"aarch64": Aarch64, "x86_64": X8664, "i386": I386}
+class Mips:
+    """All forms of MIPS. The registers $2 to $5 hold 32-bit values with their
+    sign extended, because the narrow instructions of MIPS64 expect nothing else.
+    $10 points to the scratch memory and $11 is a small index."""
+    fields = "uint64_t r[8]; uint64_t hi, lo; uint64_t fcsr, pad; uint64_t f[16];"
+    fill = """
+        for (int j = 0; j < 8; j++) state.r[j] = j < 4 ? (uint64_t)(int64_t)(int32_t)integer() : integer();
+        // A zero divisor has no defined result
+        state.r[0] |= 1;
+        state.hi = (int64_t)(int32_t)integer();
+        state.lo = (int64_t)(int32_t)integer();
+        state.fcsr = (next() % 4 ? 0 : next() % 4) | (next() & 0xFE800000);
+        for (int j = 0; j < 16; j++) state.f[j] = number();
+    """
+    skip = "uc->uc_mcontext.pc += 4"
+    directive = ".word"
+    # The instruction takes the place of a delay slot otherwise
+    ret = "jr $31\n    nop"
+    names = [f"r{i}" for i in range(2, 10)] + ["hi", "lo", "fcsr", "pad"] + [f"f{i}" for i in range(16)]
+    listing = ["-M", "gpr-names=numeric,fpr-names=numeric"]
+    unwanted = re.compile(
+        r"^(b|j|syscall|sdbbp|d?m[ft]c[02]|d?m[ft]h?c[02]|rdhwr|rdpgpr|wrpgpr|wait|eret|deret|sync|cache|pref|[ls][ld]x?c2|"
+        r"ll|sc|c[tf]c[0-3]|tlb|ei|di|c[0-3]$|cop|addsc|addwc|modsub|dextp|\.word|d?mfc3|d?mtc3|lwc[23]|swc[23]|ldc[23]|sdc[23]|.*\.ps|.*\.ob|.*\.qh|"
+        r"cvt\.ps|pause|ehb|ssnop|jalx|.*abs2|bc|prefx|movn\.l|yield|fork|mftr|mttr|dmt|emt|dvp|evp|hypcall|ginv|"
+        r"alnv|rsqrt[12]|recip[12]|undefined|udi|cabs|d?lsa|[a-z_]+\.(qb|ph|ob|qh|pw|[lw]|s)(\.|$)|"
+        r"[a-z_]+_s?[ra]*\.|dextr|extr|insv|bitrev|dpa|dps|repl|shilo|mthlip|maq|mulsa|append|balign|prepend|dshilo|dmth|dinsv|lbux|lhx|lwx$|ldx)")
+    # Formats of numbers share their suffixes with the DSP instructions
+    numbers = re.compile(r"^(c\.[a-z]+|add|sub|mul|div|sqrt|abs|mov[ftzn]?|neg|recip|rsqrt|n?madd|n?msub|cvt\.[sdwl]|(trunc|round|ceil|floor)\.[wl])"
+                         r"\.[sdwl]$")
+    narrow = re.compile(r"^(add|addu|addi|addiu|sub|subu|neg|negu|mul|mult|multu|div|divu|madd|maddu|msub|msubu|sll|srl|sra|"
+                        r"sllv|srlv|srav|rorv?|rotrv?|move|clz|clo|ext|ins|seb|seh|wsbh)$")
+
+    def __init__(self, wide, big, pointer):
+        self.wide, self.big = wide, big
+        self.pointer = ".dword" if pointer == 8 else ".word"
+        load, store, at = ("ld", "sd", 0) if wide else ("lw", "sw", 4 * big)
+        wide_pointer = pointer == 8
+        restore = "\n".join(f"{load} ${j + 2}, {8 * j + at}($16)" for j in range(8))
+        save = "\n".join(f"{store} ${j + 2}, {8 * j + at}($16)" for j in range(8))
+        # Without 64-bit floating-point registers, pairs of them share a slot
+        step = 1 if wide else 2
+        self.enter = f"""
+        .set noreorder
+        .set noat
+        .set nomacro
+        .globl enter
+        .type enter, @function
+        .ent enter
+        enter:
+            {"daddiu" if wide_pointer else "addiu"} $sp, $sp, -64
+            {store} $16, 24($sp)
+            {store} $31, 32($sp)
+            move $25, $4
+            .set macro
+            {"dla" if wide_pointer else "la"} $16, state
+            .set nomacro
+            lw $12, {80 + 4 * big}($16)
+            ctc1 $12, $31
+            {load} $12, {64 + at}($16)
+            mthi $12
+            {load} $12, {72 + at}($16)
+            mtlo $12
+            {chr(10).join(f"ldc1 $f{j}, {96 + 8 * (j // step)}($16)" for j in range(0, 16, step))}
+            {restore}
+            {"daddiu" if wide_pointer else "addiu"} $10, $16, 224+512
+            andi $11, $9, 15
+            jalr $25
+            nop
+            {save}
+            mfhi $12
+            {store} $12, {64 + at}($16)
+            mflo $12
+            {store} $12, {72 + at}($16)
+            cfc1 $12, $31
+            # Leave out the causes of the last instruction. Older processors mark
+            # quiet NaNs the other way around, so the host raises the invalid flag
+            # for the wrong ones.
+            .set macro
+            li $13, 0xFFFC0FBF - 0x100000000
+            .set nomacro
+            and $12, $12, $13
+            sw $12, {80 + 4 * big}($16)
+            {chr(10).join(f"sdc1 $f{j}, {96 + 8 * (j // step)}($16)" for j in range(0, 16, step))}
+            ctc1 $0, $31
+            {load} $16, 24($sp)
+            {load} $31, 32($sp)
+            jr $31
+            {"daddiu" if wide_pointer else "addiu"} $sp, $sp, 64
+        .end enter
+        """
+
+    def words(self, rng):
+        word = rng.getrandbits(32)
+        kind = rng.choice(["special", "special", "special2", "special3", "immediate", "float", "float", "float", "indexed", "memory"])
+        opcode = {"special": lambda: 0, "special2": lambda: 28, "special3": lambda: 31, "float": lambda: 17, "indexed": lambda: 19,
+                  "immediate": lambda: rng.choice([8, 9, 10, 11, 12, 13, 14, 15, 24, 25]),
+                  "memory": lambda: rng.choice([26, 27, *range(32, 64)])}[kind]()
+        word = word & 0x3FFFFFF | opcode << 26
+        floating = kind in ("float", "indexed")
+        for at in (21, 16, 11, 6):
+            if at == 21 and kind == "float":
+                if rng.random() < 0.9: word = word & ~(31 << 21) | rng.choice([0, 1, 3, 4, 5, 7, 16, 16, 17, 17, 20, 21]) << 21
+                continue
+            if at == 6 and not floating: continue
+            if rng.random() < 0.9:
+                word = word & ~(31 << at) | (rng.randrange(16) if floating else rng.choice([0, *range(2, 10)])) << at
+        if kind in ("special", "special2") and rng.random() < 0.6: word &= ~(31 << 6)
+        if kind == "special3" and rng.random() < 0.5: word &= ~(31 << 21)
+        if kind == "float" and rng.random() < 0.5 and word & 0x3F < 48: word &= ~(31 << 16)
+        if kind == "float" and word >> 21 & 31 < 8: word &= ~0x7FF
+        if kind == "memory":
+            word = word & ~(31 << 21 | 0xFFFF) | 10 << 21 | rng.randrange(-16, 17) & 0xFFFF
+        if kind == "indexed" and word & 0x3F < 16: word = word & ~(1023 << 16) | 10 << 21 | 11 << 16
+        return word
+
+    def accept(self, text):
+        name = text.split()[0]
+        if self.unwanted.match(name) and not self.numbers.match(name) or "0x" in name or "<" in text: return False
+        if ".ps" in name or ".ob" in name or ".qb" in name or name.startswith("ext") and name != "ext": return False
+        # Pairs of narrow registers start at an even one
+        if not self.wide and (".d" in name or "dc1" in name or "xc1" in name) and re.search(r"\$f\d*[13579]\b", text): return False
+        for number in re.findall(r"\$(\d+)\b", text):
+            if int(number) not in (0, *range(2, 12)): return False
+        for number in re.findall(r"\$f(\d+)\b", text):
+            if int(number) > 15: return False
+        # $10 and $11 keep their values
+        if re.search(r"\$1[01]\b(?!\))", re.sub(r"\$11\(\$10\)", "", text)): return False
+        operands = re.findall(r"\$(\d+)\b", text)
+        if re.match(r"d?divu?$", name) and operands[-1:] != ["2"]: return False
+        if self.wide and self.narrow.match(name) and any(int(number) > 5 for number in operands): return False
+        return True
+
+    def key(self, text):
+        return re.sub(r"\$f\d+|\$\d+|\b-?\d+\b|0x[0-9a-f]+", lambda m: "$f" if m.group(0).startswith("$f") else "#", text)
+
+    def same(self, text, name, first, second):
+        """A narrow result leaves the upper half of a wide register undefined."""
+        name_ok = re.match(r"f\d+$", name) and self.wide
+        low = 0xFFFFFFFF
+        one, two = (int.from_bytes(part, "big" if self.big else "little") for part in (first, second))
+        target = re.search(r"\$f\d+", text.split(",", 1)[1] if text.startswith("mtc1") else text)
+        narrow = re.search(r"^(mtc1|lwc1|lwxc1|cvt\.[sw]|(trunc|round|ceil|floor)\.w|(add|sub|mul|div|sqrt|abs|mov|movf|movt|movz|movn|neg|recip|"
+                           r"rsqrt|n?madd|n?msub)\.s)", text)
+        return bool(name_ok and narrow and target and target.group(0)[1:] == name and one & low == two & low)
+
+
+def mips(directory, triple, qemu, cpu, march, wide, big, pointer, *options):
+    class Variant(Mips):
+        toolchain = (directory, triple + "-buildroot-linux-gnu")
+        assemble = [f"-march={march}"]
+        flags = ["-O1", "-no-pie", f"-march={march}", *options]
+
+        def __init__(self): super().__init__(wide, big, pointer)
+    Variant.qemu = [qemu, "-cpu", cpu]
+    return Variant
+
+
+ARCHES = {
+    "aarch64": Aarch64, "x86_64": X8664, "i386": I386,
+    "mips": mips("mips32", "mips", "qemu-mips", "24Kf", "mips32r2", False, True, 4, "-mfp32"),
+    "mipsel": mips("mips32el", "mipsel", "qemu-mipsel", "24Kf", "mips32r2", False, False, 4, "-mfp32"),
+    "mips64": mips("mips64", "mips64", "qemu-mips64", "MIPS64R2-generic", "mips64r2", True, True, 8),
+    "mips64el": mips("mips64el", "mips64el", "qemu-mips64el", "MIPS64R2-generic", "mips64r2", True, False, 8),
+}
 
 
 def share(lists, count, rng):
@@ -573,8 +736,8 @@ def draw(arch, rng, count, only, work):
     words = [arch.words(rng) for _ in range(max(count * 12, 60000))]
     source = work / "words.s"
     source.write_text("\n".join(f"{arch.directive} {word:#x}" for word in words) + "\n")
-    subprocess.run([tool(arch, "gcc"), "-c", "-o", work / "words.o", source], check=True)
-    listing = subprocess.run([tool(arch, "objdump"), "-d", "-z", work / "words.o"], check=True, capture_output=True, text=True)
+    subprocess.run([tool(arch, "gcc"), "-c", *getattr(arch, "assemble", []), "-o", work / "words.o", source], check=True)
+    listing = subprocess.run([tool(arch, "objdump"), "-d", "-z", *getattr(arch, "listing", []), work / "words.o"], check=True, capture_output=True, text=True)
     forms = defaultdict(list)
     for line in listing.stdout.splitlines():
         match = re.match(r"^\s*[0-9a-f]+:\s+([0-9a-f]+)\s+(.*)$", line)
@@ -671,6 +834,7 @@ def main():
                     one, two = (int.from_bytes(part[at:at + unit], "little") for part in (first, second))
                     if (one ^ two) & 0x8D5 & ~arch.undefined(text) == 0: continue
                 name = names[at // unit] if at // unit < len(names) else f"memory+{at - (size - 1024)}"
+                if hasattr(arch, "same") and arch.same(text, name, first[at:at + unit], second[at:at + unit]): continue
                 differences.append(f"{name}: expected {first[at:at + unit][::-1].hex()}, here {second[at:at + unit][::-1].hex()}")
         if not differences: continue
         code = word.hex() if isinstance(word, bytes) else f"{word:#010x}"

@@ -464,7 +464,8 @@ impl Gen<'_> {
         use Code::*;
         let w = op.w;
         match op.code {
-            Const => {}
+            // This code runs only while its operands are defined
+            Const | Require => {}
             Get => {
                 let slot = op.imm as usize;
                 self.vacate_slot(slot);

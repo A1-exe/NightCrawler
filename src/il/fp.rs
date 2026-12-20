@@ -15,7 +15,8 @@ pub const NAN_HOST: u64 = 0;
 pub const NAN_CANONICAL: u64 = 1;
 // The first signaling operand, or the first quiet one, as ARM does
 pub const NAN_ARM: u64 = 2;
-// The same for older MIPS processors, whose quiet NaNs have a clear top bit
+// Always the default of older MIPS processors, whose quiet NaNs have a clear top
+// bit
 pub const NAN_MIPS: u64 = 3;
 
 // Sticky flags of MXCSR
@@ -150,14 +151,13 @@ pub extern "C" fn fix_nan(imm: u64, a: u64, b: u64, c: u64, host: u64) -> u64 {
         raise_invalid();
         if is_nan(w, c) && c & quiet != 0 && rule == NAN_ARM { return default; }
     }
-    if rule == NAN_CANONICAL { return default; }
+    if rule == NAN_CANONICAL || rule == NAN_MIPS { return default; }
     // ARM looks at the addend of a fused multiplication first
     let operands = if count == 3 { [c, a, b] } else { [a, b, c] };
     let operands = &operands[..count];
-    let signaling = |v: u64| is_nan(w, v) && (v & quiet == 0) != (rule == NAN_MIPS);
+    let signaling = |v: u64| is_nan(w, v) && v & quiet == 0;
     let found = operands.iter().find(|&&v| signaling(v)).or_else(|| operands.iter().find(|&&v| is_nan(w, v)));
     match found {
-        Some(&v) if rule == NAN_MIPS => if signaling(v) || w != to { default } else { v },
         Some(&v) if w == to => v | quiet,
         // A conversion keeps the sign and the top of the payload
         Some(&v) if to == 64 => (v >> 31) << 63 | 0x7FF0 << 48 | ((v | quiet) & mask(23)) << 29,

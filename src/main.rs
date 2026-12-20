@@ -10,6 +10,7 @@ pub mod il;
 pub mod jit;
 pub mod lift;
 pub mod loader;
+pub mod mips;
 pub mod mmu;
 pub mod mutate;
 pub mod riscv;

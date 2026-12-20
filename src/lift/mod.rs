@@ -6,6 +6,7 @@
 
 pub mod aarch64;
 pub mod eflags;
+pub mod mips;
 pub mod nzcv;
 pub mod riscv;
 pub mod sse;
@@ -34,7 +35,8 @@ fn front_end(arch: Arch, mode: u64) -> Box<dyn FrontEnd> {
         Arch::Riscv64 | Arch::Riscv32 => Box::new(riscv::Riscv::new(arch, mode)),
         Arch::Aarch64 => Box::new(aarch64::Aarch64::new()),
         Arch::X86_64 | Arch::I386 => Box::new(x86::X86::new(arch)),
-        _ => todo!("{arch:?}"),
+        Arch::Mips { .. } => Box::new(mips::Mips::new(arch, mode)),
+        Arch::Arm => todo!("{arch:?}"),
     }
 }
 
