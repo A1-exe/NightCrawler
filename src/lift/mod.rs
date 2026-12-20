@@ -5,8 +5,11 @@
 // stops at indirect jumps, system calls, or a size limit.
 
 pub mod aarch64;
+pub mod eflags;
 pub mod nzcv;
 pub mod riscv;
+pub mod sse;
+pub mod x86;
 
 use crate::arch::Arch;
 use crate::emu::{EmuExit, Emulator};
@@ -30,6 +33,7 @@ fn front_end(arch: Arch, mode: u64) -> Box<dyn FrontEnd> {
     match arch {
         Arch::Riscv64 | Arch::Riscv32 => Box::new(riscv::Riscv::new(arch, mode)),
         Arch::Aarch64 => Box::new(aarch64::Aarch64::new()),
+        Arch::X86_64 | Arch::I386 => Box::new(x86::X86::new(arch)),
         _ => todo!("{arch:?}"),
     }
 }

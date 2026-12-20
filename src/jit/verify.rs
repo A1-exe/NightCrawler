@@ -45,7 +45,7 @@ impl Emulator {
                 assert!(slot == MXCSR || self.taint.get(slot) == twin.taint.get(slot), "{context}: slot {slot} has undefined bits {:#x} instead of {:#x}",
                     self.taint.get(slot), twin.taint.get(slot));
             }
-            if let Some(at) = self.memory.first_difference(&twin.memory) { panic!("{context}: memory differs at {at:#x}"); }
+            if let Some(at) = self.memory.first_difference(&twin.memory) { panic!("{context}: memory differs at {at:#x}, {}", self.describe_last()); }
             result?;
         }
         Ok(())

@@ -59,6 +59,14 @@ fn smear_up(undef: u64) -> u64 {
     if undef == 0 { 0 } else { !0 << undef.trailing_zeros() }
 }
 
+// A result between these limits has their common leading bits
+fn between(low: u64, high: u64) -> u64 {
+    u64::MAX.checked_shr((low ^ high).leading_zeros()).unwrap_or(0)
+}
+
+fn smaller(a: Bits, b: Bits) -> u64 { between(a.min().min(b.min()), a.max().min(b.max())) }
+fn larger(a: Bits, b: Bits) -> u64 { between(a.min().max(b.min()), a.max().max(b.max())) }
+
 // Counts lie between 0 and 64
 fn count(low: u64, high: u64) -> u64 {
     if low == high { 0 } else { 0x7F }
@@ -109,7 +117,11 @@ pub fn undefined(op: &Op, a: Bits, b: Bits, c: Bits) -> u64 {
         Code::PSub => each(&|a, b| sub(a, b)),
         Code::PEq => each(&|a, b| all_if(equal_open(a, b))),
         Code::PGtS => each(&|a, b| all_if(less_open(b.biased(w), a.biased(w)))),
-        Code::PMul | Code::PMinU | Code::PMaxU | Code::PMinS | Code::PMaxS => each(&|a, b| all_if(a.undef | b.undef != 0)),
+        Code::PMinU => each(&smaller),
+        Code::PMaxU => each(&larger),
+        Code::PMinS => each(&|a, b| smaller(a.biased(w), b.biased(w))),
+        Code::PMaxS => each(&|a, b| larger(a.biased(w), b.biased(w))),
+        Code::PMul => each(&|a, b| all_if(a.undef | b.undef != 0)),
         Code::PFAdd | Code::PFSub | Code::PFMul | Code::PFDiv => {
             [0, 32].into_iter().fold(0, |acc, at| acc | if any >> at as u32 != 0 { 0xFFFF_FFFF << at } else { 0 })
         }
@@ -170,6 +182,7 @@ mod tests {
             Code::Add, Code::Sub, Code::Mul, Code::And, Code::Or, Code::Xor, Code::Shl, Code::Shr, Code::Sar,
             Code::Ror, Code::Clz, Code::Ctz, Code::Popcnt, Code::Zext, Code::Sext, Code::Eq, Code::Ne, Code::LtU,
             Code::LeU, Code::LtS, Code::LeS, Code::Select, Code::DivU, Code::RemS, Code::MulHS,
+            Code::PAdd, Code::PSub, Code::PMul, Code::PEq, Code::PGtS, Code::PMinU, Code::PMaxU, Code::PMinS, Code::PMaxS,
         ];
         let mut rng = nightcrawler::Rng::new();
         for _ in 0..20_000 {

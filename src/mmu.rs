@@ -187,6 +187,8 @@ pub struct Mmu {
 
     // Region that the heap allocates from first
     arena: Range<usize>,
+    // Least number of unused bytes between two allocations
+    heap_gap: usize,
 
     // Freed allocations with their capacity, oldest first. The heap reuses them
     // only after it runs out of fresh memory, which keeps stale pointers
@@ -243,6 +245,7 @@ impl Mmu {
             unmapped:    Vec::new(),
             allocation_log: Vec::new(),
             arena:       0..0,
+            heap_gap:    0x10,
             quarantine:  Vec::new(),
             reused:      false,
             shadows:     HashMap::new(),
@@ -281,6 +284,7 @@ impl Mmu {
                 unmapped: self.unmapped.clone(),
                 allocation_log: Vec::new(),
                 arena: self.arena.clone(),
+                heap_gap: self.heap_gap,
                 quarantine: self.quarantine.clone(),
                 reused: false,
                 shadows: self.shadows.clone(),
@@ -536,8 +540,9 @@ impl Mmu {
     }
 
     // Give the heap a region of its own
-    pub fn set_arena(&mut self, arena: std::ops::Range<usize>) {
+    pub fn set_arena(&mut self, arena: Range<usize>, gap: usize) {
         self.arena = arena;
+        self.heap_gap = gap;
     }
 
     // Allocate a region of memory as uninitialized permissions
@@ -548,9 +553,9 @@ impl Mmu {
     // Allocate `size` bytes at a multiple of `align`, which must be a power of
     // two and at least 16
     pub fn alloc_aligned(&mut self, size: usize, align: usize) -> Result<VirtAddr, MmuError> {
-        // Leave a gap of at least 0x10 bytes, so that an overflow never lands in
-        // the next allocation right away
-        let capacity = size.checked_add(0x1F).ok_or(MmuError::AddressOverflow(VirtAddr(0), size))? & !0xF;
+        // Leave a gap, so that an overflow never lands in the next allocation
+        // right away
+        let capacity = size.checked_add(self.heap_gap + 0xF).ok_or(MmuError::AddressOverflow(VirtAddr(0), size))? & !0xF;
         let base = self.take_memory(capacity, align)?;
 
         // Mark the memory as un-initialized and writable
@@ -602,7 +607,7 @@ impl Mmu {
         let Some(size) = self.get_alloc_size(base) else { return false };
         let _ = self.set_perms(base, size, Perm(PermBit::Freed as u8));
         self.log_allocation(base, None);
-        self.quarantine.push((base.0, (size + 0x1F) & !0xF));
+        self.quarantine.push((base.0, (size + self.heap_gap + 0xF) & !0xF));
         true
     }
 
@@ -831,6 +836,8 @@ impl Mmu {
     // end of an allocation on the way. `wide` marks such a load: it counts the
     // bytes between the start of the piece and `addr`, plus one. Bytes outside
     // the allocation then count as undefined, as long as the piece starts inside.
+    // Aligned pieces may also start up to 48 bytes behind the end, because SSE
+    // code fetches whole blocks of 64 bytes before it looks at the first piece.
     #[cold]
     pub fn read_undefined(&self, addr: VirtAddr, size: usize, wide: usize, cause: MmuError) -> Result<(u128, Undefined), MmuError> {
         let Ok(range) = self.range(addr, size, Perm(PermBit::Read as u8)) else { return Err(cause) };
@@ -839,7 +846,9 @@ impl Mmu {
         let mut bits = [0u8; 16];
         let mut origin = None;
         let readable = PermBit::Read as u8 | PermBit::ReadAfterWrite as u8;
-        let tolerant = wide > 0 && self.perm((addr.0 + 1).saturating_sub(wide)).0 & readable != 0;
+        let start = (addr.0 + 1).saturating_sub(wide);
+        let inside = |at: usize| self.perm(at).0 & readable != 0;
+        let tolerant = wide > 0 && (inside(start) || start % 16 == 0 && (start.saturating_sub(48)..start).any(inside));
         for (i, at) in range.enumerate() {
             let perm = self.perm(at);
             let has = |bit: PermBit| perm.0 & bit as u8 != 0;
@@ -1051,7 +1060,7 @@ mod tests {
     #[test]
     fn freed_memory_stays_invalid_until_the_heap_runs_out() {
         let mut base = Mmu::new(SIZE, UninitMode::Word);
-        base.set_arena(0x20000..0x20100);
+        base.set_arena(0x20000..0x20100, 0x10);
         base.alloc_base = VirtAddr(SIZE);
         let kept = base.alloc(16).unwrap();
 

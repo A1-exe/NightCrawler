@@ -188,7 +188,10 @@ impl Emulator {
         if self.check_heap {
             // malloc no longer moves the program break, so it needs little room
             let middle = page_align(heap + (self.brk_region.end - heap) / 8);
-            self.memory.set_arena(middle..self.brk_region.end);
+            // SSE code reads strings in blocks of 64 bytes. With a gap of that
+            // size, such a read never touches a second allocation.
+            let gap = if matches!(self.arch, Arch::X86_64 | Arch::I386) { 0x40 } else { 0x10 };
+            self.memory.set_arena(middle..self.brk_region.end, gap);
             self.brk_region.end = middle;
             for (address, call) in program.heap_calls {
                 self.hook_heap_call(address, call);

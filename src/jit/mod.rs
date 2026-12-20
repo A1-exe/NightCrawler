@@ -167,7 +167,10 @@ impl Engine {
                 false => (entry.code, left as i64),
             };
             let base = emu().instret;
-            emu().budget_end = base.wrapping_add(budget as u64);
+            // Helpers derive the instruction count from this. A single block skips
+            // the subtraction of its own length.
+            let skipped = if single { block.insns as u64 } else { 0 };
+            emu().budget_end = base.wrapping_add(budget as u64).wrapping_add(skipped);
             let Pair { first, second } = enter(code, slots, layout.contents, layout.permissions, budget);
             let emu = emu();
             let spent = budget.wrapping_sub(emu.regs.get(BUDGET) as i64) as u64;

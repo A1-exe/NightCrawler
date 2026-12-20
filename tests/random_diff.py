@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Compare NightCrawler with QEMU on random instructions.
+"""Compare NightCrawler with QEMU or the host on random instructions.
 
-The script draws random instruction words, keeps those that objdump and QEMU
-both accept, and runs each one on a random set of registers. All registers,
-flags and the memory around the base register must agree afterwards.
+The script draws random instruction words, keeps those that objdump and the
+reference both accept, and runs each one on a random set of registers. All
+registers, flags and the memory around the base register must agree afterwards.
 
 Usage: random_diff.py <nightcrawler binary> <arch> [--seed N] [--count N] [--only REGEX]
 """
@@ -11,6 +11,7 @@ Usage: random_diff.py <nightcrawler binary> <arch> [--seed N] [--count N] [--onl
 import argparse
 import random
 import re
+import resource
 import subprocess
 import sys
 import tempfile
@@ -23,6 +24,7 @@ TOOLCHAINS = ROOT / "target/toolchains"
 # The C half of the test program. `enter` runs one case: it loads the registers
 # from `state`, executes the instruction and stores the registers back.
 HARNESS = """
+#define _GNU_SOURCE
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -30,6 +32,7 @@ HARNESS = """
 #include <stdlib.h>
 #include <ucontext.h>
 
+{defines}
 #define SCRATCH 1024
 struct state {{
     {fields}
@@ -38,6 +41,7 @@ struct state {{
 
 extern void enter(void *code);
 extern void *cases[];
+extern const uint32_t ids[];
 static const unsigned count = {count}, seed = {seed};
 static volatile int illegal;
 
@@ -89,6 +93,8 @@ static uint64_t number(void) {{
     }}
 }}
 
+{extra}
+
 static void on_illegal(int sig, siginfo_t *info, void *context) {{
     ucontext_t *uc = context;
     illegal = 1;
@@ -103,9 +109,11 @@ int main(int argc, char **argv) {{
         sigaction(SIGILL, &action, 0);
         sigaction(SIGFPE, &action, 0);
         sigaction(SIGTRAP, &action, 0);
+        sigaction(SIGSEGV, &action, 0);
+        sigaction(SIGBUS, &action, 0);
     }}
     for (unsigned i = 0; i < count; i++) {{
-        seeds = (seed + 1) * 0x9E3779B97F4A7C15ull + (i + 1) * 0xD1342543DE82EF95ull;
+        seeds = (seed + 1) * 0x9E3779B97F4A7C15ull + (ids[i] + 1) * 0xD1342543DE82EF95ull;
         for (int j = 0; j < 4; j++) next();
         for (unsigned j = 0; j < SCRATCH / 8; j++) {{
             uint64_t val = number();
@@ -114,6 +122,7 @@ int main(int argc, char **argv) {{
         {fill}
         illegal = 0;
         enter(cases[i]);
+        {after}
         if (probe) putchar('0' + illegal); else fwrite(&state, 1, sizeof state, stdout);
     }}
     return 0;
@@ -274,7 +283,283 @@ class Aarch64:
         return re.sub(r"#?-?0x[0-9a-f]+|#-?[0-9.e+-]+|\b([xwvqdshb])(?:\d+|zr)\b", lambda m: m.group(1) or "#", text.split("//")[0])
 
 
-ARCHES = {"aarch64": Aarch64}
+class X86:
+    """Runs on the host itself, which is the best reference there is."""
+
+    qemu = None
+    skip = "uc->uc_mcontext.gregs[IP] = (uintptr_t)resume"
+    ret = "ret"
+    prelude = "extern char resume[];"
+    # Instructions that would leave the case, reach beyond the scratch memory, or
+    # read what differs between machines
+    unwanted = re.compile(
+        r"^(j|call|ret|iret|lret|lcall|ljmp|sys|int|into|ud|hlt|in|out|ins|outs|push|pop|enter|leave|loop|bound|cli|sti|"
+        r"cpuid|rd|wr|xget|xset|xsave|xrst|fx|ldmx|stmx|clflush|clwb|cldemote|clzero|clac|stac|monitor|mwait|umon|umwait|"
+        r"tpause|l[defgs]s|lgdt|lidt|lldt|lmsw|ltr|lar|lsl|sgdt|sidt|sldt|smsw|str |emms|ver[rw]|swapgs|inv|wbinvd|vm|v|encl|getsec|"
+        r"skinit|svm|xbegin|xend|xabort|xtest|prefetch|data16|addr|rex|lock|rep|bnd|cs|ds|es|ss|fs|gs|\\(bad\\)|nop|endbr|"
+        r"pconfig|rsm|arpl|movabs|maskmov|aes|sha|pclmul|gf2p8|adcx|adox|mulx|pdep|pext|bextr|bls|tzmsk|bzhi|andn[lq ]|rorx|"
+        r"sar[xlq]x|sh[lr]x|f(n?stenv|ldenv|n?save|rstor|n?init|wait)|rmp|ptwrite|movdir|enq|serialize|xsusldtrk|"
+        r"xresldtrk|senduipi|uiret|testui|stui|clui|hreset|cmpxchg16b|extrq|insertq|movnts|phmin$|lwpins|lwpval|llwpcb|slwpcb|"
+        r"pf|pi2f|pswapd|femms|pavgusb|pmulhrw |paddsiw|pdistib|pmachriw|psubsiw|pmvz|pmagw|pmvn|pmvl|pmvg|mov[sz]?[bwlq]? %[c-g]s|"
+        r"mov.*%[c-g]s|sal[cq]?$|salc|icebp|ffreep|f(sin|cos|sincos|ptan|patan|2xm1|yl2x|yl2xp1)$|cmc$x)")
+
+    def words(self, rng):
+        prefix = rng.choice([b"", b"", b"", b"\x66", b"\x66", b"\xf2", b"\xf3"])
+        rex = bytes([0x40 | rng.getrandbits(4) & self.rex_bits]) if self.rex_bits and rng.random() < 0.4 else b""
+        opcode = rng.choice([
+            lambda: bytes([rng.getrandbits(8)]), lambda: bytes([rng.getrandbits(8)]),
+            lambda: b"\x0f" + bytes([rng.getrandbits(8)]), lambda: b"\x0f" + bytes([rng.getrandbits(8)]),
+            lambda: b"\x0f\x38" + bytes([rng.getrandbits(6)]), lambda: b"\x0f\x3a" + bytes([rng.choice([rng.getrandbits(5), 0x40, 0x41, 0x42, 0x60, 0x61, 0x62, 0x63])]),
+            lambda: bytes([0xD8 + rng.getrandbits(3)]),
+        ])()
+        if rng.random() < 0.6:
+            rest = bytes([0xC0 | rng.getrandbits(6)])
+        else:
+            # disp8(base), and disp8(base, index, scale)
+            reg = rng.getrandbits(3) << 3
+            rest = rng.choice([bytes([0x43 | reg]), bytes([0x44 | reg, 0x03 | rng.getrandbits(2) << 6 | self.index << 3])])
+            if rest[0] & 7 == 4 and not self.index_rex: pass
+            elif rest[0] & 7 == 4: rex = bytes([(rex or b"\x40")[0] & 0x4D | 2])
+            else: rex = bytes([rex[0] & 0x4E]) if rex else rex
+        return prefix + rex + opcode + rest + rng.randbytes(9)
+
+    def draw(self, rng, count, only, work):
+        words = [self.words(rng) for _ in range(max(count * 10, 80000))]
+        source = work / "words.s"
+        source.write_text("\n".join(
+            f".type c{i}, @function\nc{i}: .byte {','.join(map(str, word))}" for i, word in enumerate(words)) + "\n")
+        subprocess.run([tool(self, "gcc"), "-c", "-o", work / "words.o", source], check=True)
+        listing = subprocess.run([tool(self, "objdump"), "-d", "-w", "-z", work / "words.o"], check=True, capture_output=True, text=True)
+        forms = defaultdict(list)
+        first = False
+        for line in listing.stdout.splitlines():
+            if line.endswith(">:"):
+                first = True
+                continue
+            if not first: continue
+            first = False
+            match = re.match(r"^\s*[0-9a-f]+:\s+((?:[0-9a-f]{2} )+)\s*(.*)$", line)
+            if not match: continue
+            code, text = bytes.fromhex(match.group(1)), re.sub(r"\s+", " ", match.group(2).strip())
+            if not text or not self.accept(text) or only and not re.search(only, text): continue
+            forms[self.key(text)].append((code, text))
+        return share(list(forms.values()), count, rng), len(forms)
+
+    def accept(self, text):
+        name = text.split()[0]
+        if self.unwanted.match(text) or "bad" in text or "rip" in text or "%mm" in text or "ymm" in text: return False
+        for register in re.findall(r"%(\w+)", text):
+            if register not in self.allowed and register != "st": return False
+        memory = re.search(r"(-?0x[0-9a-f]+|-?\d+)?\(([^)]*)\)", text.replace("%st(", "%st["))
+        if memory:
+            if not re.fullmatch(self.base, memory.group(2)): return False
+            # Bit offsets in a register reach anywhere
+            if re.match(r"bt[src]?[wlq]? %", text): return False
+            # Operands that must lie on a boundary get one
+            if int(memory.group(1) or "0", 16 if "x" in (memory.group(1) or "") else 10) % 16 and not self.unaligned(name): return False
+            if "," in memory.group(2) and not self.unaligned(name): return False
+        elif re.search(r"(^|[ ,])-?0x[0-9a-f]+(,|$)", re.sub(r"\$-?0x[0-9a-f]+", "", text)):
+            return False
+        # Counts beyond 16 bits have no defined result
+        if re.match(r"(shld|shrd)w? .*%(ax|cx|dx|bp|r\d+w)\b", text): return False
+        return True
+
+    @staticmethod
+    def unaligned(name):
+        return not re.search(r"^(p|cvt|round|blend|and[np]|or[p]|xorp|unpck|shuf|mov[ahnsd]|mpsad|insert|add[ps]|sub[ps]|mul[ps]|div[ps]|"
+                             r"min|max|sqrt|rcp|rsqrt|cmp[a-z]*[ps][sd]|h(add|sub)|addsub|dpp|u?comis|extract|lddqu)", name) \
+            or name in ("movups", "movupd", "movdqu", "movss", "movsd", "movd", "movq", "lddqu")
+
+    def key(self, text):
+        text = re.sub(r"\$?-?0x[0-9a-f]+", "#", text)
+        def shape(match):
+            name = match.group(1)
+            if name.startswith("xmm") or name == "st": return "%" + name[:2]
+            if name in ("ah", "bh", "ch", "dh"): return "%high"
+            return "%" + (name[-1] if name[-1] in "lbwd" else "r") + str(len(name) > 2)
+        return re.sub(r"%(\w+)", shape, text)
+
+    def undefined(self, text):
+        """Flags that the instruction leaves undefined."""
+        cf, pf, af, zf, sf, of = 1, 4, 0x10, 0x40, 0x80, 0x800
+        name = text.split()[0]
+        if re.match(r"(and|or|xor|test)[bwlq]?$", name): return af
+        if re.match(r"(shl|shr|sar|sal)[bwlq]?$", name):
+            once = re.match(r"\w+ \$0x1,|\w+ (?:%\w+|[-0-9a-fx]*\([^)]*\))$", text)
+            narrow = re.search(r"(^\w+[bw] )|%([a-ds][lhix]|[sdb][ip]l?|r\d+[bw])$", text)
+            return af | (0 if once else of) | (cf if narrow and not once else 0)
+        if re.match(r"(rol|ror|rcl|rcr)[bwlq]?$", name): return of
+        if re.match(r"sh[lr]d", name): return af | of
+        if re.match(r"i?mul[bwlq]?$", name): return sf | zf | af | pf
+        if re.match(r"i?div[bwlq]?$", name): return cf | pf | af | zf | sf | of
+        if re.match(r"bt", name): return of | sf | af | pf
+        if re.match(r"(bsf|bsr)", name): return cf | of | sf | af | pf
+        if re.match(r"(tzcnt|lzcnt)", name): return of | sf | af | pf
+        if name in ("aam", "aad"): return of | af | cf
+        if name in ("daa", "das"): return of
+        if name in ("aaa", "aas"): return of | sf | zf | pf
+        return 0
+
+
+class X8664(X86):
+    toolchain = ("x86-64", "x86_64-buildroot-linux-gnu")
+    flags = ["-O1", "-no-pie", "-mno-red-zone"]
+    directive = ".byte"
+    loader = "lib/ld-linux-x86-64.so.2"
+    rex_bits = 15
+    index, index_rex = 1, True      # r9
+    base = r"%rbx(,%r9,\d)?"
+    order = ["rax", "rcx", "rdx", "rbx", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11"]
+    allowed = set(order) | {"e" + r for r in ("ax", "cx", "dx", "bp")} | {f"r{n}d" for n in range(8, 12)} \
+        | {"ax", "cx", "dx", "bp"} | {f"r{n}w" for n in range(8, 12)} | {"al", "cl", "dl", "ah", "ch", "dh", "bpl"} \
+        | {f"r{n}b" for n in range(8, 12)} | {f"xmm{n}" for n in range(16)}
+    fields = "uint64_t x[11]; uint64_t flags; uint64_t pad[4]; uint8_t fx[512];"
+    defines = "#define IP REG_RIP\n#define FLOATS 16\n"
+    fill = """
+        for (int j = 0; j < 11; j++) state.x[j] = integer();
+        state.x[3] = (uintptr_t)state.scratch + SCRATCH / 2;
+        state.x[5] = (uintptr_t)state.scratch + 256;
+        state.x[6] = (uintptr_t)state.scratch + 768;
+        state.x[8] = (next() % 3) * 16;
+        fill_fx();
+    """
+    names = order + ["flags"] + ["pad"] * 4 + [f"fx+{8 * i}" for i in range(64)]
+
+    @property
+    def enter(self):
+        load = "\n".join(f"mov state+{8 * i}(%rip), %{r}" for i, r in enumerate(self.order))
+        save = "\n".join(f"mov %{r}, state+{8 * i}(%rip)" for i, r in enumerate(self.order))
+        return f"""
+        .data
+        .balign 8
+        target: .quad 0
+        normal: .long 0x1F80
+        .text
+        .globl enter, resume
+        enter:
+            push %rbx; push %rbp; push %r12; push %r13; push %r14; push %r15; sub $8, %rsp
+            mov %rdi, target(%rip)
+            fxrstor state+128(%rip)
+            pushq state+88(%rip)
+            popfq
+            {load}
+            call *target(%rip)
+            jmp 1f
+        resume:
+            lea 8(%rsp), %rsp
+        1:  {save}
+            pushfq
+            popq state+88(%rip)
+            cld
+            fxsave state+128(%rip)
+            fninit
+            ldmxcsr normal(%rip)
+            add $8, %rsp; pop %r15; pop %r14; pop %r13; pop %r12; pop %rbp; pop %rbx
+            ret
+        """
+
+
+class I386(X86):
+    toolchain = ("x86-i686", "i686-buildroot-linux-gnu")
+    flags = ["-O1", "-no-pie"]
+    directive = ".byte"
+    loader = "lib/ld-linux.so.2"
+    pointer = ".long"
+    unit = 4
+    rex_bits = 0
+    index, index_rex = 1, False     # ecx
+    base = r"%ebx(,%ecx,\d)?"
+    order = ["eax", "ecx", "edx", "ebx", "ebp", "esi", "edi"]
+    allowed = {"eax", "ecx", "edx", "ebp", "ebx", "ax", "cx", "dx", "bp", "al", "cl", "dl", "ah", "ch", "dh", "esi", "edi"} \
+        | {f"xmm{n}" for n in range(8)}
+    fields = "uint32_t x[7]; uint32_t flags; uint32_t pad[24]; uint8_t fx[512];"
+    defines = "#define IP REG_EIP\n#define FLOATS 8\n"
+    fill = """
+        for (int j = 0; j < 7; j++) state.x[j] = integer();
+        state.x[3] = (uintptr_t)state.scratch + SCRATCH / 2;
+        state.x[5] = (uintptr_t)state.scratch + 256;
+        state.x[6] = (uintptr_t)state.scratch + 768;
+        state.x[1] = (next() % 3) * 16;
+        fill_fx();
+    """
+    names = order + ["flags"] + ["pad"] * 24 + [f"fx+{4 * i}" for i in range(128)]
+
+    @property
+    def enter(self):
+        load = "\n".join(f"mov state+{4 * i}, %{r}" for i, r in enumerate(self.order))
+        save = "\n".join(f"mov %{r}, state+{4 * i}" for i, r in enumerate(self.order))
+        return f"""
+        .data
+        target: .long 0
+        normal: .long 0x1F80
+        .text
+        .globl enter, resume
+        enter:
+            mov 4(%esp), %eax
+            push %ebx; push %ebp; push %esi; push %edi
+            mov %eax, target
+            fxrstor state+128
+            pushl state+28
+            popfl
+            {load}
+            call *target
+            jmp 1f
+        resume:
+            lea 4(%esp), %esp
+        1:  {save}
+            pushfl
+            popl state+28
+            cld
+            fxsave state+128
+            fninit
+            ldmxcsr normal
+            pop %edi; pop %esi; pop %ebp; pop %ebx
+            ret
+        """
+
+
+FILL_FX = """
+static void fill_fx(void) {{
+    static const uint16_t rounding[] = {{ 0x037F, 0x037F, 0x037F, 0x077F, 0x0B7F, 0x0F7F, 0x027F, 0x007F }};
+    memset(state.fx, 0, sizeof state.fx);
+    uint16_t control = PICK(rounding), status = (next() % 8) << 11;
+    memcpy(state.fx, &control, 2);
+    memcpy(state.fx + 2, &status, 2);
+    state.fx[4] = next() % 4 ? 0xFF : next();
+    uint32_t mxcsr = 0x1F80 | (next() % 3 ? 0 : (next() % 4) << 13);
+    memcpy(state.fx + 24, &mxcsr, 4);
+    for (int i = 0; i < 8; i++) {{
+        uint64_t fraction = number();
+        uint16_t top = next() % 2 << 15;
+        switch (next() % 6) {{
+            case 0: fraction = 0; break;
+            case 1: top |= 0x7FFF; fraction = next() % 2 ? 1ull << 63 : fraction | 1ull << 63; break;
+            case 2: top |= 0x3FFF + next() % 66; fraction = (1ull << 63) | (uint64_t)next() << (next() % 63); break;
+            case 3: top |= 0x3FFF + next() % 20; fraction = (1ull + next() % 1000) << 53 | 1ull << 63; break;
+            default: top |= 0x3FF0 + next() % 32; fraction |= 1ull << 63; break;
+        }}
+        memcpy(state.fx + 32 + 16 * i, &fraction, 8);
+        memcpy(state.fx + 40 + 16 * i, &top, 2);
+    }}
+    for (int i = 0; i < 2 * FLOATS; i++) {{
+        uint64_t val = number();
+        memcpy(state.fx + 160 + 8 * i, &val, 8);
+    }}
+    state.flags = next() & 0x8D5;
+}}
+"""
+
+ARCHES = {"aarch64": Aarch64, "x86_64": X8664, "i386": I386}
+
+
+def share(lists, count, rng):
+    """Take the same number of cases from each form, as far as they go."""
+    chosen = []
+    rng.shuffle(lists)
+    while len(chosen) < count and lists:
+        for form in lists: chosen.append(form.pop())
+        lists = [form for form in lists if form]
+    return chosen[:count]
 
 
 def tool(arch, name):
@@ -284,6 +569,7 @@ def tool(arch, name):
 
 def draw(arch, rng, count, only, work):
     """Choose instructions so that every form gets about the same share."""
+    if hasattr(arch, "draw"): return arch.draw(rng, count, only, work)
     words = [arch.words(rng) for _ in range(max(count * 12, 60000))]
     source = work / "words.s"
     source.write_text("\n".join(f"{arch.directive} {word:#x}" for word in words) + "\n")
@@ -297,27 +583,39 @@ def draw(arch, rng, count, only, work):
         text = re.sub(r"\s+", " ", text)
         if not text or not arch.accept(text) or only and not re.search(only, text): continue
         forms[arch.key(text)].append((word, text))
-    chosen = []
-    lists = list(forms.values())
-    rng.shuffle(lists)
-    while len(chosen) < count and lists:
-        for form in lists: chosen.append(form.pop())
-        lists = [form for form in lists if form]
-    return chosen[:count], len(forms)
+    return share(list(forms.values()), count, rng), len(forms)
 
 
 def build(arch, cases, seed, work):
-    harness = HARNESS.format(count=len(cases), seed=seed, fields=arch.fields, fill=arch.fill, skip=arch.skip)
+    x86 = isinstance(arch, X86)
+    # The unit remembers the address of its last instruction
+    after = "memset(state.fx + 5, 0, 19); memset(state.fx + 28, 0, 4); memset(state.fx + 160 + 16 * FLOATS, 0, 352 - 16 * FLOATS);" if x86 else ""
+    harness = HARNESS.format(count=len(cases), seed=seed, fields=arch.fields, fill=arch.fill, skip=arch.skip, after=after,
+                             defines=getattr(arch, "defines", ""), extra=FILL_FX.format() + arch.prelude if x86 else "")
     (work / "main.c").write_text(harness)
-    lines = [arch.enter, ".data", ".globl cases", ".balign 8", "cases:"]
+    lines = ['.section .note.GNU-stack, "", %progbits', ".text", arch.enter, ".data", ".globl cases", ".balign 8", "cases:"]
     lines += [f"{getattr(arch, 'pointer', '.quad')} case_{i}" for i in range(len(cases))]
+    # A case keeps its random state when others drop out
+    lines += [".globl ids", ".balign 4", "ids:"] + [f".long {number}" for number, *_ in cases]
     lines.append(".text")
-    for i, (word, _) in enumerate(cases):
-        lines += [f"case_{i}:", f"    {arch.directive} {word:#x}", f"    {arch.ret}"]
+    for i, (_, word, _) in enumerate(cases):
+        encoding = ",".join(map(str, word)) if isinstance(word, bytes) else f"{word:#x}"
+        lines += [f"case_{i}:", f"    {arch.directive} {encoding}", f"    {arch.ret}"]
     (work / "cases.s").write_text("\n".join(lines) + "\n")
     program = work / "program"
     subprocess.run([tool(arch, "gcc"), *arch.flags, "-o", program, work / "main.c", work / "cases.s"], check=True)
     return program
+
+
+def case_at(arch, program, pc):
+    """Number of the case that contains an address."""
+    listing = subprocess.run([tool(arch, "nm"), "-n", program], check=True, capture_output=True, text=True)
+    found = None
+    for line in listing.stdout.splitlines():
+        address, _, name = line.split()[-3:] if len(line.split()) == 3 else (None, None, "")
+        if address is None or int(address, 16) > pc: continue
+        found = int(name[5:]) if re.fullmatch(r"case_\d+", name) else None
+    return found
 
 
 def main():
@@ -333,13 +631,16 @@ def main():
     rng = random.Random(args.seed)
     directory, triple = arch.toolchain
     sysroot = TOOLCHAINS / directory / triple / "sysroot"
-    qemu = [*arch.qemu, "-L", str(sysroot)]
+    if arch.qemu: reference = [*arch.qemu, "-L", str(sysroot)]
+    else: reference = [sysroot / arch.loader, "--library-path", f"{sysroot}/lib:{sysroot}/usr/lib"]
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     with tempfile.TemporaryDirectory() as work:
         work = Path(work)
         cases, forms = draw(arch, rng, args.count, args.only, work)
+        cases = [(number, *case) for number, case in enumerate(cases)]
         program = build(arch, cases, args.seed, work)
-        probe = subprocess.run([*qemu, program, "probe"], capture_output=True, timeout=600)
-        if probe.returncode: sys.exit(f"QEMU stopped with {probe.returncode}: {probe.stderr.decode()}")
+        probe = subprocess.run([*reference, program, "probe"], capture_output=True, timeout=600)
+        if probe.returncode: sys.exit(f"The reference stopped with {probe.returncode}: {probe.stderr.decode()}")
         cases = [case for case, mark in zip(cases, probe.stdout.decode()) if mark == "0"]
         unsupported = []
         while True:
@@ -348,28 +649,34 @@ def main():
                                      program], capture_output=True, timeout=1200)
             if actual.returncode == 0: break
             message = actual.stderr.decode()
-            match = re.search(r"IllegalInstruction\(VirtAddr\(\w+\), (\w+)\)", message)
-            found = match and next((case for case in cases if case[0] == int(match.group(1), 16)), None)
-            if not found: sys.exit(f"NightCrawler stopped with {actual.returncode}: {message[-600:]}")
+            match = re.search(r"at pc (0x\w+)", message)
+            index = case_at(arch, program, int(match.group(1), 16)) if match else None
+            if index is None: sys.exit(f"NightCrawler stopped with {actual.returncode}: {message[-600:]}")
+            found = cases[index]
             # Go on without this form
-            unsupported.append(found)
-            cases = [case for case in cases if arch.key(case[1]) != arch.key(found[1])]
-        expected = subprocess.run([*qemu, program], capture_output=True, timeout=600)
+            unsupported.append((*found[1:], message.split("nightcrawler: ")[-1].split("(")[0]))
+            cases = [case for case in cases if arch.key(case[2]) != arch.key(found[2])]
+        expected = subprocess.run([*reference, program], capture_output=True, timeout=600)
         size = len(expected.stdout) // len(cases)
     failures = defaultdict(list)
     names = arch.names
     unit = getattr(arch, "unit", 8)
-    for i, (word, text) in enumerate(cases):
+    for i, (_, word, text) in enumerate(cases):
         first, second = expected.stdout[i * size:(i + 1) * size], actual.stdout[i * size:(i + 1) * size]
         if first == second: continue
         differences = []
         for at in range(0, size, unit):
             if first[at:at + unit] != second[at:at + unit]:
+                if names[at // unit:at // unit + 1] == ["flags"]:
+                    one, two = (int.from_bytes(part[at:at + unit], "little") for part in (first, second))
+                    if (one ^ two) & 0x8D5 & ~arch.undefined(text) == 0: continue
                 name = names[at // unit] if at // unit < len(names) else f"memory+{at - (size - 1024)}"
-                differences.append(f"{name}: QEMU {first[at:at + unit][::-1].hex()}, here {second[at:at + unit][::-1].hex()}")
-        failures[arch.key(text)].append(f"{word:#010x} {text}: " + "; ".join(differences[:3]))
+                differences.append(f"{name}: expected {first[at:at + unit][::-1].hex()}, here {second[at:at + unit][::-1].hex()}")
+        if not differences: continue
+        code = word.hex() if isinstance(word, bytes) else f"{word:#010x}"
+        failures[arch.key(text)].append(f"{code} {text}: " + "; ".join(differences[:3]))
     for key, found in sorted(failures.items())[:60]: print(f"{len(found):4} {found[0]}")
-    for word, text in unsupported: print(f"unsupported: {word:#010x} {text}")
+    for word, text, reason in unsupported: print(f"{reason}: {word.hex() if isinstance(word, bytes) else hex(word)} {text}")
     print(f"{len(cases)} cases over {forms} forms, {sum(map(len, failures.values()))} failures in {len(failures)} forms")
     sys.exit(bool(failures or unsupported))
 

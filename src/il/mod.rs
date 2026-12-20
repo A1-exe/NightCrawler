@@ -350,6 +350,17 @@ impl Builder {
         self.push(Code::Insn, 64, 0, 0, 0, pc);
     }
 
+    // Drop everything that the current instruction did so far
+    pub fn cancel(&mut self) {
+        let start = self.ops.iter().rposition(|op| op.code == Code::Insn).expect("an instruction has begun");
+        self.ops.truncate(start + 1);
+        self.helpers.truncate(self.ops.iter().filter(|op| op.code == Code::Helper).count());
+        self.constants.retain(|&c| (c as usize) <= start);
+        self.pending.clear();
+        self.known = [None; SLOTS];
+        self.done = false;
+    }
+
     pub fn finish(mut self, pc: u64, mode: u64) -> Block {
         self.flush();
         debug_assert!(self.ops.last().is_some_and(|op| op.code.ends_block()));

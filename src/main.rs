@@ -20,6 +20,7 @@ pub mod syscalls;
 pub mod threads;
 pub mod x86;
 
+use arch::Arch;
 use emu::{EmuExit, EngineKind, Emulator};
 use files::FileType;
 use mmu::UninitMode;
@@ -247,7 +248,8 @@ fn run_once(emu: &mut Emulator) -> i32 {
         EmuExit::Signal(signal) => signal,
         EmuExit::IllegalInstruction(..) => SIGILL,
         EmuExit::Breakpoint(_) => SIGTRAP,
-        EmuExit::Misaligned(_) => SIGBUS,
+        // Linux answers a misaligned SSE access with SIGSEGV
+        EmuExit::Misaligned(_) if !matches!(emu.arch, Arch::X86_64 | Arch::I386) => SIGBUS,
         EmuExit::DivideError(_) => SIGFPE,
         EmuExit::Timeout | EmuExit::Deadlock => SIGKILL,
         _ => SIGSEGV,
