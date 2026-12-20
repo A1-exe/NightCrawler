@@ -12,6 +12,7 @@ use crate::jit::Engine;
 use crate::lift;
 use crate::mmu::{Mmu, MmuError, Perm, PermBit, UninitMode, VirtAddr};
 use crate::riscv::vector::VectorState;
+use crate::profile::{self, Activity};
 use crate::state::{Bank, Registers, Taint, FP, MODE, MXCSR, MXCSR_DEFAULT, PC, RESERVED, RESERVED_SIZE};
 use crate::threads::Process;
 
@@ -292,6 +293,7 @@ impl Emulator {
 
     // Reset the emulator to the state of the emulator it was forked from
     pub fn reset(&mut self, other: &Self) {
+        let _scope = profile::scope(Activity::Reset);
         self.memory.reset(&other.memory);
         for slot in 0..=MXCSR { self.regs.set(slot, other.regs.get(slot)); }
         self.taint.reset(&other.taint);
@@ -362,7 +364,7 @@ impl Emulator {
         format!("{place} after a jump at {}", self.describe(self.jump_source))
     }
 
-    fn describe(&self, pc: u64) -> String {
+    pub fn describe(&self, pc: u64) -> String {
         let pc = pc as usize;
         match self.images.iter().rev().find(|(range, ..)| range.contains(&pc)) {
             Some((range, offset, name)) => format!("{pc:#x} ({name}+{:#x})", pc - range.start + offset),
@@ -399,6 +401,7 @@ impl Emulator {
         self.blocks.select(self.memory.code_version);
         let key = (self.pc(), self.regs.get(MODE));
         if let Some(block) = self.blocks.current.get(&key) { return Ok(block.clone()); }
+        let _scope = profile::scope(Activity::Lift);
         let block = Arc::new(lift::lift(self, key.0, key.1)?);
         self.blocks.current.insert(key, block.clone());
         Ok(block)
@@ -410,11 +413,12 @@ impl Emulator {
         self.plan_next_event();
         loop {
             if self.instret >= self.next_event {
+                let _scope = profile::scope(Activity::Event);
                 if let Err(exit) = self.handle_event() { return exit; }
             }
             let result = match self.engine {
                 EngineKind::Interpreter => self.translation().and_then(|block| {
-                    self.interpret(&block, self.next_event - self.instret)
+                    self.interpret_as(Activity::Plain, &block, self.next_event - self.instret)
                 }),
                 EngineKind::Verify => self.run_verified(),
                 _ => self.run_generated(),
@@ -423,6 +427,7 @@ impl Emulator {
                 Ok(()) => {}
                 Err(EmuExit::HeapCall) => {
                     let call = self.heap_calls[&(self.pc() as usize)];
+                    let _scope = profile::scope_at(Activity::HeapCall, self.pc());
                     if let Err(exit) = self.heap_call(call) { return exit; }
                     self.instret += 1;
                 }

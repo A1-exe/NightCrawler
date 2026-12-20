@@ -75,7 +75,7 @@ python3 tests/isa_diff.py target/release/nightcrawler --count 300 --seed 7
 The next step replaces the direct interpreter with an intermediate language. That language will carry more instruction sets, a JIT, and a vectorized emulator that runs several guests at once:
 
 - [docs/design.md](docs/design.md) records the decisions and their evidence.
-- [docs/il.md](docs/il.md) specifies the intermediate language.
+- [docs/il.md](docs/il.md) describes the intermediate language.
 - [docs/vector.md](docs/vector.md) describes vectorized emulation.
 - [docs/roadmap.md](docs/roadmap.md) lists the milestones.
 

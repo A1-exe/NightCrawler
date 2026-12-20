@@ -7,6 +7,7 @@ use crate::emu::{EmuExit, Emulator};
 use crate::il::taint::{compares, undefined, Bits};
 use crate::il::{eval, fp, is_integer, mask, Block, Code, Helper, Stop, KEEP_MODE};
 use crate::mmu::{Undefined, VirtAddr};
+use crate::profile::{self, Activity};
 use crate::state::{FP, MODE, MXCSR, PC, SLOTS};
 
 // Values of the block that runs, kept between blocks to save allocations
@@ -20,6 +21,15 @@ pub struct Scratch {
 impl Emulator {
     // Run up to `limit` instructions of a block. The program counter then points
     // at the next instruction, or at the one that stopped the guest.
+    // Run a block and charge the time to `reason`
+    pub fn interpret_as(&mut self, reason: Activity, block: &Block, limit: u64) -> Result<(), EmuExit> {
+        let _scope = profile::scope_at(reason, block.pc);
+        let start = self.instret;
+        let result = self.interpret(block, limit);
+        profile::instructions(reason, self.instret - start);
+        result
+    }
+
     pub fn interpret(&mut self, block: &Block, limit: u64) -> Result<(), EmuExit> {
         let mut scratch = std::mem::take(&mut self.scratch);
         let result = self.interpret_with(block, limit, &mut scratch);

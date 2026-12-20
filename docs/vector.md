@@ -1,8 +1,8 @@
 # Vectorized emulation
 
-A vectorized emulator runs one translated block for several virtual machines at once. Each machine occupies one lane of the host's vector registers. This document describes how NightCrawler will do that, and what the measurements promise. The design follows gamozolabs' work and departs from it in three places: it supports AVX2, it schedules lanes differently, and it moves lonely lanes to scalar code.
+A vectorized emulator runs translated code for several virtual machines at once. Each machine occupies one lane of the host's vector registers. This document describes how NightCrawler will do that, and what the measurements promise. The design follows gamozolabs' work and departs from it in two places: it supports AVX2, and it schedules lanes differently.
 
-Nothing here exists yet. [roadmap.md](roadmap.md) places this engine after the scalar JIT.
+The engine does not exist yet. [roadmap.md](roadmap.md) places it behind cheaper exits and the graph tier, because those two decide how much time vector code can save at all.
 
 ## Hardware
 
@@ -11,6 +11,7 @@ gamozolabs built his emulator for AVX-512. This project's development machine, a
 | Need | AVX-512 | AVX2 |
 | --- | --- | --- |
 | Lanes of 64 bits | 8 | 4 |
+| Lanes of 32 bits | 16 | 8 |
 | Vector registers | 32 | 16 |
 | Update active lanes only | Mask on every instruction | Extra blend after each result |
 | Unsigned 64-bit comparison | One instruction | Flip both sign bits, then compare signed |
@@ -29,11 +30,11 @@ I measured two things before planning this engine: the speed of vector code, and
 | Code | Instructions per second | Relative |
 | --- | --- | --- |
 | Scalar | 5.2 billion | 1.0 |
-| AVX2, all four lanes active | 20 billion | 3.8 |
+| AVX2, all four lanes active | 14 billion | 2.7 |
 | AVX2 with masks, all four lanes active | 9.2 billion | 1.8 |
 | AVX2, every lane at its own address | 5.3 billion | 1.0 |
 
-Masked code only pays off with at least three active lanes, because 4 / 1.8 = 2.2. Memory accesses at different addresses cancel the gain completely.
+An earlier version of this table gave agreeing lanes a factor of 3.8. That figure left out work that real code must do, and 2.7 replaces it. Masks on every instruction cost a third of what remains, and accesses at different addresses cancel the gain completely.
 
 **Agreement.** I recorded the instructions of real fuzz cases, grouped the cases that came from the same corpus entry, and simulated their execution in lanes. The JSON parser is `bench/json.c`, and Lua is version 5.4.7. The table gives the mean share of active lanes for three scheduling rules:
 
@@ -51,15 +52,15 @@ Three facts stand out:
 - One lane runs alone for 29% of the steps in the JSON parser and 39% in Lua, even under the best rule.
 - All lanes of a step use the same address in at least 97% of the memory accesses. Steps with a single active lane count as agreement here.
 
-**Result.** Combining both measurements gives an upper bound for four AVX2 lanes against the scalar JIT. Each step costs its measured time for one, some or all active lanes:
+**Result.** Combining both measurements gives an upper bound for four AVX2 lanes against the scalar JIT:
 
 | Program | Gain |
 | --- | --- |
-| `test_overflow` | 3.6 |
-| JSON parser | 2.4 |
-| Lua interpreter | 2.2 |
+| `test_overflow` | 2.6 |
+| JSON parser | 2.1 |
+| Lua interpreter | 1.9 |
 
-System calls, calls to `malloc` and resets run once per lane, so real programs will gain less. The estimate also shows why lonely lanes need scalar code: at masked speed, they would cost more than twice as much.
+These factors apply to translated code only. A simulation of the design below predicts 1.7 to 2.1 for it. Everything else, such as resets and system calls, gains only what the group saves by doing it once for all lanes.
 
 With eight lanes and cheap masks, AVX-512 promises more. No figure belongs here until we can measure it.
 
@@ -79,9 +80,11 @@ An access takes the first of these paths that fits:
 2. **One address, across two words.** Do the same for both words, then shift and combine.
 3. **Different addresses.** Handle each active lane with scalar code.
 
-Guest memory needs no page tables, because a user-mode guest has one address space whose size we choose. gamozolabs' design walks five levels to cover any 64-bit address. We would need such a step only for whole-system emulation.
+Flat memory stays the fast path. A bounds check that fails leads to a page table, so addresses far away still work, and no access pays for the table otherwise. A software TLB would cost every access: flat memory ran at 18.6 billion instructions per second, a TLB that always hits at 12.7, and a walk of five levels at 9.4.
 
-With 64 MiB per guest, four lanes reserve 512 MiB for each worker thread, half of it for permissions. The host commits only the pages that a guest touches, provided that forks copy just those pages. `Mmu::fork` copies everything today and must change.
+A guest of 32 bits cannot leave 4 GiB. The engine reserves that range for each lane and drops the bounds check.
+
+With 64 MiB per guest, four lanes reserve 512 MiB for each worker thread, half of it for permissions. The host commits only the pages that a guest touches.
 
 ### Reset
 
@@ -89,27 +92,36 @@ One dirty bitmap serves the whole group, and a reset restores a dirty block for 
 
 ## Control flow
 
-Each group keeps one program counter per lane and a mask of active lanes. Two versions of every block exist on demand:
+Each group keeps one program counter per lane and a set of active lanes. One kind of code serves any number of active lanes, from one to all of them.
 
-- **The plain version** assumes that all lanes are active. It uses no masks and reaches the full speed.
-- **The masked version** updates registers and memory for active lanes only.
+### Idle lanes
 
-A branch tests whether the active lanes agree. If they do, the block jumps straight to its successor, as scalar code does. Otherwise the scheduler takes over.
+Most instructions need no mask. When a lane becomes idle, the engine saves its registers once. Plain code then overwrites them without harm, and the lane gets them back before it continues. Only three kinds of operations look at the set of active lanes:
+
+- **Stores** must not change the memory of an idle lane.
+- **Memory checks** must not report a fault for one.
+- **Branches** ask the active lanes alone.
+
+Idle lanes must not raise floating-point flags either, so their operands become harmless numbers before such an instruction.
 
 ### The scheduler
 
-Waiting lanes sort by stack pointer, then by address. The scheduler always picks the lowest pair and activates every lane at that address. Both parts have a reason:
+Waiting lanes sort by stack pointer, then by address. The scheduler picks the lowest pair and activates every lane at that address, so lanes with the same target join again. Both parts have a reason:
 
 - **The stack pointer comes first** because a deeper call has a lower one. Lanes inside a function finish it before the others continue, so all of them meet at the return.
 - **The address comes second** because compilers place the code after a loop or an `if` behind its body. Lanes that leave early wait at that point until the others arrive.
 
-While lanes wait, each block compares its exit with the lowest waiting pair. It returns to the scheduler once the running lanes reach or pass that point. This costs one comparison per block, and only in masked or scalar code.
+While lanes wait, each graph compares its exits with the lowest waiting pair, and returns to the scheduler once the running lanes reach or pass that point.
 
 The rule belongs to a known family of techniques for graphics processors, which Sylvain Collange studied in "Stack-less SIMT reconvergence at low cost" (2011).
 
 ### Lanes that run alone
 
-A single active lane switches to scalar code. The scalar JIT addresses registers and memory through the formula above, with `L` and `n` as constants of the generated code. No state moves, so the switch costs only a jump. The same mechanism serves any instruction that the vector engine cannot translate.
+A single lane stays in vector code. A switch to scalar code would add a second set of translations and a conversion at every change. It joins the design only if a measurement shows a gain of at least 10%.
+
+### Which inputs share a group
+
+Lanes agree longest when their inputs resemble each other. A group therefore receives small mutations of one input, and different groups work on different inputs.
 
 ### Faults
 
@@ -119,14 +131,16 @@ A fault stops only the lane that caused it. Permission checks produce a mask of 
 
 Lanes share one rounding mode and one set of exception flags in the host's MXCSR register. Two rules keep the results exact:
 
-- **Rounding:** The vector code requires that all active lanes select the same mode. Other groups fall back to scalar code.
-- **Flags:** The block clears the host's flags, computes, and reads them back. If every active lane already has all of the new flags, the block needs no more work. Otherwise scalar code repeats the block's floating-point part for each lane. The inexact flag soon appears in every lane, so repeats stay rare.
+- **Rounding:** All active lanes must select the same mode. Lanes with another mode wait, as at a branch that divides them.
+- **Flags:** The block clears the host's flags, computes, and reads them back. If every active lane already has all of the new flags, the block needs no more work. Otherwise the engine repeats the floating-point part for each lane. The inexact flag soon appears in every lane, so repeats stay rare.
 
 ## Helpers and system calls
 
-The engine calls a helper once for each active lane. `LaneView` in [il.md](il.md#helpers) hides the layout, so the same Rust function serves all engines.
+Lanes usually reach a helper, a heap function or a system call together, and often with equal arguments. The engine then does the work once for the group, and once per lane otherwise.
 
-System calls work the same way. Each lane owns its files, threads and signals. When the threads of one guest switch, the program counters of the lanes diverge, and the scheduler treats this like any other divergence.
+Equal allocations must return equal addresses in all lanes. Otherwise, every later access through such a pointer would take the slow path for different addresses.
+
+Each lane owns its files, threads and signals. When the threads of one guest switch, the program counters of the lanes diverge, and the scheduler treats this like any other divergence.
 
 ## Differential coverage
 
@@ -136,8 +150,9 @@ This engine can add the idea cheaply: compare each lane with its neighbour at bl
 
 ## Testing
 
-1. **Against scalar code.** Run the same inputs in lanes and alone, then compare registers, memory, instruction counts and coverage.
-2. **With forced divergence.** A debug option masks random lanes and picks random addresses, so the rare paths run often.
-3. **Against the IL interpreter.** The random instruction tests run with different operands in each lane.
+1. **The same input in every lane** must never diverge.
+2. **Different inputs** must give the registers, memory, instruction counts and coverage of separate scalar runs.
+3. **A stress mode** forces divergence at random points, so the rare paths run often.
+4. **Random instructions** run with different operands in each lane.
 
 AVX-512 code cannot run on the development machine. Its tests need an emulator for those instructions, or other hardware.

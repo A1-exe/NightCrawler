@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use crate::coverage::{Mode, Seen, EDGE_FACTOR};
 use crate::emu::{EmuExit, Emulator};
 use crate::mutate::{mutate, solve, tokens};
+use crate::profile::{self, Activity};
 use crate::sys::reads_fuzz_input;
 use crate::{run_guest, Options};
 use nightcrawler::{rdstc, set_thread_affinity, Rng};
@@ -194,7 +195,9 @@ pub fn fuzz(mut base: Emulator, opts: &Options) {
             // Fuzzing still works if the host refuses to pin the thread
             let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
             let _ = set_thread_affinity(id % cores);
+            profile::begin();
             Worker::new(&session, seed ^ (id as u64).wrapping_mul(EDGE_FACTOR)).work();
+            profile::collect();
         })
     }).collect();
 
@@ -207,6 +210,7 @@ pub fn fuzz(mut base: Emulator, opts: &Options) {
             std::thread::sleep(Duration::from_millis(100));
         }
     }
+    profile::report(&session.base);
 }
 
 impl Session {
@@ -320,7 +324,10 @@ impl<'a> Worker<'a> {
             };
             for _ in 0..ROUNDS {
                 input.clone_from(&entry.data);
-                mutate(&mut input, &mut self.rng, &other.data, &self.tokens, self.session.max_len);
+                {
+                    let _scope = profile::scope(Activity::Mutate);
+                    mutate(&mut input, &mut self.rng, &other.data, &self.tokens, self.session.max_len);
+                }
                 self.try_input(&input)?;
             }
         }
@@ -328,6 +335,7 @@ impl<'a> Worker<'a> {
 
     // Copy what other workers added to the shared corpus
     fn update_corpus(&mut self) {
+        let _scope = profile::scope(Activity::Corpus);
         let session = self.session;
         if self.entries.len() != session.corpus_size.load(Relaxed) || self.tokens.len() != session.token_count.load(Relaxed) {
             let corpus = session.corpus.lock().unwrap();
@@ -338,6 +346,7 @@ impl<'a> Worker<'a> {
 
     // Choose an input, usually one that is the cheapest way to some edge
     fn pick(&mut self) -> Option<Arc<Entry>> {
+        let _scope = profile::scope(Activity::Corpus);
         if self.entries.is_empty() { return None; }
         loop {
             let entry = &self.entries[(self.rng.rng() >> 8) % self.entries.len()];
@@ -390,6 +399,7 @@ impl<'a> Worker<'a> {
         if self.last_report.elapsed() >= STATS_INTERVAL { self.flush_stats(); }
 
         let ended = matches!(exit, EmuExit::Exit(_));
+        let _scope = profile::scope(Activity::Corpus);
         Ok(Outcome { interesting: ended && session.seen.lacks(&self.emu.coverage), keys, faults })
     }
 
@@ -397,6 +407,7 @@ impl<'a> Worker<'a> {
     fn try_input(&mut self, input: &[u8]) -> Result<(), Finished> {
         let outcome = self.execute(input, Mode::Edges)?;
         if outcome.interesting && self.session.seen.add(&self.emu.coverage) {
+            let _scope = profile::scope(Activity::Corpus);
             self.add_entry(input)?;
         }
         for fault in outcome.faults { self.report(fault, input)?; }
@@ -469,10 +480,13 @@ impl<'a> Worker<'a> {
         let instrs = (self.emu.instret - self.session.base.instret).max(1);
         let limit = (INSTRUCTIONS / instrs).clamp(64, 1024) as usize;
         let comparisons = std::mem::take(&mut self.emu.coverage.comparisons);
+        let scope = profile::scope(Activity::Solve);
         let inputs = solve(&entry.data, &comparisons, self.session.max_len, limit);
         let found = tokens(&comparisons);
         // The next reset clears the tables that belong to this list
         self.emu.coverage.comparisons = comparisons;
+
+        drop(scope);
 
         let mut corpus = self.session.corpus.lock().unwrap();
         for token in found {

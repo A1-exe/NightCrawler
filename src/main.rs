@@ -13,6 +13,7 @@ pub mod loader;
 pub mod mips;
 pub mod mmu;
 pub mod mutate;
+pub mod profile;
 pub mod riscv;
 pub mod softfloat;
 pub mod state;
@@ -25,6 +26,7 @@ use arch::Arch;
 use emu::{EmuExit, EngineKind, Emulator};
 use files::FileType;
 use mmu::UninitMode;
+use profile::Activity;
 use sys::handle_sys;
 
 use std::collections::HashSet;
@@ -53,6 +55,8 @@ Options:
                               How to run guest code (default: jit for run,
                               vector for fuzz)
   --strace <on|off>           Print every system call (default: off)
+  --profile <off|on|places>   Report where the processor time went, and at
+                              which addresses (default: off)
   --max-instrs <n>            Instruction limit per run or case (default:
                               unlimited for run; fuzz allows 50 times as many
                               as its slowest corpus entry needs)
@@ -142,6 +146,12 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Options, String>
             },
             "--heap" => opts.check_heap = switch(&arg, val)?,
             "--strace" => opts.strace = switch(&arg, val)?,
+            "--profile" => match val.as_str() {
+                "off" => {}
+                "on" => profile::enable(false),
+                "places" => profile::enable(true),
+                _ => return Err(format!("unknown profile '{val}'")),
+            },
             "--sysroot" => opts.sysroot = Some(val),
             "--engine" => opts.engine = Some(match val.as_str() {
                 "interpreter" => EngineKind::Interpreter,
@@ -198,7 +208,11 @@ fn main() {
         fuzz::fuzz(emu, &opts);
     } else {
         emu.instret_limit = opts.max_instrs.unwrap_or(u64::MAX);
-        std::process::exit(run_once(&mut emu));
+        profile::begin();
+        let code = run_once(&mut emu);
+        profile::collect();
+        profile::report(&emu);
+        std::process::exit(code);
     }
 }
 
@@ -216,10 +230,13 @@ pub fn run_guest(
     loop {
         let exit = match emu.run() {
             EmuExit::Syscall if stop(emu) => return EmuExit::Syscall,
-            EmuExit::Syscall => match handle_sys(emu) {
-                Ok(()) => continue,
-                Err(exit) => exit,
-            },
+            EmuExit::Syscall => {
+                let _scope = profile::scope_at(Activity::Syscall, emu.pc());
+                match handle_sys(emu) {
+                    Ok(()) => continue,
+                    Err(exit) => exit,
+                }
+            }
             exit => exit,
         };
         if !matches!(exit, EmuExit::UninitFault(_) | EmuExit::UninitUse(_)) { return exit; }

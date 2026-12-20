@@ -7,6 +7,7 @@ use crate::emu::Emulator;
 use crate::il::{self, fp, Helper, Op};
 use crate::jit::asm::*;
 use crate::mmu::{UninitMode, VirtAddr};
+use crate::profile::{self, Activity};
 use crate::state::{HOST_SLOTS, MODE, MXCSR, MXCSR_DEFAULT, PC, SLOTS};
 
 // Host slots
@@ -150,6 +151,7 @@ pub struct Pair {
 // SAFETY (for all of them): `emu` is the emulator that runs the code, and
 // Engine::run touches it through the same pointer only.
 extern "C" fn slow_load(emu: *mut Emulator, addr: u64, size: u64, wide: u64) -> Pair {
+    let _scope = profile::scope(Activity::SlowLoad);
     let memory = unsafe { &(*emu).memory };
     let (addr, size) = (VirtAddr(addr as usize), size as usize);
     let result = match memory.read_sized(addr, size) {
@@ -163,10 +165,12 @@ extern "C" fn slow_load(emu: *mut Emulator, addr: u64, size: u64, wide: u64) -> 
 }
 
 extern "C" fn slow_store(emu: *mut Emulator, addr: u64, val: u64, size: u64) -> u64 {
+    let _scope = profile::scope(Activity::SlowStore);
     unsafe { (*emu).memory.try_store(addr, val, size as usize) as u64 }
 }
 
 extern "C" fn slow_forget(emu: *mut Emulator, start: u64, end: u64) {
+    let _scope = profile::scope(Activity::Forget);
     unsafe { (*emu).memory.forget(start as usize, end as usize); }
 }
 
@@ -174,6 +178,7 @@ extern "C" fn slow_forget(emu: *mut Emulator, start: u64, end: u64) {
 // instruction
 extern "C" fn run_helper(emu: *mut Emulator, helper: *const Helper, remaining: u64) -> u64 {
     let (emu, helper) = unsafe { (&mut *emu, &*helper) };
+    let _scope = profile::scope_at(Activity::Helper, emu.pc());
     emu.instret = emu.budget_end - remaining;
     let (version, mode) = (emu.memory.code_version, emu.regs.get(MODE));
     match emu.run_helper(helper) {
@@ -187,6 +192,7 @@ extern "C" fn run_helper(emu: *mut Emulator, helper: *const Helper, remaining: u
 }
 
 extern "C" fn evaluate(op: *const Op, a: u64, b: u64, c: u64) -> u64 {
+    let _scope = profile::scope(Activity::Evaluate);
     let op = unsafe { &*op };
     if il::is_integer(op.code) { il::eval(op, a, b, c) } else { fp::eval(op, a, b, c) }
 }

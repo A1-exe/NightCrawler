@@ -19,6 +19,7 @@ use crate::emu::{EmuExit, Emulator};
 use crate::host::CodePages;
 use crate::il::{Block, Code, Stop};
 use crate::jit::runtime::*;
+use crate::profile::{self, Activity, Amount};
 use crate::state::MODE;
 
 // Size of the code area. Only the pages in use cost memory.
@@ -115,7 +116,12 @@ impl Engine {
             self.generation += 1;
         }
         let mut entry = Entry { code: 0, body: 0, block: block.clone() };
+        profile::amount(Amount::Blocks, 1);
+        profile::amount(Amount::Instructions, block.insns as u64);
+        profile::amount(Amount::Operations, block.ops.len() as u64);
         if let Some(mut unit) = scalar::compile(&block, &self.opts, self.used, self.links.len()) {
+            let _scope = profile::scope(Activity::Install);
+            profile::amount(Amount::Bytes, unit.code.len() as u64);
             let at = self.append(&unit.code);
             entry.code = self.pages.exec as u64 + at as u64;
             entry.body = unit.body as u64;
@@ -129,6 +135,7 @@ impl Engine {
         // SAFETY: generated code reaches the emulator through a raw pointer, so
         // this function never holds a reference across a call of it
         let emu = || unsafe { &mut *emu };
+        let _scope = profile::scope(Activity::Engine);
         prepare_slots(emu());
         let enter: Enter = unsafe { std::mem::transmute(self.pages.exec.add(self.opts.thunks.enter)) };
         let layout = emu().memory.layout();
@@ -141,7 +148,7 @@ impl Engine {
             let version = self.version(emu());
             let entry = self.translate(emu())?;
             if entry.code == 0 {
-                emu().interpret(&entry.block, left)?;
+                emu().interpret_as(Activity::Plain, &entry.block, left)?;
                 waiting = None;
                 continue;
             }
@@ -158,7 +165,7 @@ impl Engine {
             let block = &entry.block;
             let single = (tainted || self.single) && left >= block.insns as u64;
             if tainted && (emu().taint.overlaps(block.reads) || !block.helpers.is_empty() || !single) {
-                emu().interpret(block, left)?;
+                emu().interpret_as(Activity::Undefined, block, left)?;
                 continue;
             }
             emu().regs.set(TABLE, table);
@@ -176,7 +183,10 @@ impl Engine {
             // the subtraction of its own length.
             let skipped = if single { block.insns as u64 } else { 0 };
             emu().budget_end = base.wrapping_add(budget as u64).wrapping_add(skipped);
-            let Pair { first, second } = enter(code, slots, layout.contents, layout.permissions, budget);
+            let Pair { first, second } = {
+                let _scope = profile::scope(Activity::Translated);
+                enter(code, slots, layout.contents, layout.permissions, budget)
+            };
             let emu = emu();
             let spent = budget.wrapping_sub(emu.regs.get(BUDGET) as i64) as u64;
             emu.jump_source = emu.regs.get(JUMP_SOURCE);
@@ -188,6 +198,7 @@ impl Engine {
             } else {
                 emu.instret = base + spent;
             }
+            profile::instructions(Activity::Translated, emu.instret - base);
 
             match Reason::from(first) {
                 Reason::Link => {
@@ -199,11 +210,11 @@ impl Engine {
                 Reason::Budget if single => {}
                 Reason::Budget => {
                     let block = emu.translation()?;
-                    emu.interpret(&block, emu.next_event - emu.instret)?;
+                    emu.interpret_as(Activity::Budget, &block, emu.next_event - emu.instret)?;
                 }
                 Reason::Interpret => {
                     let block = emu.translation()?;
-                    emu.interpret(&block, emu.next_event - emu.instret)?;
+                    emu.interpret_as(Activity::Retry, &block, emu.next_event - emu.instret)?;
                 }
                 Reason::Stop => {
                     let operand = emu.regs.get(EXIT_ARG);
@@ -239,7 +250,7 @@ impl Emulator {
     pub fn run_generated(&mut self) -> Result<(), EmuExit> {
         if self.coverage.mode == Mode::Trace {
             let block = self.translation()?;
-            return self.interpret(&block, self.next_event - self.instret);
+            return self.interpret_as(Activity::Trace, &block, self.next_event - self.instret);
         }
         let mut engine = match self.jit.take() {
             Some(engine) if engine.opts.edges == (self.coverage.mode == Mode::Edges) => engine,

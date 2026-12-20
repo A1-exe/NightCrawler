@@ -20,6 +20,7 @@ use crate::il::opt::{Analysis, Plan, NEVER};
 use crate::il::{Block, Code, Op, Val, KEEP_MODE, NO_OPERAND};
 use crate::jit::asm::*;
 use crate::jit::runtime::*;
+use crate::profile::{self, Activity};
 use crate::state::{FP, MODE, PC, SLOTS};
 
 const NONE: u8 = 0xFF;
@@ -111,10 +112,15 @@ pub struct Unit {
 // Returns None for a block with too many live values
 pub fn compile(block: &Arc<Block>, opts: &Options, origin: usize, first_link: usize) -> Option<Unit> {
     let count = block.ops.len();
+    let info = {
+        let _scope = profile::scope(Activity::Optimize);
+        Analysis::new(&block.ops)
+    };
+    let _scope = profile::scope(Activity::Generate);
     let mut gen = Gen {
         a: Asm::new(origin),
         block,
-        info: Analysis::new(&block.ops),
+        info,
         opts,
         g: [NO_OPERAND; 16],
         x: [NO_OPERAND; 16],
