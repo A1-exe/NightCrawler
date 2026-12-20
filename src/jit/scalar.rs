@@ -66,6 +66,8 @@ enum Cold {
     Trap { at: Label, stop: u64, operand: Src, exit: Exit },
     Edge { at: Label, back: Label, index: Option<usize> },
     FixNan { at: Label, back: Label, rule: u64, operands: [Src; 3], x: u8 },
+    // Evaluate an operation once more, in Rust
+    Again { at: Label, back: Label, op: u64, operands: [Src; 3], x: u8 },
     FixInt { at: Label, back: Label, imm: u64, operand: Src, g: u8 },
     Divide { at: Label, back: Label, op: Op, dividend: Src, minus: bool, rem: bool },
     Helper { at: Label, back: Option<Label>, done: Exit, failed: u32, mode: Option<u64> },
@@ -1244,6 +1246,17 @@ impl Gen<'_> {
                     self.a.vmovq(X_ZERO, b);
                 }
                 self.a.vex(P0, M0F, false, false, opcode, x, X_TEMP, Rm::R(X_ZERO));
+                if op.imm & 0xFF != NAN_HOST {
+                    // Rust repeats the operation if a result is no number
+                    self.a.vex_imm(P0, M0F, false, false, 0xC2, X_TEMP, x, Rm::R(x), 3);
+                    self.a.vop38(false, 0x17, X_TEMP, 0, Rm::R(X_TEMP));
+                    let (at, back) = (self.a.label(), self.a.label());
+                    self.a.jump_if(Cond::NotEqual, at);
+                    self.a.bind(back);
+                    let operands = op.operands().map(|v| if v == NO_OPERAND { Src::Const(0) } else { self.source(v) });
+                    let op = &self.block.ops[self.i] as *const Op as u64;
+                    self.cold.push(Cold::Again { at, back, op, operands, x });
+                }
                 self.define_x(x);
             }
             _ => {
@@ -1436,6 +1449,14 @@ impl Gen<'_> {
                     self.a.vmov_to(64, self.slot(ARGS + 3), x);
                     self.a.constant(RAX, rule);
                     self.a.call_at(self.opts.thunks.fix_nan);
+                    self.a.vmov_from(64, x, Rm::R(RAX));
+                    self.a.jump(back);
+                }
+                Cold::Again { at, back, op, operands, x } => {
+                    self.a.bind(at);
+                    self.arguments(&operands);
+                    self.a.constant(RAX, op);
+                    self.a.call_at(self.opts.thunks.eval);
                     self.a.vmov_from(64, x, Rm::R(RAX));
                     self.a.jump(back);
                 }

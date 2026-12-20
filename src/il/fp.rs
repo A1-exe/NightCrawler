@@ -141,10 +141,18 @@ pub extern "C" fn fix_nan(imm: u64, a: u64, b: u64, c: u64, host: u64) -> u64 {
     let (rule, w, count, to) = (imm & 0xFF, (imm >> 8) as u8, (imm >> 16 & 0xFF) as usize, (imm >> 24) as u8);
     if rule == NAN_HOST { return host; }
     let default = default_nan(to, rule);
+    let quiet = quiet_bit(w);
+    // The product of infinity and zero is invalid even if the addend is no
+    // number, which the host does not report
+    let (infinity, rest) = (if w == 32 { 0x7F80_0000 } else { 0x7FF0_0000_0000_0000 }, mask(w - 1));
+    let (x, y) = (a & rest, b & rest);
+    if count == 3 && (x == infinity && y == 0 || x == 0 && y == infinity) {
+        raise_invalid();
+        if is_nan(w, c) && c & quiet != 0 && rule == NAN_ARM { return default; }
+    }
     if rule == NAN_CANONICAL { return default; }
     // ARM looks at the addend of a fused multiplication first
     let operands = if count == 3 { [c, a, b] } else { [a, b, c] };
-    let quiet = quiet_bit(w);
     let operands = &operands[..count];
     let signaling = |v: u64| is_nan(w, v) && (v & quiet == 0) != (rule == NAN_MIPS);
     let found = operands.iter().find(|&&v| signaling(v)).or_else(|| operands.iter().find(|&&v| is_nan(w, v)));
@@ -262,6 +270,16 @@ fn convert(w: u8, a: u64) -> u64 {
     out
 }
 
+// Apply the rule for NaN to both numbers of a packed result
+fn pair(op: &Op, a: u64, b: u64, val: u64) -> u64 {
+    if op.imm & 0xFF == NAN_HOST { return val; }
+    [0, 32].into_iter().fold(0, |acc, at| {
+        let part = |v: u64| v >> at & mask(32);
+        let val = part(val);
+        acc | (if is_nan(32, val) { fix_nan(nan_rule(op), part(a), part(b), 0, val) } else { val }) << at
+    })
+}
+
 // Compute any floating-point operation. The caller has set up MXCSR.
 pub fn eval(op: &Op, a: u64, b: u64, c: u64) -> u64 {
     let w = op.w;
@@ -291,10 +309,10 @@ pub fn eval(op: &Op, a: u64, b: u64, c: u64) -> u64 {
         }
         Code::FFromInt => from_int(w, op.imm as u8, a),
         Code::FToInt => to_int(op.imm, w, a),
-        Code::PFAdd => packed_add(64, a, b),
-        Code::PFSub => packed_sub(64, a, b),
-        Code::PFMul => packed_mul(64, a, b),
-        Code::PFDiv => packed_div(a, b),
+        Code::PFAdd => pair(op, a, b, packed_add(64, a, b)),
+        Code::PFSub => pair(op, a, b, packed_sub(64, a, b)),
+        Code::PFMul => pair(op, a, b, packed_mul(64, a, b)),
+        Code::PFDiv => pair(op, a, b, packed_div(a, b)),
         Code::Call => {
             // SAFETY: front ends only ever store a `Function` here
             let function: crate::il::Function = unsafe { std::mem::transmute(op.imm as usize) };

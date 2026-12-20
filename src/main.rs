@@ -1,4 +1,5 @@
 pub mod arch;
+pub mod arm;
 pub mod coverage;
 pub mod emu;
 pub mod files;

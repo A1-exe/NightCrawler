@@ -78,7 +78,7 @@ impl Analysis {
                         expiries.push((exit, slot as u8));
                     }
                 }
-                code if !code.has_effect() && code != Code::Load && users[i] == 0 => {
+                _ if !op.is_needed() && users[i] == 0 => {
                     plan[i] = Plan::Skip;
                     continue;
                 }

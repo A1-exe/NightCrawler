@@ -55,6 +55,7 @@ pub enum Code {
     FAdd, FSub, FMul, FDiv, FSqrt, FMa,
     // Comparisons are false for operands that are no number. Bit 0 of `imm`
     // raises the invalid flag for every such operand, not just signaling ones.
+    // Bit 1 marks a comparison whose flags another one raises as well.
     FEq, FLt, FLe, FUnordered,
     // Convert a number of `w` bits to the other width
     FConvert,
@@ -76,7 +77,7 @@ pub enum Code {
     PFAdd, PFSub, PFMul, PFDiv,
 
     // Call the function at host address `imm` with `a`, `b` and `c`. It has no
-    // effect besides its result and the floating-point flags.
+    // effect besides its result, and the floating-point flags if `w` is 1.
     Call,
 
     // The guest instruction at address `imm` starts here
@@ -159,6 +160,16 @@ pub struct Op {
 pub const NO_OPERAND: Val = Val::MAX;
 
 impl Op {
+    // Whether the operation matters although nothing reads its result
+    pub fn is_needed(&self) -> bool {
+        match self.code {
+            Code::Load => true,
+            Code::Call => self.w == 1,
+            Code::FEq | Code::FLt | Code::FLe | Code::FUnordered => self.imm & 2 == 0,
+            code => code.has_effect() || code.is_float(),
+        }
+    }
+
     // The values that this operation reads
     pub fn operands(&self) -> [Val; 3] {
         use Code::*;
@@ -521,8 +532,14 @@ impl Builder {
         self.push(code, w, a, b, c, imm)
     }
 
+    // Call a function whose result depends on its operands alone
     pub fn call(&mut self, function: Function, a: Val, b: Val, c: Val) -> Val {
         self.push(Code::Call, 64, a, b, c, function as usize as u64)
+    }
+
+    // Call a function that uses the rounding mode and raises flags
+    pub fn call_fp(&mut self, function: Function, a: Val, b: Val, c: Val) -> Val {
+        self.push(Code::Call, 1, a, b, c, function as usize as u64)
     }
 
     pub fn load(&mut self, w: u8, addr: Val) -> Val { self.push(Code::Load, w, addr, 0, 0, 0) }

@@ -4,6 +4,8 @@
 // them together: it follows direct jumps, goes on past conditional branches, and
 // stops at indirect jumps, system calls, or a size limit.
 
+pub mod aarch64;
+pub mod nzcv;
 pub mod riscv;
 
 use crate::arch::Arch;
@@ -27,6 +29,7 @@ pub trait FrontEnd {
 fn front_end(arch: Arch, mode: u64) -> Box<dyn FrontEnd> {
     match arch {
         Arch::Riscv64 | Arch::Riscv32 => Box::new(riscv::Riscv::new(arch, mode)),
+        Arch::Aarch64 => Box::new(aarch64::Aarch64::new()),
         _ => todo!("{arch:?}"),
     }
 }

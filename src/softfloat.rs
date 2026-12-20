@@ -595,6 +595,13 @@ pub fn to_int32_modular(a: u64, env: &mut Env) -> u64 {
     (if n.sign { low.wrapping_neg() } else { low }) as i32 as u64
 }
 
+// Multiply by a power of two. Callers stay inside the normal range.
+pub fn scale<T: Bits>(f: Format, a: T, by: i32) -> T {
+    if f.is_zero(a) || f.is_inf(a) || f.is_nan(a) { return a; }
+    let n = unpack(f, a);
+    round_pack(f, n.sign, n.exp + by, Wide::new(n.sig), &mut Env { rm: Round::ToOdd, flags: 0 })
+}
+
 // Round to an integral value in the same format. `exact` reports NX.
 pub fn round_to_integral<T: Bits>(f: Format, a: T, exact: bool, env: &mut Env) -> T {
     if let Some(nan) = check_nan(f, &[a], env) { return nan; }
