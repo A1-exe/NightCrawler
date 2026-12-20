@@ -18,12 +18,8 @@ pub const EXIT_ARG: usize = MXCSR + 2;
 pub const JUMP_SOURCE: usize = MXCSR + 3;
 // Lookup table for indirect jumps
 pub const TABLE: usize = MXCSR + 4;
-// Edge counters of this lane, those of the group, the mask that hides this
-// lane's counter in a row of the group, and the list of edges
+// Edge counters of this lane
 pub const COUNTS: usize = MXCSR + 5;
-pub const ROWS: usize = MXCSR + 6;
-pub const OTHERS: usize = MXCSR + 7;
-pub const TOUCHED: usize = MXCSR + 8;
 pub const BUDGET: usize = MXCSR + 9;
 pub const HOST_MXCSR: usize = MXCSR + 10;
 // Last address where every access stays inside of memory
@@ -117,7 +113,7 @@ pub struct Thunks {
     pub eval: usize,
     pub fix_nan: usize,
     pub fix_int: usize,
-    // Index in RCX, flags of the subtraction
+    // Index in RCX
     pub edge: usize,
     // Block in RAX, remaining instructions in RDX. Returns a status in RAX.
     pub taint: usize,
@@ -427,27 +423,12 @@ impl Writer<'_> {
         self.a.ret();
     }
 
+    // The count of the edge at index RCX went past 255
     fn edge(&mut self) {
         let lanes = self.opts.lanes;
-        let first = self.a.label();
         let counter = if lanes == 1 { indexed(RBP, RCX, 1, COUNTS_OFFSET) } else { indexed(RDX, RCX, lanes as u8, 0) };
         if lanes > 1 { self.a.load(64, RDX, self.slot(COUNTS)); }
-        self.a.jump_if(Cond::Below, first);
         self.a.store_imm(8, counter, crate::coverage::SATURATED as i32);
-        self.a.ret();
-        self.a.bind(first);
-        let known = self.a.label();
-        if lanes > 1 {
-            self.a.load(64, RDX, self.slot(ROWS));
-            self.a.load(32, RAX, indexed(RDX, RCX, lanes as u8, 0));
-            self.a.alu(Alu::And, 32, RAX, self.slot(OTHERS));
-            self.a.jump_if(Cond::NotEqual, known);
-        }
-        self.a.load(64, RDX, self.slot(TOUCHED));
-        self.a.load(64, RAX, mem(RDX, 0));
-        self.a.store(16, indexed(RDX, RAX, 2, 8), RCX);
-        self.a.alu_imm(Alu::Add, 64, mem(RDX, 0), 1);
-        self.a.bind(known);
         self.a.ret();
     }
 }
@@ -567,13 +548,10 @@ pub fn write_thunks(opts: &mut Options, origin: usize) -> Vec<u8> {
 
 // Fill in the host slots of a lane
 pub fn prepare_slots(emu: &mut Emulator) {
-    let bank = emu.regs.bank().clone();
-    let lane = emu.memory.lane;
+    let counts = emu.regs.bank().counts(emu.memory.lane) as u64;
     let emulator = emu as *mut Emulator as u64;
-    let others = !(0xFFu64 << (lane * 8)) & 0xFFFF_FFFF;
     for (slot, val) in [
-        (EMU, emulator), (COUNTS, bank.counts(lane) as u64), (ROWS, bank.counts(0) as u64), (OTHERS, others),
-        (TOUCHED, bank.touched() as u64), (HOST_MXCSR, MXCSR_DEFAULT), (LIMIT, emu.memory.len() as u64 - 8),
+        (EMU, emulator), (COUNTS, counts), (HOST_MXCSR, MXCSR_DEFAULT), (LIMIT, emu.memory.len() as u64 - 8),
     ] {
         emu.regs.set(slot, val);
     }

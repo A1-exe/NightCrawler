@@ -1328,8 +1328,8 @@ impl Gen<'_> {
     fn count_edge(&mut self, index: usize) {
         let (at, back) = (self.a.label(), self.a.label());
         let counter = self.counter(index);
-        self.a.alu_imm(Alu::Sub, 8, counter, 1);
-        self.a.jump_if(Cond::BelowEqual, at);
+        self.a.alu_imm(Alu::Add, 8, counter, 1);
+        self.a.jump_if(Cond::Below, at);
         self.a.bind(back);
         self.cold.push(Cold::Edge { at, back, index: Some(index) });
     }
@@ -1355,8 +1355,8 @@ impl Gen<'_> {
                 self.a.load(64, RDX, self.slot(COUNTS));
                 indexed(RDX, RCX, self.opts.lanes as u8, 0)
             };
-            self.a.alu_imm(Alu::Sub, 8, counter, 1);
-            self.a.jump_if(Cond::BelowEqual, at);
+            self.a.alu_imm(Alu::Add, 8, counter, 1);
+            self.a.jump_if(Cond::Below, at);
             self.a.bind(back);
             self.cold.push(Cold::Edge { at, back, index: None });
         }
@@ -1516,8 +1516,8 @@ impl Gen<'_> {
                         let first = self.a.label();
                         let on = self.a.label();
                         let counter = self.counter(index);
-                        self.a.alu_imm(Alu::Sub, 8, counter, 1);
-                        self.a.jump_if(Cond::BelowEqual, first);
+                        self.a.alu_imm(Alu::Add, 8, counter, 1);
+                        self.a.jump_if(Cond::Below, first);
                         self.a.bind(on);
                         self.cold.push(Cold::Edge { at: first, back: on, index: Some(index) });
                     }
@@ -1596,7 +1596,7 @@ impl Gen<'_> {
         for cold in std::mem::take(&mut self.cold) {
             let Cold::Edge { at, back, index } = cold else { unreachable!() };
             self.a.bind(at);
-            // The flags still tell the first time from the limit
+            // The count went past 255
             if let Some(index) = index { self.a.constant(RCX, index as u64); }
             self.a.call_at(self.opts.thunks.edge);
             self.a.jump(back);

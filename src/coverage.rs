@@ -29,15 +29,14 @@ pub enum Mode {
 
 pub struct Coverage {
     pub mode: Mode,
-    // One byte per edge: 0 for an edge that never ran, otherwise 256 minus the
-    // number of times. Generated code then counts with a single subtraction,
-    // whose flags report both the first time and the limit. Past 255 the count
+    // One byte per edge: the number of times that it ran. Past 255 the count
     // drops back to 128, which stays in the same bucket and costs the hot edge of
-    // a loop one call per 128 rounds instead of one per round. The bytes of a
-    // group's lanes interleave.
+    // a loop one call per 128 rounds instead of one per round. Generated code
+    // adds one and checks the carry. The bytes of a group's lanes interleave.
     pub counts: *mut u8,
-    // Edges that any lane counted, so that a reset need not scan the whole map
+    // Edges with a count, which `collect` finds after a run
     touched: *mut Touched,
+    collected: bool,
     bank: Arc<Bank>,
     // Operands that differed, in the order of their first occurrence
     pub comparisons: Vec<(u64, u64)>,
@@ -82,7 +81,8 @@ impl Coverage {
         Self {
             mode: Mode::Off,
             counts: bank.counts(lane),
-            touched: bank.touched(),
+            touched: bank.touched(lane),
+            collected: false,
             bank: bank.clone(),
             comparisons: Vec::new(),
             known: HashSet::new(),
@@ -90,18 +90,48 @@ impl Coverage {
         }
     }
 
-    pub fn clear(&mut self) {
+    // Find the edges of the run. One pass over the map after a run costs less
+    // than a call on the first visit of each edge during it.
+    pub fn collect(&mut self) {
+        if self.collected { return; }
+        self.collected = true;
         let touched = unsafe { &mut *self.touched };
-        let mut kept = 0;
+        touched.len = 0;
+        let lanes = self.bank.lanes;
+        if lanes > 1 {
+            for index in 0..MAP_SIZE {
+                if self.count(index) != 0 {
+                    touched.list[touched.len] = index as u16;
+                    touched.len += 1;
+                }
+            }
+            return;
+        }
+        // SAFETY: the map holds MAP_SIZE counters, and the bank aligns it
+        let words = unsafe { std::slice::from_raw_parts(self.counts as *const u64, MAP_SIZE / 8) };
+        for (at, chunk) in words.chunks_exact(4).enumerate() {
+            if chunk.iter().fold(0, |acc, &word| acc | word) == 0 { continue; }
+            for (k, &word) in chunk.iter().enumerate() {
+                let mut word = word;
+                while word != 0 {
+                    let byte = word.trailing_zeros() / 8;
+                    touched.list[touched.len] = ((at * 4 + k) * 8 + byte as usize) as u16;
+                    touched.len += 1;
+                    word &= !(0xFF << (byte * 8));
+                }
+            }
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.collect();
+        let touched = unsafe { &mut *self.touched };
         for i in 0..touched.len {
             let index = touched.list[i];
             *self.counter(index as usize) = 0;
-            if self.bank.lanes > 1 && !self.is_fresh(index as usize) {
-                touched.list[kept] = index;
-                kept += 1;
-            }
         }
-        touched.len = kept;
+        touched.len = 0;
+        self.collected = false;
         if !self.comparisons.is_empty() {
             self.comparisons.clear();
             self.known.clear();
@@ -117,13 +147,7 @@ impl Coverage {
 
     fn count(&self, index: usize) -> u8 {
         assert!(index < MAP_SIZE);
-        unsafe { (*self.counts.add(index * self.bank.lanes)).wrapping_neg() }
-    }
-
-    // Whether no lane has counted this edge
-    fn is_fresh(&self, index: usize) -> bool {
-        let row = self.bank.counts(0);
-        (0..self.bank.lanes).all(|lane| unsafe { *row.add(index * self.bank.lanes + lane) } == 0)
+        unsafe { *self.counts.add(index * self.bank.lanes) }
     }
 
     #[inline(always)]
@@ -135,15 +159,10 @@ impl Coverage {
 
     #[inline(always)]
     pub fn hit(&mut self, index: usize) {
-        let before = *self.counter(index);
-        if before == 0 && self.is_fresh(index) {
-            let touched = unsafe { &mut *self.touched };
-            touched.list[touched.len] = index as u16;
-            touched.len += 1;
-        }
-        *self.counter(index) = match before {
-            1 => SATURATED,
-            _ => before.wrapping_sub(1),
+        let counter = self.counter(index);
+        *counter = match counter.wrapping_add(1) {
+            0 => SATURATED,
+            count => count,
         };
     }
 
@@ -164,8 +183,9 @@ impl Coverage {
         }
     }
 
-    // Edges of this run with their buckets
+    // Edges of this run with their buckets. `collect` must have found them.
     pub fn edges(&self) -> impl Iterator<Item = (usize, u8)> + '_ {
+        debug_assert!(self.collected, "edges of a run that nobody collected");
         let touched = unsafe { &*self.touched };
         let counts = touched.list[..touched.len].iter().map(|&i| (i as usize, bucket(self.count(i as usize))));
         counts.filter(|&(_, bucket)| bucket != 0)
@@ -213,23 +233,35 @@ mod tests {
 
     #[test]
     fn counts_saturate_and_clear() {
-        let bank = Bank::new(4);
-        let mut coverage = Coverage::new(&bank, 2);
-        coverage.edge(0x1000, 0x1004);
-        assert_eq!(coverage.edges().count(), 0);
-        coverage.mode = Mode::Edges;
-        let mut other = Coverage::new(&bank, 3);
-        other.mode = Mode::Edges;
-        other.edge(0x1000, 0x1004);
-        for _ in 0..1000 { coverage.edge(0x1000, 0x1004); }
-        coverage.edge(0x1000, 0x1010);
-        let edges: Vec<_> = coverage.edges().collect();
-        assert_eq!(edges, [(edge_index(0x1000, 0x1004), 128), (edge_index(0x1000, 0x1010), 1)]);
-        coverage.clear();
-        assert!((0..MAP_SIZE).all(|index| coverage.count(index) == 0));
-        assert_eq!(other.edges().collect::<Vec<_>>(), [(edge_index(0x1000, 0x1004), 1)]);
-        other.clear();
-        assert_eq!(unsafe { (*bank.touched()).len }, 0);
+        for lanes in [1, 4] {
+            let bank = Bank::new(lanes);
+            let lane = lanes / 2;
+            let mut coverage = Coverage::new(&bank, lane);
+            coverage.edge(0x1000, 0x1004);
+            coverage.collect();
+            assert_eq!(coverage.edges().count(), 0);
+            coverage.clear();
+            coverage.mode = Mode::Edges;
+            let mut other = Coverage::new(&bank, (lane + 1) % lanes);
+            other.mode = Mode::Edges;
+            other.edge(0x1000, 0x1004);
+            for _ in 0..1000 { coverage.edge(0x1000, 0x1004); }
+            coverage.edge(0x1000, 0x1010);
+            coverage.collect();
+            let mut edges: Vec<_> = coverage.edges().collect();
+            edges.sort();
+            let mut expected = [(edge_index(0x1000, 0x1004), 128), (edge_index(0x1000, 0x1010), 1)];
+            expected.sort();
+            assert_eq!(edges, expected);
+            coverage.clear();
+            assert!((0..MAP_SIZE).all(|index| coverage.count(index) == 0));
+            if lanes > 1 {
+                other.collect();
+                assert_eq!(other.edges().collect::<Vec<_>>(), [(edge_index(0x1000, 0x1004), 1)]);
+            }
+            other.clear();
+            assert_eq!(unsafe { (*bank.touched(lane)).len }, 0);
+        }
     }
 
     #[test]
@@ -237,10 +269,14 @@ mod tests {
         let (seen, mut coverage) = (Seen::new(), Coverage::new(&Bank::new(1), 0));
         coverage.mode = Mode::Edges;
         coverage.edge(0x1000, 0x1004);
+        coverage.collect();
         assert!(seen.lacks(&coverage) && seen.add(&coverage));
         assert!(!seen.lacks(&coverage) && !seen.add(&coverage));
         // Another bucket of the same edge is news
+        coverage.clear();
         coverage.edge(0x1000, 0x1004);
+        coverage.edge(0x1000, 0x1004);
+        coverage.collect();
         assert!(seen.add(&coverage));
         assert_eq!(seen.count(), 1);
     }

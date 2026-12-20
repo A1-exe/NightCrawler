@@ -403,6 +403,7 @@ impl<'a> Worker<'a> {
 
         let ended = matches!(exit, EmuExit::Exit(_));
         let _scope = profile::scope(Activity::Corpus);
+        self.emu.coverage.collect();
         Ok(Outcome { interesting: ended && session.seen.lacks(&self.emu.coverage), keys, faults })
     }
 

@@ -177,13 +177,22 @@ fn start_sampling() {
     }
 }
 
-// Load address of the executable, from the first mapping of its file
-fn executable_base() -> u64 {
+// The file that holds a host address, with the address relative to the first
+// mapping of the file, as its symbol table counts them
+fn host_place(maps: &[(u64, u64, String)], pc: u64) -> (u64, &str) {
+    let Some((_, _, path)) = maps.iter().find(|(start, end, _)| (*start..*end).contains(&pc)) else { return (pc, "?") };
+    let base = maps.iter().find(|(_, _, p)| p == path).map_or(0, |(start, _, _)| *start);
+    (pc - base, path)
+}
+
+fn host_maps() -> Vec<(u64, u64, String)> {
     let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
-    let path = std::env::current_exe().ok().and_then(|p| p.to_str().map(String::from)).unwrap_or_default();
-    maps.lines().find(|line| line.ends_with(&path))
-        .and_then(|line| u64::from_str_radix(line.split('-').next()?, 16).ok())
-        .unwrap_or(0)
+    maps.lines().filter_map(|line| {
+        let mut fields = line.split_whitespace();
+        let (start, end) = fields.next()?.split_once('-')?;
+        let path = fields.nth(4).unwrap_or("").to_string();
+        Some((u64::from_str_radix(start, 16).ok()?, u64::from_str_radix(end, 16).ok()?, path))
+    }).collect()
 }
 
 // Where the samples of the program counter fell
@@ -195,14 +204,13 @@ fn report_samples(emu: &Emulator) {
     order.sort_by_key(|&i| code[i].start);
     let (mut host, mut kinds, mut places) = (0, HashMap::<&str, u64>::new(), HashMap::<(u64, bool), u64>::new());
     let mut rust = HashMap::<(u8, u64), u64>::new();
-    let base = executable_base();
     for sample in &SAMPLE[..taken] {
         let (pc, activity) = (sample.load(Relaxed) & ((1 << 56) - 1), (sample.load(Relaxed) >> 56) as u8);
         // The latest code at an address wins, because the area gets reused
         let found = order.partition_point(|&i| code[i].start <= pc);
         let Some(code) = order[..found].iter().rev().map(|&i| &code[i]).take(64).filter(|c| pc < c.end).max_by_key(|c| c.start) else {
             host += 1;
-            *rust.entry((activity, pc.wrapping_sub(base))).or_default() += 1;
+            *rust.entry((activity, pc)).or_default() += 1;
             continue;
         };
         *kinds.entry(code.name).or_default() += 1;
@@ -216,8 +224,10 @@ fn report_samples(emu: &Emulator) {
     for (name, count) in kinds { eprintln!("{:6.2}%  {name}", share(count)); }
     // Offsets into the executable, for a later look with its symbol table
     if let Some(path) = std::env::var_os("NIGHTCRAWLER_SAMPLES") {
-        let text: String = rust.iter().map(|(&(activity, offset), count)| {
-            format!("{count} {offset:x} {}\n", ACTIVITIES[activity as usize].1)
+        let maps = host_maps();
+        let text: String = rust.iter().map(|(&(activity, pc), count)| {
+            let (offset, file) = host_place(&maps, pc);
+            format!("{count} {offset:x} {}\t{file}\n", ACTIVITIES[activity as usize].1)
         }).collect();
         let _ = std::fs::write(path, text);
     }
@@ -361,7 +371,8 @@ pub fn report(emu: &Emulator) {
     report_samples(emu);
     let mut places: Vec<_> = totals.places.iter().collect();
     places.sort_by_key(|(_, (_, cycles))| std::cmp::Reverse(*cycles));
-    for (&(activity, pc), &(entries, cycles)) in places.iter().take(40) {
+    let shown = std::env::var("NIGHTCRAWLER_PLACES").ok().and_then(|n| n.parse().ok()).unwrap_or(40);
+    for (&(activity, pc), &(entries, cycles)) in places.iter().take(shown) {
         let name = ACTIVITIES[activity as usize].1;
         let code = crate::lift::fetch(emu, pc, 4).map_or(String::new(), |code| format!("{code:08x}"));
         eprintln!("{:6.2}% {entries:>14} {:>10.1} {code:>10}  {name} at {}", share(cycles), cycles as f64 / entries as f64, emu.describe(pc));
