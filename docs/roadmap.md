@@ -47,6 +47,45 @@ Twice the speed in translated code would therefore gain a factor of 1.29 overall
 
 Done when the JSON parser reaches 37,500 cases per second on one thread and spends at least 75% of its time in translated code.
 
+**Outcome.** The parser now handles 43,270 cases per second, which meets the first condition. Translated code takes 45% of the time, so the step misses the second one by a wide margin. These changes produced the gain, roughly in the order of their effect:
+
+- **Coverage.** Each edge of a branch gets a fixed counter when the JIT translates its block, so the counters of one case share a few cache lines and a short scan finds them. Indirect jumps hash into the other half of the map, and translated code lists such an edge on its first visit without a branch. Finding the edges of a case used to take 12% of the time.
+- **Undefined bits.** A block that reads no affected register stays in translated code. The interpreter's share for this reason fell from 13% to 0.4%, and the checks in translated code cost another 1.5%.
+- **Heap calls.** Allocation functions run as helpers inside translated code instead of a full exit.
+- **Stack frames.** `Forget` leaves out the words that the block overwrites first, and 64-bit stores into fresh stack memory stay inline.
+- **Reset.** Blocks that most cases write stay dirty across resets, and a single lane copies them whole.
+- **Smaller items.** The engine, the memory manager and the heap use a cheaper hash. System calls encode their structures on the stack, which brought `fstat` from 6,000 to 1,900 cycles. The comparison solver stops at its limit. `orc.b` became packed operations.
+
+The profile of the final build:
+
+| Share | Activity |
+| --- | --- |
+| 45.4% | Translated code |
+| 18.5% | Helpers |
+| 8.8% | Corpus and coverage |
+| 7.7% | Reset |
+| 3.9% | Heap calls, besides their helper path |
+| 3.4% | System calls |
+| 12.3% | Everything else |
+
+The profile's own clock took 14% of that time. `--profile places` puts RISC-V vector instructions at about 15% and heap calls at about 9% with their helper path. A translation of the vector instructions needs room for 32 more registers, which the slot masks of the IL cannot describe yet ([il.md](il.md#helpers)).
+
+The other guests show a different pattern. Their string functions need no helpers, which take under 0.05% of the Lua script's time on each of them. Undefined bits cost them instead. While any register holds such bits, every block entry asks the engine whether the block reads them. With `--uninit word`, those questions take 27.6% of the Lua script's time on AArch64, 17.4% on 32-bit ARM and 15.5% on i386. A block could compare its own register mask with the mask of undefined registers inline and clear the registers it writes. This step leaves that open.
+
+Translated code itself now runs at about 610 million guest instructions per second, or 6.9 cycles of the 4.2 GHz time-stamp counter per instruction, up from 270 million. The loops of `bench/bench.c` reach about 2.5 billion by the same measure. 4,405 samples of the host's program counter over 200,000 cases split the time of translated code and its thunks this way:
+
+| Share | Part |
+| --- | --- |
+| 55% | Straight-line code |
+| 11% | Store paths out of line, almost all of them first stores into memory that holds no data yet |
+| 10% | The thunk that forgets new stack frames |
+| 7% | Block exits, which write registers back |
+| 7% | Lookups of indirect jumps and returns |
+| 7% | Entries into helpers |
+| 2% | Checks for undefined bits |
+
+Function calls drive two of these parts, the new frames and the returns through the lookup table, and add first stores into each frame. Graphs keep registers across blocks and absorb small callees, so step 3 attacks the block exits and part of the calls.
+
 ## 3. Graphs as a second tier
 
 Today's blocks stay for cold code. A hot block becomes a graph with branches, joins and loops, which keeps guest registers in host registers across blocks. [il.md](il.md#graphs) holds the design.
@@ -76,16 +115,20 @@ Each of these waits for a measurement:
 
 All numbers come from one thread of a Ryzen 7 5800X, which supports AVX2 but not AVX-512.
 
-| Measurement | `f038d0e` | Step 1 | Target |
-| --- | --- | --- | --- |
-| JSON parser, cases per second | 19,000 | 18,960 | 37,500 |
-| JSON parser, share of translated code | 44% | 43% | 75% |
-| `bench/bench.c`, instructions per second | 1.8 billion | 1.8 billion | 3.5 billion |
-| Lua script, seconds | 0.12 | 0.16 | |
-| Lua script, share of translation | | 59% | |
-| Translated code per guest instruction | 51 bytes | 50 bytes | |
+| Measurement | `f038d0e` | Step 1 | Step 2 | Target |
+| --- | --- | --- | --- | --- |
+| JSON parser, cases per second | 19,000 | 18,960 | 43,270 | 37,500 |
+| JSON parser, share of translated code | 44% | 43% | 45% | 75% |
+| `bench/bench.c`, instructions per second | 1.8 billion | 1.8 billion | 1.8 billion | 3.5 billion |
+| Lua script, seconds | 0.12 | 0.16 | 0.16 | |
+| Lua script, share of translation | | 59% | 58% | |
+| Translated code per guest instruction | 51 bytes | 50 bytes | 59 bytes | |
 
 The Lua script is `t.lua` from the test programs, run with `--uninit off` on Lua 5.4.7 for RISC-V. A build of `f038d0e` takes 0.16 seconds for it as well, so the 0.12 seconds of the plan came from another setup.
+
+The JSON figures from step 2 on are medians of seven runs pinned to one core. The seven single runs of the final build ranged from 39,360 to 45,060, so comparisons between two builds alternate their runs. `e5167c4`, the commit after step 1, reaches 19,756 cases per second this way. Seed 1 now builds a corpus of 296 entries and 1,341 edges instead of 308 and 1,366. Branch edges get their counters in the order in which code first runs, so a change to that order also changes the corpus. Over seeds 2 to 6, the old hash and the numbering both averaged 1,307 edges.
+
+`bench/bench.c` counts all guest instructions over the wall time of the run, translation included. The code per guest instruction grew with the code for undefined bits: with `--uninit off`, `bench/bench.c` stays at 49.9 bytes, as before.
 
 The same build of `f038d0e` fuzzes the JSON parser at 20,950 cases per second. Since commit `1ca608c`, the session covers 1,366 edges instead of 1,332 and runs longer inputs. It does more work per case, while its speed rose from 143 to 150 million instructions per second. With `--profile on`, the clock itself costs between 0.2% and 7% of the time, and the report says how much.
 

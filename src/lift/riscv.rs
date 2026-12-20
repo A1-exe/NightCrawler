@@ -171,6 +171,11 @@ impl Riscv {
             /* SEXT.B, SEXT.H */ (0x30, 1, 0x604) => return Some(b.sext(8, w, x)),
             (0x30, 1, 0x605) => return Some(b.sext(16, w, x)),
             /* Others of the same group */ (0x30, 1, _) => return None,
+            /* ORC.B: bytes that are not zero become all ones */ (_, 5, 0x287) => {
+                let zero = b.c(0);
+                let equal = b.alu(Code::PEq, 8, x, zero);
+                return Some(b.alu_c(Code::Xor, 64, equal, !0));
+            }
             /* REV8 */ (_, 5, 0x6B8) if w == 64 => return Some(b.un(Code::Bswap, 64, x)),
             (_, 5, 0x698) if w == 32 => return Some(b.un(Code::Bswap, 32, x)),
             _ => {}

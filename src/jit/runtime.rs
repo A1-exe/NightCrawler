@@ -224,15 +224,26 @@ extern "C" fn run_helper(emu: *mut Emulator, helper: *const Helper, remaining: u
     let emu = unsafe { &mut *emu };
     let _scope = profile::scope_at(Activity::Helper, emu.pc());
     emu.instret = emu.budget_end - remaining;
-    emu.define_before(helper);
-    let helper = unsafe { &*helper };
-    let (version, mode, before) = (emu.memory.code_version, emu.regs.get(MODE), emu.taint.live());
-    match emu.run_helper(helper) {
+    let (version, mode) = (emu.memory.code_version, emu.regs.get(MODE));
+    // Without undefined bits, the helper runs as it is
+    let result = if emu.taint.any() || emu.tainted_run.is_some() {
+        emu.define_before(helper);
+        let before = emu.taint.live();
+        let result = emu.run_helper(unsafe { &*helper });
+        if result.is_ok() && emu.taint.added_since(before) { return 2; }
+        result
+    } else {
+        let helper = unsafe { &*helper };
+        let result = (helper.run)(emu, helper.args);
+        if result.is_ok() && emu.taint.any() { return 2; }
+        result
+    };
+    match result {
         Err(exit) => {
             emu.failure = Some(exit);
             1
         }
-        Ok(()) if emu.taint.added_since(before) || (emu.memory.code_version, emu.regs.get(MODE)) != (version, mode) => 2,
+        Ok(()) if (emu.memory.code_version, emu.regs.get(MODE)) != (version, mode) => 2,
         Ok(()) => 0,
     }
 }

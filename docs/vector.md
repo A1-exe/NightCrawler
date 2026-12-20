@@ -90,6 +90,10 @@ With 64 MiB per guest, four lanes reserve 512 MiB for each worker thread, half o
 
 One dirty bitmap serves the whole group, and a reset restores a dirty block for all lanes. The group starts its cases together and resets once all of them finish. The measurements above include the idle time of lanes that finish early.
 
+### Coverage
+
+The edge counters of the lanes alternate like memory words. Each edge of a branch owns a counter that the translation fixes, in the upper half of the map, and indirect jumps hash into the lower half (see `src/coverage.rs`). A single lane appends each hashed edge to a list on its first visit, without a branch, because the borrow of the counter decides whether the list grows. That trick needs one list position per lane, so a group scans the whole map after the run instead. The vector engine needs a per-lane list before that scan shows up in its profile: on one lane, the scan took 12% of the time before numbered counters and the list replaced it.
+
 ## Control flow
 
 Each group keeps one program counter per lane and a set of active lanes. One kind of code serves any number of active lanes, from one to all of them.

@@ -52,7 +52,7 @@ Results that are no number differ as well. Each floating-point operation names a
 | --- | --- |
 | `Load` | Reads memory. Faults unless every byte allows reading |
 | `Store` | Writes memory. Faults unless every byte allows writing |
-| `Forget` | The stack pointer moved down, so the bytes below it lose their contents |
+| `Forget` | The stack pointer moved down, so the bytes below it lose their contents. `imm` leaves out the words at either end that the block overwrites before anything reads them |
 | `Helper` | Runs a Rust function on the registers and memory |
 | `Trap` | Stops with a fault if its operand is not zero |
 | `Require` | Reports a decision that depends on undefined bits |
@@ -75,7 +75,7 @@ A fault therefore finds the registers as they were before the instruction, and t
 | `Leave` | The same without coverage, for conditions inside an instruction. It may name a new decoder mode |
 | `Jump` | Continue at a constant address in a given mode |
 | `JumpTo` | Continue at a computed address |
-| `Exit` | Stop for a system call, a breakpoint or another reason |
+| `Exit` | Stop for a system call, a breakpoint or another reason. The JIT serves a call of an allocation function itself and goes on at the return address |
 
 A conditional ARM instruction that only computes registers needs no exit: the block selects between the old and the new values. Other conditional instructions leave the block when their condition fails.
 
@@ -83,9 +83,17 @@ A conditional ARM instruction that only computes registers needs no exit: the bl
 
 A helper is a Rust function for work that the language cannot express. Its declaration lists the slots it reads and writes, and the slots that form addresses. Engines write back the registers that it reads and forget those that it writes. Profiles show which helpers run often, and those deserve a translation into the language.
 
+A call costs about 23 nanoseconds even when the work itself takes none. In a loop of 20 million `orc.b` instructions, 8 nanoseconds of each call went to the call site and the saved host registers, 2.5 to decoding, and 13 to `run_helper` and the functions below it. `orc.b` has since become a packed comparison with zero, and the loop runs seven times as fast. `run_helper` also gained a short path for the case without undefined bits, which brought a loop of `frrm` from 21.5 to 18 nanoseconds per call.
+
+`src/heap.rs` serves `malloc`, `free` and the other allocation functions through helpers as well, so translated code handles them without a full exit.
+
+The vector instructions that glibc's string functions use still run as helpers on RISC-V. A translation needs room for the 32 vector registers, 64 more slots, while helper declarations, block summaries and the masks of undefined bits all hold the 128 existing slots in one `u128`.
+
 ## Undefined bits
 
-`src/il/taint.rs` gives every value a second value with its undefined bits. The rules stay exact for copies and bit manipulation, and turn pessimistic for multiplication and the like. The interpreter follows these bits, and the JIT runs only while no register holds any. A report appears once such a bit decides a branch, an address, an allocation size or a system call.
+`src/il/taint.rs` gives every value a second value with its undefined bits. The rules stay exact for copies and bit manipulation, and turn pessimistic for multiplication and the like. A report appears once such a bit decides a branch, an address, an allocation size or a system call.
+
+The interpreter follows these bits. Translated code keeps running while registers hold some, as long as it reads none of them. A host slot tells each block that undefined bits exist. The block then asks the engine whether it reads an affected register: if so, the interpreter runs it, and otherwise the block goes on and its writes count as defined.
 
 ## Graphs
 
