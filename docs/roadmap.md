@@ -1,5 +1,7 @@
 # Roadmap
 
+**Status:** Step 2, cheaper exits, is in progress. Next action: build glibc 2.43 for rv64gc into a sysroot and measure the JSON parser against it.
+
 NightCrawler runs programs for RISC-V, ARM, x86 and MIPS, each with 32 and 64 bits, on an interpreter and a scalar JIT. The work ahead makes it faster. Six steps lead there, in this order, and each one ends with numbers that a command can check.
 
 ## Finished
@@ -139,4 +141,60 @@ riscv64-linux-gnu-gcc -O2 bench/json.c -o /tmp/json
 nightcrawler fuzz --engine jit --jobs 1 --seed 1 --cases 40000 --corpus bench/json --profile on /tmp/json
 riscv64-linux-gnu-gcc -O2 -march=rv64gc bench/bench.c -o /tmp/bench
 nightcrawler run --profile on /tmp/bench
+```
+
+## Appendix: Original directive
+
+The user's plan, word for word. It holds the requirements, and the sections above form the working plan.
+
+```text
+Finish and commit the guest architecture you are working on (ARM32). Then follow this order.
+
+Reason: at f038d0e, fuzzing bench/json.c (RISC-V, -O2, --engine jit --jobs 1 --seed 1 --cases 40000 --corpus bench/json) spends only 44% of its time in translated code. The rest: interpreter after undefined bits 13%, system and heap calls 9%, helpers 8%, reset 6%, slow memory paths 5%, translation and tracing 3%, other 12%. Doubling the speed of translated code gains only 1.29x overall.
+
+1. CYCLE ACCOUNTING
+   - Count cycles for: translated code, helpers, slow memory paths, interpreter fallback (by reason), system calls, heap calls, reset, lifting, optimizing, register allocation, emission, mutation and corpus work.
+   - Print an "unaccounted" share. Make the counters optional and cheap.
+   - Starting point, against f038d0e (apply with -p1; it counts TSC cycles even where a name ends in _ns):
+     /tmp/claude-1000/-home-ava-NightCrawler/361ec85e-5547-46ca-8250-e10ebb9983c8/scratchpad/counters.diff
+
+2. CHEAPER EXITS (before any vector work)
+   - Undefined bits: 2% of the instructions cost 13% of the time. Keep such blocks in translated code where possible.
+   - Helpers: 78% of the calls in a 300-case sample run RISC-V vector instructions and 9% run orc.b, because Ubuntu's libc uses both. Translate the forms that glibc's string functions use. Check the other guests for the same pattern.
+   - Handle malloc, free and frequent system calls without a full exit.
+   - Move slow paths out of line. Translated code now takes 51 bytes per guest instruction.
+   - Find out why JSON's translated code runs at 270 million instructions/s while loops reach 1.9 billion/s.
+   Done when: JSON reaches 37,500 cases/s on one thread (19,000 at f038d0e) and at least 75% of the time goes to translated code.
+
+3. GRAPH IL AS A SECOND TIER
+   - Keep today's blocks for cold code. Build a graph once a block is hot. A 0.12 s Lua script spends 77 ms translating, so report translation time.
+   - Graphs hold branches, joins and loops. Blocks need not match a guest address, so repeat prefixes and instrumentation can use internal loops.
+   - A call ends the graph and its return site is an entry. Inline only small callees, under a fixed limit.
+   - Keep guest registers in host registers across blocks and loop back edges. Start with dominator-based propagation, then add block parameters at loop heads.
+   - Build spilling into the first version: spill the value whose next use is farthest away. Test values that live across a back edge.
+   - Give every exit a list of guest registers to write back. Test faults, system calls and helpers in the middle of a graph for stale registers.
+   - Keep optimizer passes small and repeat them until nothing changes. Use dense tables indexed by number, no hash maps. Validate graphs in debug builds only.
+   - Compare optimized and unoptimized graphs at every exit.
+   Done when: all tests and --engine verify pass, and bench/bench.c moves from 1.8 toward 3.5 billion instructions/s without slowing the Lua script.
+
+4. VECTOR ENGINE
+   - One engine for 1 to N active lanes: 4x64-bit, and 8x32-bit for 32-bit guests from the start.
+   - Run the waiting lanes with the lowest stack pointer, then the lowest address. Lanes with the same target join again.
+   - Save an idle lane's registers once and let plain code overwrite them. Mask only stores, memory checks and branches. Idle lanes must not set floating-point flags.
+   - Keep a lone lane in vector code. Add a switch to scalar code only if it gains at least 10%.
+   - Group identical helper, heap and system calls. Equal allocations must return equal addresses in all lanes.
+   - Fill one group with small mutations of one input. Use different inputs in different groups.
+   - Tests: the same input in every lane must never diverge, different inputs must match separate scalar runs, and a stress mode forces divergence.
+   Done when: JSON and Lua run at least 1.5x as many cases/s as the scalar JIT. Simulation predicts 1.7 to 2.1x on translated code with four lanes.
+
+5. MEMORY
+   - Keep flat memory as the fast path. Use a page table only behind a failed bounds check. Do not add a software TLB: flat access measured 18.6, an always-hitting TLB 12.7 and a five-level walk 9.4 billion instructions/s.
+   - For 32-bit guests, reserve 4 GiB per lane and drop the bounds check.
+   - Check permissions once when a dominating check already covers the access.
+
+6. LATER, each behind a measurement
+   - Comparison coverage by matching bytes, and register differences between lanes.
+   - Treating snapshot memory as constant until a write. Estimate the gain from recorded runs before building it.
+
+Update docs/vector.md, docs/il.md and docs/roadmap.md to match. Correct the gain for agreeing lanes from 3.8x to 2.7x, and the program estimates from 3.6/2.4/2.2 to 2.6/2.1/1.9. Report measured numbers after each step, including those that miss their target. Commit after each step.
 ```
