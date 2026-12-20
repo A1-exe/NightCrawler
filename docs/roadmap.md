@@ -85,7 +85,9 @@ All numbers come from one thread of a Ryzen 7 5800X, which supports AVX2 but not
 | Lua script, share of translation | | 59% | |
 | Translated code per guest instruction | 51 bytes | 50 bytes | |
 
-The Lua script is `t.lua` from the test programs, run with `--uninit off` on Lua 5.4.7 for RISC-V. Its time grew because it now runs under `run`, which loads more of the C library than before. With `--profile on`, the clock itself costs between 0.2% and 7% of the time, and the report says how much.
+The Lua script is `t.lua` from the test programs, run with `--uninit off` on Lua 5.4.7 for RISC-V. A build of `f038d0e` takes 0.16 seconds for it as well, so the 0.12 seconds of the plan came from another setup.
+
+The same build of `f038d0e` fuzzes the JSON parser at 20,950 cases per second. Since commit `1ca608c`, the session covers 1,366 edges instead of 1,332 and runs longer inputs. It does more work per case, while its speed rose from 143 to 150 million instructions per second. With `--profile on`, the clock itself costs between 0.2% and 7% of the time, and the report says how much.
 
 These commands produce them:
 
