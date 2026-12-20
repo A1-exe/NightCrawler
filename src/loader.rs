@@ -93,7 +93,7 @@ impl Emulator {
             return path.to_string();
         }
         let shadowed = format!("{}{}", self.sysroot, path);
-        let system = ["/lib/", "/lib64/", "/usr/lib/", "/usr/lib64/", "/etc/ld.so."];
+        let system = ["/lib", "/usr/lib", "/etc/ld.so."];
         if system.iter().any(|dir| path.starts_with(dir)) || std::path::Path::new(&shadowed).exists() {
             shadowed
         } else {

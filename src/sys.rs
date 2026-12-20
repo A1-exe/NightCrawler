@@ -56,8 +56,16 @@ impl From<Result<(), i64>> for Outcome {
 }
 
 pub fn handle_sys(emu: &mut Emulator) -> Result<(), EmuExit> {
-    let outcome = dispatch(emu)?;
-    match outcome {
+    let call = emu.strace.then(|| emu.describe_call());
+    let outcome = dispatch(emu);
+    if let Some(call) = call {
+        match &outcome {
+            Ok(Outcome::Value(val)) => eprintln!("{call} = {val:#x}"),
+            Ok(_) => eprintln!("{call}"),
+            Err(exit) => eprintln!("{call}: {exit:x?}"),
+        }
+    }
+    match outcome? {
         Outcome::Value(result) => {
             emu.set_syscall_result(result);
             emu.skip_syscall();
@@ -141,6 +149,21 @@ impl Emulator {
             };
         }
         (call, args)
+    }
+
+    // One line about the system call that the guest is about to make
+    fn describe_call(&self) -> String {
+        let (call, args) = self.system_call();
+        let name = match call {
+            Some(call) => format!("{call:?}"),
+            None => format!("syscall {}", self.regs.get(self.arch.abi().syscall_number)),
+        };
+        let args: Vec<String> = args.iter().map(|&arg| match self.read_string(arg) {
+            // Most strings among the arguments are paths
+            Ok(text) if text.len() > 1 && text.chars().all(|c| c.is_ascii_graphic()) => format!("{text:?}"),
+            _ => format!("{arg:#x}"),
+        }).collect();
+        format!("[{}] {name}({})", self.process.threads[self.process.current].tid, args.join(", "))
     }
 
     pub fn set_syscall_result(&mut self, val: i64) {
@@ -693,6 +716,8 @@ impl Emulator {
         loop {
             match self.memory.read::<u8>(VirtAddr((addr as usize).wrapping_add(bytes.len())))? {
                 0 => return Ok(String::from_utf8_lossy(&bytes).into_owned()),
+                // No path is longer
+                _ if bytes.len() > 1 << 16 => return Ok(String::new()),
                 b => bytes.push(b),
             }
         }

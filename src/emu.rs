@@ -160,6 +160,8 @@ pub struct Emulator {
     pub images: Vec<(std::ops::Range<usize>, usize, String)>,
     // Pass guest output to the host
     pub echo: bool,
+    // Print every system call to the host's standard error
+    pub strace: bool,
 
     // Address range of the stack
     pub stack: std::ops::Range<usize>,
@@ -217,6 +219,7 @@ impl Emulator {
             program: String::new(),
             images: Vec::new(),
             echo: true,
+            strace: false,
             stack: 0..0,
             brk: VirtAddr(0),
             brk_region: 0..0,
@@ -261,6 +264,7 @@ impl Emulator {
                 program: self.program.clone(),
                 images: self.images.clone(),
                 echo: self.echo,
+                strace: self.strace,
                 stack: self.stack.clone(),
                 brk: self.brk,
                 brk_region: self.brk_region.clone(),

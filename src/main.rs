@@ -49,6 +49,7 @@ Options:
   --engine <interpreter|jit|vector>
                               How to run guest code (default: jit for run,
                               vector for fuzz)
+  --strace <on|off>           Print every system call (default: off)
   --max-instrs <n>            Instruction limit per run or case (default:
                               unlimited for run; fuzz allows 50 times as many
                               as its slowest corpus entry needs)
@@ -70,6 +71,7 @@ pub struct Options {
     fuzz: bool,
     uninit: UninitMode,
     check_heap: bool,
+    strace: bool,
     sysroot: Option<String>,
     engine: Option<EngineKind>,
     memory: usize,
@@ -89,6 +91,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Options, String>
         fuzz: true,
         uninit: UninitMode::Word,
         check_heap: true,
+        strace: false,
         sysroot: None,
         engine: None,
         memory: 64,
@@ -100,6 +103,11 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Options, String>
         max_len: 4096,
         seed: None,
         command: Vec::new(),
+    };
+    let switch = |flag: &str, val: String| match val.as_str() {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err(format!("{flag} needs 'on' or 'off', got '{val}'")),
     };
     let number = |flag: &str, val: String| val.parse::<u64>().map_err(|_| format!("{flag} needs a number, got '{val}'"));
 
@@ -129,11 +137,8 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Options, String>
                 "strict" => UninitMode::Strict,
                 _ => return Err(format!("unknown uninit mode '{val}'")),
             },
-            "--heap" => opts.check_heap = match val.as_str() {
-                "on" => true,
-                "off" => false,
-                _ => return Err(format!("--heap needs 'on' or 'off', got '{val}'")),
-            },
+            "--heap" => opts.check_heap = switch(&arg, val)?,
+            "--strace" => opts.strace = switch(&arg, val)?,
             "--sysroot" => opts.sysroot = Some(val),
             "--engine" => opts.engine = Some(match val.as_str() {
                 "interpreter" => EngineKind::Interpreter,
@@ -168,9 +173,11 @@ fn main() {
     let load = || -> Result<Emulator, EmuExit> {
         let program = loader::inspect(&opts.command[0])?;
         let mut emu = Emulator::new(program.arch, program.end + opts.memory * 1024 * 1024, opts.uninit);
-        emu.sysroot = opts.sysroot.clone().or_else(|| program.arch.sysroots().into_iter().next()).unwrap_or_default();
+        let sysroot = opts.sysroot.clone().or_else(|| program.arch.sysroots().into_iter().next()).unwrap_or_default();
+        emu.sysroot = std::fs::canonicalize(&sysroot).map_or(sysroot, |dir| dir.to_string_lossy().into_owned());
         emu.echo = !opts.fuzz;
         emu.check_heap = opts.check_heap;
+        emu.strace = opts.strace;
         emu.engine = opts.engine.unwrap_or(if opts.fuzz { EngineKind::Interpreter } else { EngineKind::Interpreter });
         emu.load(&opts.command[0], &opts.command, &[], stdin)?;
         Ok(emu)
