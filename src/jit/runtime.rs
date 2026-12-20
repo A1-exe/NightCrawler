@@ -4,7 +4,7 @@
 use crate::arch::Arch;
 use crate::coverage::{Mode, MAP_SIZE};
 use crate::emu::Emulator;
-use crate::il::{self, fp, Helper, Op};
+use crate::il::{self, fp, Code, Helper, Op};
 use crate::jit::asm::*;
 use crate::mmu::{UninitMode, VirtAddr};
 use crate::profile::{self, Activity};
@@ -28,6 +28,9 @@ pub const BUDGET: usize = MXCSR + 9;
 pub const HOST_MXCSR: usize = MXCSR + 10;
 // Last address where every access stays inside of memory
 pub const LIMIT: usize = MXCSR + 11;
+// Not zero while registers hold undefined bits. Each block then asks Rust
+// whether it may run.
+pub const TAINTED: usize = MXCSR + 12;
 // Operands for thunks
 pub const ARGS: usize = MXCSR + 16;
 
@@ -84,6 +87,8 @@ pub struct Options {
     pub edges: bool,
     // Whether a lower stack pointer makes memory uninitialized
     pub forgets: bool,
+    // Whether blocks check for undefined bits in registers before they run
+    pub watch_taint: bool,
     pub uninit: UninitMode,
     // Whether decoder modes exist
     pub has_modes: bool,
@@ -114,6 +119,8 @@ pub struct Thunks {
     pub fix_int: usize,
     // Index in RCX, flags of the subtraction
     pub edge: usize,
+    // Block in RAX, remaining instructions in RDX. Returns a status in RAX.
+    pub taint: usize,
     // Continue at the program counter in its slot
     pub dispatch: usize,
     // Constants: permissions of ordinary data, and of data without a store
@@ -128,6 +135,7 @@ impl Options {
             size: emu.memory.len(),
             edges: emu.coverage.mode == Mode::Edges,
             forgets: emu.memory.uninit() != UninitMode::Off,
+            watch_taint: emu.memory.uninit() != UninitMode::Off && emu.regs.bank().lanes == 1,
             uninit: emu.memory.uninit(),
             has_modes: emu.arch.is_riscv() || emu.arch == Arch::Arm,
             shift: match emu.arch {
@@ -141,6 +149,45 @@ impl Options {
 }
 
 // ---- Functions that the thunks call ----
+
+// A block that runs although some registers hold undefined bits. None of them
+// feeds the generated code, which therefore computes defined values only.
+// Helpers still see the registers, so the slots that the block wrote before a
+// helper have to lose their undefined bits first.
+#[derive(Clone, Copy, Debug)]
+pub struct TaintedRun {
+    // Address of the block
+    pub block: usize,
+    // First operation whose writes still count as undefined
+    pub next: usize,
+    // Instruction count when the block started
+    pub start: u64,
+}
+
+impl Emulator {
+    // The block of the tainted run stopped at instruction count `now`: the
+    // slots that it wrote now hold defined values
+    pub fn finish_tainted(&mut self, now: u64) {
+        let Some(run) = self.tainted_run.take() else { return };
+        // SAFETY: the engine holds the block while its code runs
+        let block = unsafe { &*(run.block as *const crate::il::Block) };
+        self.define_written(block, run.next, now - run.start);
+    }
+
+    // Make the writes of the block before this helper count as defined
+    fn define_before(&mut self, helper: *const Helper) {
+        let Some(run) = self.tainted_run.as_mut() else { return };
+        // SAFETY: the engine holds the block while its code runs
+        let block = unsafe { &*(run.block as *const crate::il::Block) };
+        let Some(index) = block.helpers.iter().position(|h| std::ptr::eq(h, helper)) else { return };
+        let Some(at) = block.ops[run.next..].iter().position(|op| op.code == Code::Helper && op.imm == index as u64) else { return };
+        let (from, to) = (run.next, run.next + at);
+        run.next = to + 1;
+        for op in &block.ops[from..to] {
+            if op.code == Code::Set { self.taint.set(op.imm as usize, 0, 0); }
+        }
+    }
+}
 
 #[repr(C)]
 pub struct Pair {
@@ -175,20 +222,40 @@ extern "C" fn slow_forget(emu: *mut Emulator, start: u64, end: u64) {
 }
 
 // Returns 0 to go on, 1 after an error, and 2 if the block must stop behind the
-// instruction
+// instruction. Generated code may go on while undefined bits remain, as long as
+// the helper added none: the engine made sure that the block reads none of them.
 extern "C" fn run_helper(emu: *mut Emulator, helper: *const Helper, remaining: u64) -> u64 {
-    let (emu, helper) = unsafe { (&mut *emu, &*helper) };
+    let emu = unsafe { &mut *emu };
     let _scope = profile::scope_at(Activity::Helper, emu.pc());
     emu.instret = emu.budget_end - remaining;
-    let (version, mode) = (emu.memory.code_version, emu.regs.get(MODE));
+    emu.define_before(helper);
+    let helper = unsafe { &*helper };
+    let (version, mode, before) = (emu.memory.code_version, emu.regs.get(MODE), emu.taint.live());
     match emu.run_helper(helper) {
         Err(exit) => {
             emu.failure = Some(exit);
             1
         }
-        Ok(()) if emu.taint.any() || (emu.memory.code_version, emu.regs.get(MODE)) != (version, mode) => 2,
+        Ok(()) if emu.taint.added_since(before) || (emu.memory.code_version, emu.regs.get(MODE)) != (version, mode) => 2,
         Ok(()) => 0,
     }
+}
+
+// A block starts while registers hold undefined bits. Returns 1 if it reads
+// any of them, so that the interpreter has to run it, and 0 otherwise.
+extern "C" fn enter_tainted(emu: *mut Emulator, block: *const crate::il::Block, remaining: u64) -> u64 {
+    let emu = unsafe { &mut *emu };
+    let _scope = profile::scope(Activity::Tainted);
+    let start = emu.budget_end.wrapping_sub(remaining);
+    // The block before this one ran to its end
+    emu.finish_tainted(start);
+    if !emu.taint.any() {
+        emu.regs.set(TAINTED, 0);
+        return 0;
+    }
+    if emu.taint.overlaps(unsafe { &*block }.reads) { return 1; }
+    emu.tainted_run = Some(TaintedRun { block: block as usize, next: 0, start });
+    0
 }
 
 extern "C" fn evaluate(op: *const Op, a: u64, b: u64, c: u64) -> u64 {
@@ -366,7 +433,7 @@ impl Writer<'_> {
         let counter = if lanes == 1 { indexed(RBP, RCX, 1, COUNTS_OFFSET) } else { indexed(RDX, RCX, lanes as u8, 0) };
         if lanes > 1 { self.a.load(64, RDX, self.slot(COUNTS)); }
         self.a.jump_if(Cond::Below, first);
-        self.a.store_imm(8, counter, 1);
+        self.a.store_imm(8, counter, crate::coverage::SATURATED as i32);
         self.a.ret();
         self.a.bind(first);
         let known = self.a.label();
@@ -458,6 +525,17 @@ pub fn write_thunks(opts: &mut Options, origin: usize) -> Vec<u8> {
     w.a.load(64, RDI, w.slot(EMU));
     w.a.mov(RSI, RAX);
     w.call(run_helper as *const () as usize);
+    w.restore();
+    w.a.ldmxcsr(w.slot(MXCSR));
+    w.a.ret();
+
+    t.taint = start(&mut w);
+    w.save();
+    w.a.stmxcsr(w.slot(MXCSR));
+    w.a.ldmxcsr(w.slot(HOST_MXCSR));
+    w.a.load(64, RDI, w.slot(EMU));
+    w.a.mov(RSI, RAX);
+    w.call(enter_tainted as *const () as usize);
     w.restore();
     w.a.ldmxcsr(w.slot(MXCSR));
     w.a.ret();

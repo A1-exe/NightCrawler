@@ -4,6 +4,7 @@ pub mod coverage;
 pub mod emu;
 pub mod files;
 pub mod fuzz;
+pub mod hash;
 pub mod heap;
 pub mod host;
 pub mod il;

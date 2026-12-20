@@ -198,18 +198,21 @@ pub fn fuzz(mut base: Emulator, opts: &Options) {
             profile::begin();
             Worker::new(&session, seed ^ (id as u64).wrapping_mul(EDGE_FACTOR)).work();
             profile::collect();
+            Instant::now()
         })
     }).collect();
 
-    loop {
-        let finished = threads.iter().all(|t| t.is_finished());
+    while !threads.iter().all(|t| t.is_finished()) {
         session.print_stats(start.elapsed().as_secs_f64());
-        if finished { break; }
         for _ in 0..10 {
             if threads.iter().all(|t| t.is_finished()) { break; }
             std::thread::sleep(Duration::from_millis(100));
         }
     }
+    // The last line counts up to the end of the last worker, not to the next
+    // look at the clock, so short sessions measure their speed exactly
+    let end = threads.into_iter().filter_map(|t| t.join().ok()).max().unwrap_or_else(Instant::now);
+    session.print_stats((end - start).as_secs_f64());
     profile::report(&session.base);
 }
 

@@ -33,6 +33,11 @@ impl Emulator {
             while other.is_ok() && twin.instret < self.instret {
                 let limit = self.instret - twin.instret;
                 other = twin.translation().and_then(|block| twin.interpret(&block, limit));
+                // Generated code serves allocation functions without an exit
+                if other == Err(EmuExit::HeapCall) {
+                    let call = twin.heap_calls[&(twin.pc() as usize)];
+                    other = twin.heap_call(call).map(|()| twin.instret += 1);
+                }
             }
             // An exit leaves the instruction unfinished, so it needs one more step
             if result.is_err() && other.is_ok() { other = twin.translation().and_then(|block| twin.interpret(&block, 1)); }

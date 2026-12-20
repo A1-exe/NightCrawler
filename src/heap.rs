@@ -11,9 +11,12 @@ use elf::{endian::AnyEndian, ElfBytes};
 
 use crate::emu::{EmuExit, Emulator};
 use crate::files::{EINVAL, ENOMEM};
+use crate::il::Helper;
 use crate::mmu::{mix, Perm, PermBit, VirtAddr, PAGE_SIZE};
+use crate::profile::{self, Activity};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub enum HeapCall {
     Malloc,
     Calloc,
@@ -26,6 +29,33 @@ pub enum HeapCall {
     Valloc,
     Pvalloc,
     UsableSize,
+}
+
+const CALLS: [HeapCall; 9] = [
+    HeapCall::Malloc, HeapCall::Calloc, HeapCall::Realloc, HeapCall::Free, HeapCall::Memalign,
+    HeapCall::PosixMemalign, HeapCall::Valloc, HeapCall::Pvalloc, HeapCall::UsableSize,
+];
+
+impl HeapCall {
+    pub fn from(number: u64) -> Self { CALLS[number as usize] }
+}
+
+// Generated code serves an allocation function through a helper, without a
+// return to the engine. The call reads and writes registers that generated code
+// has already stored, and it sets the program counter itself.
+pub static HEAP_HELPERS: [Helper; 9] = {
+    let mut helpers = [const { Helper { run: serve, args: [0; 3], reads: 0, writes: 0, addresses: 0, exact: true } }; 9];
+    let mut i = 0;
+    while i < 9 {
+        helpers[i].args[0] = i as u64;
+        i += 1;
+    }
+    helpers
+};
+
+fn serve(emu: &mut Emulator, args: [u64; 3]) -> Result<(), EmuExit> {
+    let _scope = profile::scope_at(Activity::HeapCall, emu.pc());
+    emu.heap_call(HeapCall::from(args[0]))
 }
 
 fn by_name(name: &str) -> Option<HeapCall> {

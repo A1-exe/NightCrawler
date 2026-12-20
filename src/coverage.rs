@@ -30,9 +30,11 @@ pub enum Mode {
 pub struct Coverage {
     pub mode: Mode,
     // One byte per edge: 0 for an edge that never ran, otherwise 256 minus the
-    // number of times, up to 255. Generated code then counts with a single
-    // subtraction, whose flags report both the first time and the limit. The
-    // bytes of a group's lanes interleave.
+    // number of times. Generated code then counts with a single subtraction,
+    // whose flags report both the first time and the limit. Past 255 the count
+    // drops back to 128, which stays in the same bucket and costs the hot edge of
+    // a loop one call per 128 rounds instead of one per round. The bytes of a
+    // group's lanes interleave.
     pub counts: *mut u8,
     // Edges that any lane counted, so that a reset need not scan the whole map
     touched: *mut Touched,
@@ -55,6 +57,10 @@ pub const EDGE_FACTOR: u64 = 0x9E37_79B9_7F4A_7C15;
 pub fn edge_index(from: u64, to: u64) -> usize {
     ((from.rotate_left(32) ^ to).wrapping_mul(EDGE_FACTOR) >> 48) as usize
 }
+
+// Counter of an edge whose count went past 255: 128 times, the lowest count of
+// the top bucket
+pub const SATURATED: u8 = 128;
 
 // Group counts, so that a loop with 40 rounds looks like one with 41
 fn bucket(count: u8) -> u8 {
@@ -136,7 +142,7 @@ impl Coverage {
             touched.len += 1;
         }
         *self.counter(index) = match before {
-            1 => 1,
+            1 => SATURATED,
             _ => before.wrapping_sub(1),
         };
     }

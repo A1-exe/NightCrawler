@@ -30,7 +30,8 @@ activities! {
     Evaluate "operations in Rust",
     SlowLoad "slow loads",
     SlowStore "slow stores",
-    Forget "stack frames going away",
+    Forget "new stack frames",
+    Tainted "undefined bits in translated code",
     Undefined "interpreter: undefined bits",
     Trace "interpreter: tracing",
     Retry "interpreter: access that failed",
@@ -75,6 +76,22 @@ struct Clock {
     places: RefCell<Option<HashMap<(Activity, u64), (u64, u64)>>>,
 }
 
+// Translated code, for the samples of the program counter
+struct Code {
+    start: u64,
+    // Start of the code that runs rarely, and end of the whole
+    cold: u64,
+    end: u64,
+    // Host offsets where guest instructions begin
+    marks: Vec<(u32, u64)>,
+    name: &'static str,
+}
+
+const SAMPLES: usize = 1 << 20;
+static SAMPLE: [std::sync::atomic::AtomicU64; SAMPLES] = [const { std::sync::atomic::AtomicU64::new(0) }; SAMPLES];
+static TAKEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static CODE: Mutex<Vec<Code>> = Mutex::new(Vec::new());
+
 // 0 without a profile, 1 for the summary, 2 to record places as well
 static LEVEL: AtomicU8 = AtomicU8::new(0);
 static TOTALS: Mutex<Option<Totals>> = Mutex::new(None);
@@ -103,7 +120,121 @@ impl Clock {
     }
 }
 
-pub fn enable(places: bool) { LEVEL.store(1 + places as u8, Relaxed); }
+pub fn enable(places: bool) {
+    LEVEL.store(1 + places as u8, Relaxed);
+    if places { start_sampling(); }
+}
+
+pub fn sampling() -> bool { LEVEL.load(Relaxed) > 1 }
+
+// Remember where translated code lies. `marks` holds the host offsets where the
+// guest instructions start.
+pub fn code(start: u64, cold: usize, end: usize, marks: Vec<(u32, u64)>, name: &'static str) {
+    CODE.lock().unwrap().push(Code { start, cold: start + cold as u64, end: start + end as u64, marks, name });
+}
+
+// Marks of translated code name the kind of a rare path with these numbers
+const RARE: u64 = 1 << 63;
+static RARE_KINDS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+
+pub fn rare_kind(kind: &'static str) -> u64 {
+    let mut kinds = RARE_KINDS.lock().unwrap();
+    RARE | kinds.iter().position(|&k| k == kind).unwrap_or_else(|| {
+        kinds.push(kind);
+        kinds.len() - 1
+    }) as u64
+}
+
+// Every 100 microseconds of processor time, the kernel interrupts a thread, and
+// the handler notes where it was
+fn start_sampling() {
+    #[repr(C)]
+    struct SigAction { handler: usize, flags: u64, restorer: usize, mask: u64 }
+    #[repr(C)]
+    struct Timer { interval: [i64; 2], value: [i64; 2] }
+    extern "C" {
+        fn sigaction(signal: i32, action: *const SigAction, old: *mut SigAction) -> i32;
+        fn setitimer(which: i32, new: *const Timer, old: *mut Timer) -> i32;
+    }
+    extern "C" fn on_sample(_: i32, _: *mut u8, context: *mut u8) {
+        // The program counter in the ucontext_t of x86-64 Linux
+        let pc = unsafe { (context.add(168) as *const u64).read() };
+        // The activity rides in the top byte. The clock has a constant
+        // initializer, so reading it here never allocates.
+        let activity = CLOCK.with(|clock| clock.current.get()) as u64;
+        let at = TAKEN.fetch_add(1, Relaxed);
+        if at < SAMPLES { SAMPLE[at].store(pc | activity << 56, Relaxed); }
+    }
+    const SIGPROF: i32 = 27;
+    const SA_SIGINFO: u64 = 4;
+    const SA_RESTART: u64 = 0x1000_0000;
+    const ITIMER_PROF: i32 = 2;
+    let action = SigAction { handler: on_sample as *const () as usize, flags: SA_SIGINFO | SA_RESTART, restorer: 0, mask: 0 };
+    let timer = Timer { interval: [0, 100], value: [0, 100] };
+    unsafe {
+        sigaction(SIGPROF, &action, std::ptr::null_mut());
+        setitimer(ITIMER_PROF, &timer, std::ptr::null_mut());
+    }
+}
+
+// Load address of the executable, from the first mapping of its file
+fn executable_base() -> u64 {
+    let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+    let path = std::env::current_exe().ok().and_then(|p| p.to_str().map(String::from)).unwrap_or_default();
+    maps.lines().find(|line| line.ends_with(&path))
+        .and_then(|line| u64::from_str_radix(line.split('-').next()?, 16).ok())
+        .unwrap_or(0)
+}
+
+// Where the samples of the program counter fell
+fn report_samples(emu: &Emulator) {
+    let taken = TAKEN.load(Relaxed).min(SAMPLES);
+    if taken == 0 { return; }
+    let code = CODE.lock().unwrap();
+    let mut order: Vec<usize> = (0..code.len()).collect();
+    order.sort_by_key(|&i| code[i].start);
+    let (mut host, mut kinds, mut places) = (0, HashMap::<&str, u64>::new(), HashMap::<(u64, bool), u64>::new());
+    let mut rust = HashMap::<(u8, u64), u64>::new();
+    let base = executable_base();
+    for sample in &SAMPLE[..taken] {
+        let (pc, activity) = (sample.load(Relaxed) & ((1 << 56) - 1), (sample.load(Relaxed) >> 56) as u8);
+        // The latest code at an address wins, because the area gets reused
+        let found = order.partition_point(|&i| code[i].start <= pc);
+        let Some(code) = order[..found].iter().rev().map(|&i| &code[i]).take(64).filter(|c| pc < c.end).max_by_key(|c| c.start) else {
+            host += 1;
+            *rust.entry((activity, pc.wrapping_sub(base))).or_default() += 1;
+            continue;
+        };
+        *kinds.entry(code.name).or_default() += 1;
+        if code.marks.is_empty() { continue; }
+        let offset = (pc - code.start) as u32;
+        let mark = code.marks.partition_point(|&(at, _)| at <= offset).max(1) - 1;
+        *places.entry((code.marks[mark].1, pc >= code.cold)).or_default() += 1;
+    }
+    let share = |n: u64| n as f64 * 100.0 / taken as f64;
+    eprintln!("\n{taken} samples of the host's program counter: {:.1}% in Rust code", share(host));
+    for (name, count) in kinds { eprintln!("{:6.2}%  {name}", share(count)); }
+    // Offsets into the executable, for a later look with its symbol table
+    if let Some(path) = std::env::var_os("NIGHTCRAWLER_SAMPLES") {
+        let text: String = rust.iter().map(|(&(activity, offset), count)| {
+            format!("{count} {offset:x} {}\n", ACTIVITIES[activity as usize].1)
+        }).collect();
+        let _ = std::fs::write(path, text);
+    }
+    let mut places: Vec<_> = places.into_iter().collect();
+    places.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
+    let rare: u64 = places.iter().filter(|&&((_, cold), _)| cold).map(|(_, count)| count).sum();
+    eprintln!("{:6.2}%  of them on rare paths of translated code", share(rare));
+    let kinds = RARE_KINDS.lock().unwrap();
+    for &((pc, _), count) in places.iter().filter(|((pc, _), _)| pc & RARE != 0) {
+        eprintln!("{:6.2}%    rare path: {}", share(count), kinds[(pc & !RARE) as usize]);
+    }
+    let places: Vec<_> = places.into_iter().filter(|((pc, _), _)| pc & RARE == 0).collect();
+    for ((pc, cold), count) in places.into_iter().take(40) {
+        let code = crate::lift::fetch(emu, pc, 4).map_or(String::new(), |code| format!("{code:08x}"));
+        eprintln!("{:6.2}% {code:>10}  {}{}", share(count), emu.describe(pc), if cold { ", rare path" } else { "" });
+    }
+}
 
 #[inline(always)]
 pub fn enabled() -> bool { LEVEL.load(Relaxed) != 0 }
@@ -227,6 +358,7 @@ pub fn report(emu: &Emulator) {
     let scopes: u64 = totals.entries.iter().sum();
     eprintln!("The clock itself took about {:.1}% of the time", scopes as f64 * price() * 100.0 / all);
 
+    report_samples(emu);
     let mut places: Vec<_> = totals.places.iter().collect();
     places.sort_by_key(|(_, (_, cycles))| std::cmp::Reverse(*cycles));
     for (&(activity, pc), &(entries, cycles)) in places.iter().take(40) {

@@ -11,11 +11,11 @@ pub mod runtime;
 pub mod scalar;
 pub mod verify;
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::coverage::Mode;
 use crate::emu::{EmuExit, Emulator};
+use crate::hash::FastMap;
 use crate::host::CodePages;
 use crate::il::{Block, Code, Stop};
 use crate::jit::runtime::*;
@@ -41,14 +41,14 @@ struct Entry {
 // Translations of one version of the code. Modes that only a helper can change get
 // a cache of their own as well.
 struct Cache {
-    entries: HashMap<(u64, u64), Entry>,
+    entries: FastMap<(u64, u64), Entry>,
     // Pairs of key and address for indirect jumps
     table: Box<[[u64; 2]]>,
 }
 
 impl Cache {
     fn new() -> Self {
-        Self { entries: HashMap::new(), table: vec![[!0, 0]; TABLE_SIZE].into_boxed_slice() }
+        Self { entries: FastMap::default(), table: vec![[!0, 0]; TABLE_SIZE].into_boxed_slice() }
     }
 }
 
@@ -58,7 +58,7 @@ pub struct Engine {
     used: usize,
     // End of the thunks, where the blocks start
     start: usize,
-    caches: HashMap<(u64, u64), Cache>,
+    caches: FastMap<(u64, u64), Cache>,
     links: Vec<Link>,
     // Number of times that the code area overflowed
     generation: u64,
@@ -78,8 +78,23 @@ impl Engine {
         let mut opts = Options::new(emu);
         let pages = CodePages::new(CODE_SIZE);
         let thunks = write_thunks(&mut opts, 0);
-        let mut engine = Self { opts, pages, used: 0, start: 0, caches: HashMap::new(), links: Vec::new(), generation: 0, single: false, last: None };
+        let mut engine = Self { opts, pages, used: 0, start: 0, caches: FastMap::default(), links: Vec::new(), generation: 0, single: false, last: None };
         engine.append(&thunks);
+        if profile::sampling() {
+            let t = &engine.opts.thunks;
+            let mut starts = vec![
+                (t.enter, "thunk: enter"), (t.exit, "thunk: exit"), (t.load[0], "thunk: slow load"), (t.store[0], "thunk: slow store"),
+                (t.forget, "thunk: forget"), (t.helper, "thunk: helper"), (t.call, "thunk: call"), (t.eval, "thunk: evaluate"),
+                (t.fix_nan, "thunk: NaN"), (t.fix_int, "thunk: integer"), (t.edge, "thunk: edge"), (t.dispatch, "thunk: dispatch"),
+                (t.taint, "thunk: undefined bits"),
+                (thunks.len(), ""),
+            ];
+            starts.sort();
+            for pair in starts.windows(2) {
+                let ((start, name), (end, _)) = (pair[0], pair[1]);
+                profile::code(engine.pages.exec as u64 + start as u64, end - start, end - start, Vec::new(), name);
+            }
+        }
         engine.start = engine.used;
         engine
     }
@@ -122,9 +137,11 @@ impl Engine {
         if let Some(mut unit) = scalar::compile(&block, &self.opts, self.used, self.links.len()) {
             let _scope = profile::scope(Activity::Install);
             profile::amount(Amount::Bytes, unit.code.len() as u64);
+            let marks = std::mem::take(&mut unit.marks);
             let at = self.append(&unit.code);
             entry.code = self.pages.exec as u64 + at as u64;
             entry.body = unit.body as u64;
+            if profile::sampling() { profile::code(entry.code, unit.cold, unit.code.len(), marks, "translated code"); }
             self.links.append(&mut unit.links);
         }
         self.caches.entry(version).or_insert_with(Cache::new).entries.insert(key, entry.clone());
@@ -161,13 +178,19 @@ impl Engine {
                     self.patch(at, (entry.code - self.pages.exec as u64) as usize);
                 }
             }
+            // Undefined bits in registers that the block reads leave it to the
+            // interpreter. Helpers follow undefined bits themselves, and the
+            // blocks behind this one check for them on their own. Without those
+            // checks, generated code returns after one block.
             let tainted = emu().taint.any();
             let block = &entry.block;
-            let single = (tainted || self.single) && left >= block.insns as u64;
-            if tainted && (emu().taint.overlaps(block.reads) || !block.helpers.is_empty() || !single) {
+            let watched = self.opts.watch_taint;
+            let single = (self.single || tainted && !watched) && left >= block.insns as u64;
+            if tainted && (emu().taint.overlaps(block.reads) || !watched && !single) {
                 emu().interpret_as(Activity::Undefined, block, left)?;
                 continue;
             }
+            emu().regs.set(TAINTED, tainted as u64);
             emu().regs.set(TABLE, table);
             let source = emu().jump_source;
             emu().regs.set(JUMP_SOURCE, source);
@@ -179,6 +202,9 @@ impl Engine {
                 false => (entry.code, left as i64),
             };
             let base = emu().instret;
+            if tainted && !watched {
+                emu().tainted_run = Some(TaintedRun { block: Arc::as_ptr(block) as usize, next: 0, start: base });
+            }
             // Helpers derive the instruction count from this. A single block skips
             // the subtraction of its own length.
             let skipped = if single { block.insns as u64 } else { 0 };
@@ -192,12 +218,11 @@ impl Engine {
             emu.jump_source = emu.regs.get(JUMP_SOURCE);
             if single {
                 // The check that the code skipped would have subtracted these
-                let ran = spent.wrapping_add(block.insns as u64);
-                emu.instret = base + ran;
-                if tainted { emu.define_written(block, ran); }
+                emu.instret = base + spent.wrapping_add(block.insns as u64);
             } else {
                 emu.instret = base + spent;
             }
+            emu.finish_tainted(emu.instret);
             profile::instructions(Activity::Translated, emu.instret - base);
 
             match Reason::from(first) {
@@ -232,15 +257,16 @@ impl Engine {
 
 impl Emulator {
     // After the first `count` instructions of a block: the slots that they wrote
-    // now hold defined values
-    fn define_written(&mut self, block: &Block, count: u64) {
+    // from operation `from` on now hold defined values. Helpers took care of the
+    // writes before that.
+    pub fn define_written(&mut self, block: &Block, from: usize, count: u64) {
         if !self.taint.overlaps(block.writes) { return; }
         let mut started = 0;
-        for op in &block.ops {
+        for (at, op) in block.ops.iter().enumerate() {
             match op.code {
                 Code::Insn if started == count => return,
                 Code::Insn => started += 1,
-                Code::Set => self.taint.set(op.imm as usize, 0, 0),
+                Code::Set if at >= from => self.taint.set(op.imm as usize, 0, 0),
                 _ => {}
             }
         }

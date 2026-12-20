@@ -158,6 +158,14 @@ impl Taint {
         self.live != 0 || self.live_v != 0
     }
 
+    // The slots and vector registers that hold undefined bits
+    pub fn live(&self) -> (u128, u32) { (self.live, self.live_v) }
+
+    // Whether a slot or vector register gained undefined bits since `live`
+    pub fn added_since(&self, (live, live_v): (u128, u32)) -> bool {
+        self.live & !live != 0 || self.live_v & !live_v != 0
+    }
+
     pub fn reset(&mut self, other: &Self) {
         if self.any() || other.any() { self.clone_from(other); }
     }

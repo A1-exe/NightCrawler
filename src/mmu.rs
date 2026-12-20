@@ -1,8 +1,8 @@
 use nightcrawler::Prim;
-use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
+use crate::hash::FastMap;
 use crate::host::Pages;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -168,10 +168,12 @@ pub struct Mmu {
     store: Arc<Storage>,
     pub lane: usize,
 
-    // Blocks that this lane changed since the fork or the last reset, and one bit
-    // for each block that tells whether the list holds it
+    // Blocks that this lane changed since the fork or the last cleaning reset,
+    // and one bit for each block that tells whether the list holds it
     dirty: Vec<u32>,
     dirty_map: Vec<u64>,
+    // Resets since the fork
+    resets: u32,
     // Blocks that were already in use at the fork
     inherited: Arc<Vec<u32>>,
 
@@ -181,7 +183,7 @@ pub struct Mmu {
     pub alloc_end: usize,
 
     // Active allocations
-    allocations: HashMap<VirtAddr, usize>,
+    allocations: FastMap<VirtAddr, usize>,
 
     // Address and size of regions that the guest unmapped
     unmapped: Vec<(usize, usize)>,
@@ -203,7 +205,7 @@ pub struct Mmu {
 
     // State of partly defined words, by address / UNINIT_WORD. An entry counts
     // only for bytes that carry PermBit::Shadowed.
-    shadows: HashMap<usize, Shadow>,
+    shadows: FastMap<usize, Shadow>,
     shadows_changed: bool,
 
     // Policy for uninitialized memory
@@ -242,17 +244,18 @@ impl Mmu {
             lane:        0,
             dirty:       Vec::new(),
             dirty_map:   vec![0; Self::map_len(size)],
+            resets:      0,
             inherited:   Arc::new(Vec::new()),
             alloc_base:  VirtAddr(0x10000),
             alloc_end:   size,
-            allocations: HashMap::new(),
+            allocations: FastMap::default(),
             unmapped:    Vec::new(),
             allocation_log: Vec::new(),
             arena:       0..0,
             heap_gap:    0x10,
             quarantine:  Vec::new(),
             reused:      false,
-            shadows:     HashMap::new(),
+            shadows:     FastMap::default(),
             shadows_changed: false,
             code:        Vec::new(),
             code_version: 0,
@@ -281,6 +284,7 @@ impl Mmu {
                 lane,
                 dirty: Vec::new(),
                 dirty_map: vec![0; Self::map_len(self.len())],
+                resets: 0,
                 inherited: blocks.clone(),
                 alloc_base: self.alloc_base,
                 alloc_end: self.alloc_end,
@@ -298,38 +302,48 @@ impl Mmu {
                 code_version: self.code_version,
             };
             // Untouched blocks hold zeros on both sides
-            for &block in blocks.iter() { fork.copy_block(self, block as usize); }
+            for &block in blocks.iter() { fork.copy_block(self, block as usize, true); }
             fork
         }).collect()
     }
 
     // Copy the contents and permissions of one block from another address space.
-    // The block then counts as clean.
+    // A clean block notes the next write to it.
     #[inline(always)]
-    fn copy_block(&mut self, other: &Mmu, block: usize) {
+    fn copy_block(&mut self, other: &Mmu, block: usize, clean: bool) {
         let start = block * DIRTY_BLOCK_SIZE;
         let (into, from) = (self.layout(), other.layout());
         let word = |base: *mut u8, lanes: usize, i: usize| unsafe { (base.add(start * lanes) as *mut u64).add(i * lanes) };
         let writable = u64::from_ne_bytes([PermBit::Write as u8; 8]);
+        let keep = u64::from_ne_bytes([!(PermBit::Clean as u8); 8]);
         const SHIFT: u32 = (PermBit::Clean as u8 / PermBit::Write as u8).trailing_zeros();
         for i in 0..DIRTY_BLOCK_SIZE / WORD {
             unsafe {
                 *word(into.contents, into.lanes, i) = *word(from.contents, from.lanes, i);
-                let perms = *word(from.permissions, from.lanes, i);
-                *word(into.permissions, into.lanes, i) = perms | (perms & writable) << SHIFT;
+                let perms = *word(from.permissions, from.lanes, i) & keep;
+                *word(into.permissions, into.lanes, i) = if clean { perms | (perms & writable) << SHIFT } else { perms };
             }
         }
     }
 
-    // Reset the address space to the state of another address space
+    // Reset the address space to the state of another address space.
+    //
+    // Most cases write the same blocks: stack frames, the heap's first
+    // allocations, the globals of the parser. A reset therefore keeps the blocks
+    // in the list and dirty, so that the next case writes them without a detour
+    // through Rust. Every RELEARN resets, all blocks become clean again, which
+    // drops the ones that cases no longer write.
     pub fn reset(&mut self, other: &Mmu) {
+        const RELEARN: u32 = 64;
+        self.resets = self.resets.wrapping_add(1);
+        let clean = self.resets % RELEARN == 0;
         let dirty = std::mem::take(&mut self.dirty);
         for &block in &dirty {
-            self.copy_block(other, block as usize);
-            self.dirty_map[block as usize / 64] = 0;
+            self.copy_block(other, block as usize, clean);
+            if clean { self.dirty_map[block as usize / 64] = 0; }
         }
         self.dirty = dirty;
-        self.dirty.clear();
+        if clean { self.dirty.clear(); }
 
         // Restore allocation base
         self.alloc_base = other.alloc_base;
@@ -1140,10 +1154,21 @@ mod tests {
         assert!(state(&fork) == state(&base));
         assert_eq!(fork.alloc_base, base.alloc_base);
         assert_eq!(fork.allocations, base.allocations);
+        // The blocks stay listed for the next case
+        let listed = fork.dirty.len();
+        assert!(listed > 0);
+
+        // A write to a listed block adds nothing, and the reset still undoes it
+        fork.write(kept, 7u8).unwrap();
+        assert_eq!(fork.dirty.len(), listed);
+        fork.reset(&base);
+        assert!(state(&fork) == state(&base));
+
+        // A cleaning reset empties the list, and the first write counts again
+        while fork.resets % 64 != 63 { fork.reset(&base); }
+        fork.reset(&base);
         assert!(fork.dirty.is_empty());
         assert!(fork.dirty_map.iter().all(|&word| word == 0));
-
-        // The first write to a block after the reset counts again
         fork.write(kept, 7u8).unwrap();
         assert_eq!(fork.dirty.len(), 1);
         fork.reset(&base);

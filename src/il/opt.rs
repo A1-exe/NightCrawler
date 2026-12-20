@@ -208,6 +208,36 @@ mod tests {
         assert_eq!((b.get(1), b.get(2)), (x, sum));
     }
 
+    // A frame of 48 bytes whose top three words receive saved registers, and
+    // whose lowest word a store fills after a load
+    #[test]
+    fn a_new_frame_keeps_the_words_that_the_block_overwrites_first() {
+        let mut b = Builder::new(64);
+        b.begin(0);
+        let old = b.get(2);
+        let new = b.add_c(64, old, (-48i64) as u64);
+        b.push(Code::Forget, 64, new, old, 0, 0);
+        b.set(2, new);
+        for (at, offset) in [(4, 40), (8, 32), (12, 24)] {
+            b.begin(at);
+            let sp = b.get(2);
+            let addr = b.add_c(64, sp, offset);
+            let val = b.get(8 + offset as usize / 8);
+            b.store(64, addr, val);
+        }
+        b.begin(16);
+        let sp = b.get(2);
+        let loaded = b.load(64, sp);
+        b.set(10, loaded);
+        b.begin(20);
+        let val = b.get(1);
+        b.store(64, sp, val);
+        b.jump(24, 0);
+        let block = b.finish(0, 0);
+        let forget = block.ops.iter().find(|op| op.code == Code::Forget).unwrap();
+        assert_eq!((forget.imm & 0xFFFF_FFFF, forget.imm >> 32), (0, 24));
+    }
+
     #[test]
     fn comparisons_merge_with_their_branch() {
         let mut b = Builder::new(64);

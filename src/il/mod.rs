@@ -86,7 +86,9 @@ pub enum Code {
     Set,
     // Write the low `w` bits of `b` to the address `a`
     Store,
-    // The stack pointer moves from `b` down to `a`
+    // The stack pointer moves from `b` down to `a`. The bytes in between hold
+    // leftovers, except for the low 32 bits of `imm` at the start and the high
+    // 32 bits at the end, which the block overwrites before anything reads them.
     Forget,
     // Run helper number `imm` of this block
     Helper,
@@ -206,6 +208,52 @@ pub struct Helper {
     pub addresses: u128,
     // The function follows undefined bits itself
     pub exact: bool,
+}
+
+// A new stack frame mostly starts with stores of the registers that the
+// function saves. Words that the block overwrites before anything could read
+// them need no detour through "uninitialized" first. The search ends at the
+// first operation that reads memory or may leave the block early, and it trusts
+// the stack pointer to be aligned to 8 bytes.
+fn trim_forgets(ops: &mut [Op]) {
+    // A value as a base value plus a constant
+    let split = |ops: &[Op], val: Val| -> (Val, i64) {
+        let op = &ops[val as usize];
+        match op.code {
+            Code::Add if ops[op.b as usize].code == Code::Const => {
+                let shift = 64 - op.w as u32;
+                (op.a, ((ops[op.b as usize].imm << shift) as i64) >> shift)
+            }
+            _ => (val, 0),
+        }
+    };
+    for i in 0..ops.len() {
+        if ops[i].code != Code::Forget { continue; }
+        let (new, old) = (split(ops, ops[i].a), split(ops, ops[i].b));
+        let size = old.1 - new.1;
+        if new.0 != old.0 || size <= 0 || size % 8 != 0 || size > 128 * 4 { continue; }
+        // One bit for every 4 bytes, which 32-bit guests store at a time
+        let mut covered = 0u128;
+        for op in &ops[i + 1..] {
+            match op.code {
+                Code::Store => {
+                    let (base, at) = split(ops, op.a);
+                    let offset = at - new.1;
+                    if matches!(op.w, 32 | 64) && base == new.0 && offset >= 0 && offset + op.w as i64 / 8 <= size && offset % 4 == 0 {
+                        covered |= (if op.w == 64 { 3 } else { 1 }) << (offset / 4);
+                    }
+                }
+                Code::Load | Code::Helper | Code::Forget => break,
+                code if code.may_exit() || code.ends_block() => break,
+                _ => {}
+            }
+        }
+        // Whole words only, so that the rest stays aligned
+        let units = (size / 4) as u32;
+        let start = covered.trailing_ones().min(units) & !1;
+        let end = if start == units { 0 } else { (covered << (128 - units)).leading_ones() & !1 };
+        ops[i].imm = start as u64 * 4 | (end as u64 * 4) << 32;
+    }
 }
 
 // Set of slots, such as the pair of one floating-point register
@@ -413,6 +461,7 @@ impl Builder {
     pub fn finish(mut self, pc: u64, mode: u64) -> Block {
         self.flush();
         debug_assert!(self.ops.last().is_some_and(|op| op.code.ends_block()));
+        trim_forgets(&mut self.ops);
         let touched = |code| self.ops.iter().filter(|op| op.code == code).fold(0, |acc, op| acc | 1 << op.imm);
         let (reads, writes) = (touched(Code::Get), touched(Code::Set));
         Block { pc, mode, ops: self.ops, helpers: self.helpers, insns: self.insns, reads, writes }

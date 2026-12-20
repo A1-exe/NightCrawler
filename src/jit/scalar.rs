@@ -17,7 +17,7 @@ use std::sync::Arc;
 use crate::coverage::{edge_index, EDGE_FACTOR};
 use crate::il::fp::{nan_rule, INT_HOST, INT_ROUND, NAN_ARM, NAN_HOST};
 use crate::il::opt::{Analysis, Plan, NEVER};
-use crate::il::{Block, Code, Op, Val, KEEP_MODE, NO_OPERAND};
+use crate::il::{Block, Code, Op, Stop, Val, KEEP_MODE, NO_OPERAND};
 use crate::jit::asm::*;
 use crate::jit::runtime::*;
 use crate::profile::{self, Activity};
@@ -61,7 +61,8 @@ enum Address { In(u8), Sum(u8, Rm), Const(u64) }
 // Code that goes behind the block
 enum Cold {
     Load { slow: Label, back: Label, addr: u8, into: Place, w: u8, extend: u8, wide: u64, exit: Exit },
-    Store { slow: Label, back: Label, addr: u8, val: Src, w: u8, exit: Exit },
+    // `fresh` handles a word that no store has touched since a new stack frame
+    Store { slow: Label, back: Label, fresh: Option<Label>, addr: u8, val: Src, w: u8, exit: Exit },
     // Leave for another block, with the edge to report
     Go { at: Label, target: u64, mode: Option<u64>, changes: bool, edge: Option<usize>, exit: Exit },
     Trap { at: Label, stop: u64, operand: Src, exit: Exit },
@@ -99,6 +100,8 @@ pub struct Gen<'a> {
     done: u32,
     mode: Option<u64>,
     failed: bool,
+    // Host offsets where guest instructions start
+    marks: Vec<(u32, u64)>,
 }
 
 // Machine code of one block
@@ -106,6 +109,9 @@ pub struct Unit {
     pub code: Vec<u8>,
     // Offset of the code behind the check of the instruction budget
     pub body: usize,
+    // Offset of the code that runs rarely, and where guest instructions start
+    pub cold: usize,
+    pub marks: Vec<(u32, u64)>,
     pub links: Vec<Link>,
 }
 
@@ -138,20 +144,43 @@ pub fn compile(block: &Arc<Block>, opts: &Options, origin: usize, first_link: us
         done: 0,
         mode: Some(block.mode),
         failed: false,
+        marks: Vec::new(),
     };
     let bail = gen.a.label();
     gen.a.alu_imm(Alu::Sub, 64, Rm::R(R15), block.insns as i32);
     gen.a.jump_if(Cond::Sign, bail);
     let body = gen.a.here() - origin;
+    // While registers hold undefined bits, Rust decides whether the block may run
+    let taint = opts.watch_taint.then(|| {
+        let (at, back) = (gen.a.label(), gen.a.label());
+        gen.a.alu_imm(Alu::Cmp, 64, gen.slot(TAINTED), 0);
+        gen.a.jump_if(Cond::NotEqual, at);
+        gen.a.bind(back);
+        (at, back)
+    });
     for i in 0..count { gen.operation(i); }
+    let cold = gen.a.here() - origin;
     gen.cold_code(first_link);
+    if let Some((at, back)) = taint {
+        gen.mark_rare("check for undefined bits");
+        gen.a.bind(at);
+        gen.a.constant(RAX, Arc::as_ptr(block) as u64);
+        gen.a.lea(64, RDX, mem(R15, block.insns as i32));
+        gen.a.call_at(opts.thunks.taint);
+        gen.a.test(32, Rm::R(RAX), RAX);
+        gen.a.jump_if(Cond::Equal, back);
+        gen.a.alu_imm(Alu::Add, 64, Rm::R(R15), block.insns as i32);
+        gen.set_slot(PC, block.pc);
+        gen.leave(Reason::Continue);
+    }
 
+    gen.mark_rare("end of the budget");
     gen.a.bind(bail);
     gen.a.alu_imm(Alu::Add, 64, Rm::R(R15), block.insns as i32);
     gen.set_slot(PC, block.pc);
     gen.leave(Reason::Budget);
     if gen.failed { return None; }
-    Some(Unit { code: gen.a.finish(), body, links: gen.links })
+    Some(Unit { code: gen.a.finish(), body, cold, marks: gen.marks, links: gen.links })
 }
 
 impl Gen<'_> {
@@ -481,6 +510,7 @@ impl Gen<'_> {
             Insn => {
                 self.pc = op.imm;
                 self.done += 1;
+                if profile::sampling() { self.marks.push(((self.a.here() - self.a.origin) as u32, op.imm)); }
             }
             Set => {
                 let slot = op.imm as usize;
@@ -705,6 +735,10 @@ impl Gen<'_> {
                 let (a, b) = (self.source(op.a), self.source(op.b));
                 self.fetch(RAX, a);
                 self.fetch(RDX, b);
+                let (start, end) = (op.imm & 0xFFFF_FFFF, op.imm >> 32);
+                // The words that the block overwrites first stay as they are
+                if start != 0 { self.a.lea(64, RAX, mem(RAX, start as i32)); }
+                if end != 0 { self.a.lea(64, RDX, mem(RDX, -(end as i32))); }
                 self.a.call_at(self.opts.thunks.forget);
             }
             Helper => self.helper(op),
@@ -750,6 +784,7 @@ impl Gen<'_> {
                 }
             }
             JumpTo => self.jump_to(op),
+            Exit if op.imm == Stop::HeapCall as u64 && self.opts.lanes == 1 => self.heap_call(op),
             Exit => {
                 let operand = self.source(op.b);
                 self.put(self.slot(EXIT_ARG), operand);
@@ -1092,6 +1127,9 @@ impl Gen<'_> {
         let exit = self.retry();
         let addr = self.finish_address(address);
         let (data, perms) = self.locate(addr, w, slow);
+        // Stores to words that no store touched since a new stack frame opened
+        // happen all the time. The rare path handles aligned ones without a call.
+        let fresh = (w == 64 && self.opts.lanes == 1 && self.opts.forgets).then(|| self.a.label());
         // Writable, initialized, not executable, and already on the reset list
         match w {
             64 => {
@@ -1105,15 +1143,19 @@ impl Gen<'_> {
             }
             _ => self.a.alu_imm(Alu::Cmp, w, perms, 0x0606_0606),
         }
-        self.a.jump_if(Cond::NotEqual, slow);
+        self.a.jump_if(Cond::NotEqual, fresh.unwrap_or(slow));
+        self.put_store(w, data, val);
+        self.a.bind(back);
+        self.cold.push(Cold::Store { slow, back, fresh, addr, val, w, exit });
+    }
+
+    fn put_store(&mut self, w: u8, data: Rm, val: Src) {
         match val {
             Src::Const(val) => self.a.store_imm(w, data, val as i32),
             Src::X(x) => self.a.vmov_to(w, data, x),
             Src::G(g) => self.a.store(w, data, g),
             _ => unreachable!(),
         }
-        self.a.bind(back);
-        self.cold.push(Cold::Store { slow, back, addr, val, w, exit });
     }
 
     // ---- Floating point ----
@@ -1360,6 +1402,31 @@ impl Gen<'_> {
         if helper.writes >> MODE & 1 != 0 { self.mode = None; }
     }
 
+    // Serve an allocation function, then go on at the return address that
+    // the call has set
+    fn heap_call(&mut self, op: &Op) {
+        let call = self.known(op.b).expect("the lifter names the allocation function");
+        debug_assert!(self.waiting.is_empty());
+        self.set_slot(PC, self.pc);
+        self.a.constant(RAX, &crate::heap::HEAP_HELPERS[call as usize] as *const crate::il::Helper as u64);
+        self.a.lea(64, RDX, mem(R15, 1));
+        self.a.call_at(self.opts.thunks.helper);
+        self.a.test(32, Rm::R(RAX), RAX);
+        let unusual = self.a.label();
+        self.a.jump_if(Cond::NotEqual, unusual);
+        self.a.jump_at(self.opts.thunks.dispatch);
+        self.a.bind(unusual);
+        // An error leaves the call unfinished. Otherwise undefined bits remain
+        // somewhere, and the engine must see them.
+        self.a.alu_imm(Alu::Cmp, 32, Rm::R(RAX), 1);
+        let finished = self.a.label();
+        self.a.jump_if(Cond::NotEqual, finished);
+        self.a.alu_imm(Alu::Add, 64, Rm::R(R15), 1);
+        self.leave(Reason::Error);
+        self.a.bind(finished);
+        self.leave(Reason::Continue);
+    }
+
     // ---- Rare cases ----
 
     // Do the register writes that the block still owes
@@ -1402,6 +1469,12 @@ impl Gen<'_> {
 
     fn cold_code(&mut self, first_link: usize) {
         for cold in std::mem::take(&mut self.cold) {
+            self.mark_rare(match &cold {
+                Cold::Load { .. } => "load", Cold::Store { .. } => "store", Cold::Go { .. } => "exit of the block",
+                Cold::Trap { .. } => "trap", Cold::Edge { .. } => "edge", Cold::FixNan { .. } => "NaN",
+                Cold::Again { .. } => "operation in Rust", Cold::FixInt { .. } => "integer conversion",
+                Cold::Divide { .. } => "division", Cold::Helper { .. } => "helper",
+            });
             match cold {
                 Cold::Load { slow, back, addr, into, w, extend, wide, exit } => {
                     self.a.bind(slow);
@@ -1415,7 +1488,19 @@ impl Gen<'_> {
                     self.a.bind(failed);
                     self.give_up(&exit);
                 }
-                Cold::Store { slow, back, addr, val, w, exit } => {
+                Cold::Store { slow, back, fresh, addr, val, w, exit } => {
+                    if let Some(fresh) = fresh {
+                        // RDX still holds the permissions of the word
+                        self.a.bind(fresh);
+                        self.a.test_imm(8, Rm::R(addr), 7);
+                        self.a.jump_if(Cond::NotEqual, slow);
+                        self.a.alu(Alu::Cmp, 64, RDX, Rm::At(self.opts.thunks.fresh));
+                        self.a.jump_if(Cond::NotEqual, slow);
+                        self.a.load(64, RDX, Rm::At(self.opts.thunks.writable));
+                        self.a.store(64, indexed(R13, addr, 1, 0), RDX);
+                        self.put_store(w, indexed(R12, addr, 1, 0), val);
+                        self.a.jump(back);
+                    }
                     self.a.bind(slow);
                     self.a.mov(RAX, addr);
                     self.fetch(RDX, val);
@@ -1507,6 +1592,7 @@ impl Gen<'_> {
                 }
             }
         }
+        self.mark_rare("edge");
         for cold in std::mem::take(&mut self.cold) {
             let Cold::Edge { at, back, index } = cold else { unreachable!() };
             self.a.bind(at);
@@ -1516,6 +1602,7 @@ impl Gen<'_> {
             self.a.jump(back);
         }
         // Links that have no target yet ask the engine for it
+        self.mark_rare("link");
         for at in 0..self.links.len() {
             let stub = self.a.here();
             self.a.constant(RDX, (first_link + at) as u64);
@@ -1525,6 +1612,11 @@ impl Gen<'_> {
             let start = field - self.a.origin;
             self.a.code[start..start + 4].copy_from_slice(&distance.to_le_bytes());
         }
+    }
+
+    // Name the rare path that starts here, for the samples of the profile
+    fn mark_rare(&mut self, kind: &'static str) {
+        if profile::sampling() { self.marks.push(((self.a.here() - self.a.origin) as u32, profile::rare_kind(kind))); }
     }
 
     fn mode_changed(&self, mode: u64) -> bool { self.opts.has_modes && mode != self.block.mode }

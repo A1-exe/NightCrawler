@@ -164,7 +164,8 @@ impl Emulator {
                         continue;
                     }
                     Code::Forget => {
-                        if a < b { self.memory.forget(a as usize, b as usize); }
+                        let (start, end) = (a.wrapping_add(op.imm & 0xFFFF_FFFF), b.wrapping_sub(op.imm >> 32));
+                        if a < b && start < end { self.memory.forget(start as usize, end as usize); }
                         continue;
                     }
                     Code::Helper => {

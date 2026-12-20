@@ -59,7 +59,7 @@ pub fn lift(emu: &Emulator, pc: u64, mode: u64) -> Result<Block, EmuExit> {
             // The function must find its arguments in the registers
             front.finish(&mut b);
             b.begin(at);
-            b.stop(Stop::HeapCall, 0);
+            b.stop(Stop::HeapCall, emu.heap_calls[&(at as usize)] as u64);
             break;
         }
         match front.lift(emu, &mut b, at) {

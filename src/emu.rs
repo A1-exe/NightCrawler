@@ -1,10 +1,10 @@
 use core::fmt;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::arch::Arch;
 use crate::coverage::Coverage;
 use crate::files::{FileType, Files};
+use crate::hash::FastMap;
 use crate::heap::HeapCall;
 use crate::il::interp::Scratch;
 use crate::il::{Block, Stop};
@@ -91,8 +91,8 @@ impl From<MmuError> for EmuExit {
 #[derive(Default)]
 pub struct Blocks {
     version: u64,
-    current: HashMap<(u64, u64), Arc<Block>>,
-    others: HashMap<u64, HashMap<(u64, u64), Arc<Block>>>,
+    current: FastMap<(u64, u64), Arc<Block>>,
+    others: FastMap<u64, FastMap<(u64, u64), Arc<Block>>>,
 }
 
 impl Blocks {
@@ -150,13 +150,15 @@ pub struct Emulator {
     pub budget_end: u64,
     // Error of a helper that generated code called
     pub failure: Option<EmuExit>,
+    // Block that generated code runs while registers hold undefined bits
+    pub tainted_run: Option<crate::jit::runtime::TaintedRun>,
 
     // Threads and signals
     pub process: Process,
 
     // Whether to serve malloc and free, and the functions that this replaces
     pub check_heap: bool,
-    pub heap_calls: HashMap<usize, HeapCall>,
+    pub heap_calls: FastMap<usize, HeapCall>,
 
     pub files: Files,
 
@@ -223,9 +225,10 @@ impl Emulator {
             next_event: u64::MAX,
             budget_end: 0,
             failure: None,
+            tainted_run: None,
             process: Process::new(),
             check_heap: true,
-            heap_calls: HashMap::new(),
+            heap_calls: FastMap::default(),
             files: Files::new(FileType::Null),
             sysroot: String::new(),
             directory: "/".to_string(),
@@ -270,6 +273,7 @@ impl Emulator {
                 next_event: self.next_event,
                 budget_end: 0,
                 failure: None,
+                tainted_run: None,
                 process: self.process.clone(),
                 check_heap: self.check_heap,
                 heap_calls: self.heap_calls.clone(),

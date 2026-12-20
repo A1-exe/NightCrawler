@@ -122,6 +122,23 @@ fn width(value: u64) -> usize {
     }).unwrap_or(8)
 }
 
+// A number in decimal, without an allocation
+fn decimal(value: i64, buffer: &mut [u8; 20]) -> &[u8] {
+    let mut at = buffer.len();
+    let mut rest = value.unsigned_abs();
+    loop {
+        at -= 1;
+        buffer[at] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+        if rest == 0 { break; }
+    }
+    if value < 0 {
+        at -= 1;
+        buffer[at] = b'-';
+    }
+    &buffer[at..]
+}
+
 // Bytes of a value up to the first zero, as a string function loads them
 fn text(value: u64) -> Vec<u8> {
     value.to_le_bytes().into_iter().take_while(|&b| b != 0).collect()
@@ -156,8 +173,12 @@ pub fn solve(data: &[u8], comparisons: &[(u64, u64)], max_len: usize, limit: usi
     const MAX_PLACES: usize = 8;
     let mut out: Vec<Vec<u8>> = Vec::new();
     let mut lengths = Vec::new();
-    let mut replace = |from: &[u8], to: &[u8]| {
-        if from.is_empty() || from == to { return; }
+    // Most operands hold a byte that the input lacks, which rules them out early
+    let mut present = [false; 256];
+    for &byte in data { present[byte as usize] = true; }
+    let replace = |out: &mut Vec<Vec<u8>>, from: &[u8], to: &[u8]| {
+        if from.is_empty() || from == to || out.len() >= limit { return; }
+        if !from.iter().all(|&byte| present[byte as usize]) { return; }
         for (at, _) in data.windows(from.len()).enumerate().filter(|(_, w)| *w == from).take(MAX_PLACES) {
             // A different size may move what follows, or overwrite it in case
             // the input records its own length
@@ -171,23 +192,26 @@ pub fn solve(data: &[u8], comparisons: &[(u64, u64)], max_len: usize, limit: usi
         }
     };
     for (from, to) in comparisons.iter().map(|&pair| align(pair)).flat_map(|(a, b)| [(a, b), (b, a)]) {
+        // Later inputs would go unused
+        if out.len() >= limit { return out; }
         // The neighbours of a limit matter for inequalities
         for to in [to, to.wrapping_add(1), to.wrapping_sub(1)] {
             let size = width(from).max(width(to));
             let (mut old, mut new) = (from.to_le_bytes()[..size].to_vec(), to.to_le_bytes()[..size].to_vec());
-            replace(&old, &new);
+            replace(&mut out, &old, &new);
             if size > 1 {
                 old.reverse();
                 new.reverse();
-                replace(&old, &new);
+                replace(&mut out, &old, &new);
             }
             // The operand may be the length of the input, or a parsed number
             if from == data.len() as u64 && to <= max_len as u64 { lengths.push(to as usize); }
-            replace((from as i64).to_string().as_bytes(), (to as i64).to_string().as_bytes());
+            let (mut one, mut two) = ([0; 20], [0; 20]);
+            replace(&mut out, decimal(from as i64, &mut one), decimal(to as i64, &mut two));
         }
         let (old, new) = (text(from), text(to));
         // Strings of one byte repeat the numbers above
-        if old.len().max(new.len()) > 1 { replace(&old, &new); }
+        if old.len().max(new.len()) > 1 { replace(&mut out, &old, &new); }
     }
     for len in lengths {
         let mut input = data.to_vec();
@@ -200,6 +224,13 @@ pub fn solve(data: &[u8], comparisons: &[(u64, u64)], max_len: usize, limit: usi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numbers_print_like_the_standard_library() {
+        for value in [0, 7, -7, 10, -10, 1234567890, i64::MAX, i64::MIN] {
+            assert_eq!(decimal(value, &mut [0; 20]), value.to_string().as_bytes());
+        }
+    }
 
     #[test]
     fn mutation_respects_the_length_limit() {
