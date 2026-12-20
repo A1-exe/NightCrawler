@@ -14,7 +14,7 @@
 
 use std::sync::Arc;
 
-use crate::coverage::{edge_index, EDGE_FACTOR};
+use crate::coverage::{branch_index, EDGE_FACTOR, EDGE_SHIFT, HASHED, SATURATED};
 use crate::il::fp::{nan_rule, INT_HOST, INT_ROUND, NAN_ARM, NAN_HOST};
 use crate::il::opt::{Analysis, Plan, NEVER};
 use crate::il::{Block, Code, Op, Stop, Val, KEEP_MODE, NO_OPERAND};
@@ -66,7 +66,8 @@ enum Cold {
     // Leave for another block, with the edge to report
     Go { at: Label, target: u64, mode: Option<u64>, changes: bool, edge: Option<usize>, exit: Exit },
     Trap { at: Label, stop: u64, operand: Src, exit: Exit },
-    Edge { at: Label, back: Label, index: Option<usize> },
+    // The count of an edge went past 255
+    Edge { at: Label, back: Label, counter: Rm },
     FixNan { at: Label, back: Label, rule: u64, operands: [Src; 3], x: u8 },
     // Evaluate an operation once more, in Rust
     Again { at: Label, back: Label, op: u64, operands: [Src; 3], x: u8 },
@@ -745,7 +746,7 @@ impl Gen<'_> {
             Branch | Leave => {
                 let next = self.pc.wrapping_add(op.c as i32 as u64);
                 let reports = op.code == Branch && self.opts.edges;
-                let edge = |to| reports.then(|| edge_index(self.pc, to));
+                let edge = |to| reports.then(|| branch_index(self.pc, to));
                 let (taken, passed) = (edge(op.imm), edge(next));
                 if self.known(op.a) == Some(0) {
                     if let Some(index) = passed { self.count_edge(index); }
@@ -1326,12 +1327,28 @@ impl Gen<'_> {
     // ---- Control flow ----
 
     fn count_edge(&mut self, index: usize) {
-        let (at, back) = (self.a.label(), self.a.label());
         let counter = self.counter(index);
-        self.a.alu_imm(Alu::Add, 8, counter, 1);
-        self.a.jump_if(Cond::Below, at);
+        self.count_at(counter, Some(index));
+    }
+
+    // Counters count down from zero (see coverage.rs). A single lane lists a
+    // hashed edge on its first visit, which the borrow shows, and does so
+    // without a branch. `None` stands for an index in RCX.
+    fn count_at(&mut self, counter: Rm, index: Option<usize>) {
+        let (at, back) = (self.a.label(), self.a.label());
+        self.a.alu_imm(Alu::Sub, 8, counter, 1);
+        self.a.jump_if(Cond::Equal, at);
         self.a.bind(back);
-        self.cold.push(Cold::Edge { at, back, index: Some(index) });
+        self.cold.push(Cold::Edge { at, back, counter });
+        if self.opts.lanes > 1 || index.is_some_and(|index| index >= HASHED) { return; }
+        self.a.load(64, RAX, mem(RBP, TOUCHED_OFFSET));
+        let entry = indexed(RBP, RAX, 2, TOUCHED_OFFSET + 8);
+        match index {
+            Some(index) => self.a.store_imm(16, entry, index as i32),
+            None => self.a.store(16, entry, RCX),
+        }
+        self.a.alu_imm(Alu::Adc, 64, Rm::R(RAX), 0);
+        self.a.store(64, mem(RBP, TOUCHED_OFFSET), RAX);
     }
 
     // Address of an edge counter. Groups need RDX for it.
@@ -1349,16 +1366,12 @@ impl Gen<'_> {
             self.a.alu(Alu::Xor, 64, RCX, Rm::R(target));
             self.a.constant(RAX, EDGE_FACTOR);
             self.a.imul(64, RCX, Rm::R(RAX));
-            self.a.shift_imm(Shift::Shr, 64, Rm::R(RCX), 48);
-            let (at, back) = (self.a.label(), self.a.label());
+            self.a.shift_imm(Shift::Shr, 64, Rm::R(RCX), EDGE_SHIFT);
             let counter = if self.opts.lanes == 1 { indexed(RBP, RCX, 1, COUNTS_OFFSET) } else {
                 self.a.load(64, RDX, self.slot(COUNTS));
                 indexed(RDX, RCX, self.opts.lanes as u8, 0)
             };
-            self.a.alu_imm(Alu::Add, 8, counter, 1);
-            self.a.jump_if(Cond::Below, at);
-            self.a.bind(back);
-            self.cold.push(Cold::Edge { at, back, index: None });
+            self.count_at(counter, None);
         }
         self.set_slot(JUMP_SOURCE, self.pc);
         if self.opts.has_modes {
@@ -1512,15 +1525,7 @@ impl Gen<'_> {
                     self.a.bind(at);
                     self.settle(&exit);
                     if let (true, Some(mode)) = (changes, mode) { self.set_slot(MODE, mode); }
-                    if let Some(index) = edge {
-                        let first = self.a.label();
-                        let on = self.a.label();
-                        let counter = self.counter(index);
-                        self.a.alu_imm(Alu::Add, 8, counter, 1);
-                        self.a.jump_if(Cond::Below, first);
-                        self.a.bind(on);
-                        self.cold.push(Cold::Edge { at: first, back: on, index: Some(index) });
-                    }
+                    if let Some(index) = edge { self.count_edge(index); }
                     match mode {
                         Some(mode) => self.link(target, mode),
                         None => {
@@ -1594,11 +1599,10 @@ impl Gen<'_> {
         }
         self.mark_rare("edge");
         for cold in std::mem::take(&mut self.cold) {
-            let Cold::Edge { at, back, index } = cold else { unreachable!() };
+            let Cold::Edge { at, back, counter } = cold else { unreachable!() };
             self.a.bind(at);
-            // The count went past 255
-            if let Some(index) = index { self.a.constant(RCX, index as u64); }
-            self.a.call_at(self.opts.thunks.edge);
+            // Moves leave the carry clear for the list
+            self.a.store_imm(8, counter, SATURATED as i32);
             self.a.jump(back);
         }
         // Links that have no target yet ask the engine for it

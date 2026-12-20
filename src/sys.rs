@@ -192,17 +192,33 @@ impl Emulator {
 
     // Integers of the given sizes, one after the other, as the guest lays them out
     pub fn encode(&self, fields: &[(usize, u64)]) -> Vec<u8> {
+        let mut bytes = vec![0; fields.iter().map(|&(size, _)| size).sum()];
+        self.encode_into(fields, &mut bytes);
+        bytes
+    }
+
+    // Fill `out`, which holds exactly the bytes of the fields
+    fn encode_into(&self, fields: &[(usize, u64)], out: &mut [u8]) {
         let big = self.arch.big_endian();
-        fields.iter().flat_map(|&(size, val)| {
-            let mut bytes = val.to_le_bytes()[..size].to_vec();
-            if big { bytes.reverse(); }
-            bytes
-        }).collect()
+        let mut at = 0;
+        for &(size, val) in fields {
+            let field = &mut out[at..at + size];
+            if big {
+                field.copy_from_slice(&val.to_be_bytes()[8 - size..]);
+            } else {
+                field.copy_from_slice(&val.to_le_bytes()[..size]);
+            }
+            at += size;
+        }
     }
 
     pub fn write_fields(&mut self, addr: u64, fields: &[(usize, u64)]) -> Result<(), EmuExit> {
-        let bytes = self.encode(fields);
-        Ok(self.memory.write_from(VirtAddr(addr as usize), &bytes)?)
+        let len: usize = fields.iter().map(|&(size, _)| size).sum();
+        // Every structure of the system calls fits on the stack
+        let mut buffer = [0u8; 512];
+        let bytes = if len <= buffer.len() { &mut buffer[..len] } else { &mut vec![0; len][..] };
+        self.encode_into(fields, bytes);
+        Ok(self.memory.write_from(VirtAddr(addr as usize), bytes)?)
     }
 
     // Read the pointer-sized integer number `index` of an array

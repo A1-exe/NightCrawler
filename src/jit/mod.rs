@@ -85,7 +85,7 @@ impl Engine {
             let mut starts = vec![
                 (t.enter, "thunk: enter"), (t.exit, "thunk: exit"), (t.load[0], "thunk: slow load"), (t.store[0], "thunk: slow store"),
                 (t.forget, "thunk: forget"), (t.helper, "thunk: helper"), (t.call, "thunk: call"), (t.eval, "thunk: evaluate"),
-                (t.fix_nan, "thunk: NaN"), (t.fix_int, "thunk: integer"), (t.edge, "thunk: edge"), (t.dispatch, "thunk: dispatch"),
+                (t.fix_nan, "thunk: NaN"), (t.fix_int, "thunk: integer"), (t.dispatch, "thunk: dispatch"),
                 (t.taint, "thunk: undefined bits"),
                 (thunks.len(), ""),
             ];

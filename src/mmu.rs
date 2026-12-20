@@ -317,6 +317,20 @@ impl Mmu {
         let writable = u64::from_ne_bytes([PermBit::Write as u8; 8]);
         let keep = u64::from_ne_bytes([!(PermBit::Clean as u8); 8]);
         const SHIFT: u32 = (PermBit::Clean as u8 / PermBit::Write as u8).trailing_zeros();
+        if into.lanes == 1 && from.lanes == 1 {
+            // Whole blocks, which the compiler turns into vector moves
+            type Block = [u64; DIRTY_BLOCK_SIZE / WORD];
+            unsafe {
+                *(into.contents.add(start) as *mut Block) = *(from.contents.add(start) as *const Block);
+                let perms = &*(from.permissions.add(start) as *const Block);
+                let out = &mut *(into.permissions.add(start) as *mut Block);
+                for (out, &perms) in out.iter_mut().zip(perms) {
+                    let perms = perms & keep;
+                    *out = if clean { perms | (perms & writable) << SHIFT } else { perms };
+                }
+            }
+            return;
+        }
         for i in 0..DIRTY_BLOCK_SIZE / WORD {
             unsafe {
                 *word(into.contents, into.lanes, i) = *word(from.contents, from.lanes, i);

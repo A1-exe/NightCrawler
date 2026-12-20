@@ -179,7 +179,7 @@ impl Emulator {
                         require!(op.a);
                         let next = pc.wrapping_add(op.c as i32 as u64);
                         let target = if a != 0 { op.imm } else { next };
-                        if op.code == Code::Branch { self.coverage.edge(pc, target); }
+                        if op.code == Code::Branch { self.coverage.branch(pc, target); }
                         if a != 0 {
                             if op.code == Code::Leave && op.c as u64 != KEEP_MODE { self.regs.set(MODE, op.c as u64); }
                             self.regs.set(PC, op.imm);

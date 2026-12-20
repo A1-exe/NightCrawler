@@ -1,19 +1,28 @@
 // Coverage feedback.
 //
 // Every conditional branch and every indirect jump reports the pair of its own
-// address and its destination. A hash of the pair selects a counter. Direct
-// jumps add nothing, because the code behind them reports its own branches.
+// address and its destination. Direct jumps add nothing, because the code
+// behind them reports its own branches.
+//
+// The two edges of a branch are known before the code runs, so each gets the
+// next free counter in the upper half of the map. The counters of a run then
+// share a few cache lines, and a short scan finds them afterwards. A hash of
+// the pair selects the counter of an indirect jump in the lower half, and a
+// single lane lists such an edge on its first visit.
 //
 // While tracing, the emulator also records the operands of comparisons. They
 // show the fuzzer which values the program looks for.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
 
+use crate::hash::FastMap;
 use crate::state::{Bank, Touched};
 
 pub const MAP_SIZE: usize = 1 << 16;
+// Counters below this index belong to hashed edges
+pub const HASHED: usize = MAP_SIZE / 2;
 
 // Comparisons that one instruction, and one run, may record
 const MAX_PER_INSTRUCTION: u32 = 16;
@@ -29,12 +38,14 @@ pub enum Mode {
 
 pub struct Coverage {
     pub mode: Mode,
-    // One byte per edge: the number of times that it ran. Past 255 the count
-    // drops back to 128, which stays in the same bucket and costs the hot edge of
-    // a loop one call per 128 rounds instead of one per round. Generated code
-    // adds one and checks the carry. The bytes of a group's lanes interleave.
+    // One byte per edge. Each visit subtracts one, so that the byte holds the
+    // negated number of visits and zero means none. A borrow marks the first
+    // visit. Past 255 the count drops back to 128, which stays in the same
+    // bucket and costs the hot edge of a loop one detour per 128 rounds instead
+    // of one per round. The bytes of a group's lanes interleave.
     pub counts: *mut u8,
-    // Edges with a count, which `collect` finds after a run
+    // Edges with a count. A single lane adds each edge on its first visit, and
+    // `collect` finds those of a group after the run.
     touched: *mut Touched,
     collected: bool,
     bank: Arc<Bank>,
@@ -48,17 +59,37 @@ pub struct Coverage {
 unsafe impl Send for Coverage {}
 unsafe impl Sync for Coverage {}
 
-// Factor that spreads nearby addresses over the whole map
+// Factor that spreads nearby addresses over the lower half of the map
 pub const EDGE_FACTOR: u64 = 0x9E37_79B9_7F4A_7C15;
+pub const EDGE_SHIFT: u8 = 64 - HASHED.trailing_zeros() as u8;
 
-// Position of the edge between two addresses
+// Hashed position of the edge between two addresses
 #[inline(always)]
 pub fn edge_index(from: u64, to: u64) -> usize {
-    ((from.rotate_left(32) ^ to).wrapping_mul(EDGE_FACTOR) >> 48) as usize
+    ((from.rotate_left(32) ^ to).wrapping_mul(EDGE_FACTOR) >> EDGE_SHIFT) as usize
 }
 
-// Counter of an edge whose count went past 255: 128 times, the lowest count of
-// the top bucket
+// Numbers of the edges of branches, shared by all threads, so that every lane
+// counts an edge in the same place
+static NUMBERED: RwLock<Option<FastMap<(u64, u64), u16>>> = RwLock::new(None);
+static NUMBERS: AtomicUsize = AtomicUsize::new(0);
+
+// Position of the edge of a branch. Once the upper half is full, new edges
+// fall back to their hash.
+pub fn branch_index(from: u64, to: u64) -> usize {
+    let known = NUMBERED.read().unwrap().as_ref().and_then(|numbered| numbered.get(&(from, to)).copied());
+    if let Some(number) = known { return HASHED + number as usize; }
+    let mut numbered = NUMBERED.write().unwrap();
+    let numbered = numbered.get_or_insert_default();
+    let count = numbered.len();
+    if count >= MAP_SIZE - HASHED && !numbered.contains_key(&(from, to)) { return edge_index(from, to); }
+    let number = *numbered.entry((from, to)).or_insert(count as u16) as usize;
+    NUMBERS.store(numbered.len(), Ordering::Release);
+    HASHED + number
+}
+
+// Counter of an edge whose count went past 255: 128 visits, the lowest count
+// of the top bucket. Negation leaves 128 as it is.
 pub const SATURATED: u8 = 128;
 
 // Group counts, so that a loop with 40 rounds looks like one with 41
@@ -90,35 +121,35 @@ impl Coverage {
         }
     }
 
-    // Find the edges of the run. One pass over the map after a run costs less
-    // than a call on the first visit of each edge during it.
+    // Find the edges of the run. A single lane listed its hashed edges as it
+    // went, and needs to look only at the numbered counters.
     pub fn collect(&mut self) {
         if self.collected { return; }
         self.collected = true;
         let touched = unsafe { &mut *self.touched };
-        touched.len = 0;
-        let lanes = self.bank.lanes;
-        if lanes > 1 {
-            for index in 0..MAP_SIZE {
-                if self.count(index) != 0 {
-                    touched.list[touched.len] = index as u16;
-                    touched.len += 1;
+        if self.bank.lanes == 1 {
+            let used = NUMBERS.load(Ordering::Acquire).div_ceil(32) * 4;
+            // SAFETY: the map holds MAP_SIZE counters, and the bank aligns it
+            let words = unsafe { std::slice::from_raw_parts(self.counts.add(HASHED) as *const u64, used) };
+            for (at, chunk) in words.chunks_exact(4).enumerate() {
+                if chunk.iter().fold(0, |acc, &word| acc | word) == 0 { continue; }
+                for (k, &word) in chunk.iter().enumerate() {
+                    let mut word = word;
+                    while word != 0 {
+                        let byte = word.trailing_zeros() / 8;
+                        touched.list[touched.len] = (HASHED + (at * 4 + k) * 8 + byte as usize) as u16;
+                        touched.len += 1;
+                        word &= !(0xFF << (byte * 8));
+                    }
                 }
             }
             return;
         }
-        // SAFETY: the map holds MAP_SIZE counters, and the bank aligns it
-        let words = unsafe { std::slice::from_raw_parts(self.counts as *const u64, MAP_SIZE / 8) };
-        for (at, chunk) in words.chunks_exact(4).enumerate() {
-            if chunk.iter().fold(0, |acc, &word| acc | word) == 0 { continue; }
-            for (k, &word) in chunk.iter().enumerate() {
-                let mut word = word;
-                while word != 0 {
-                    let byte = word.trailing_zeros() / 8;
-                    touched.list[touched.len] = ((at * 4 + k) * 8 + byte as usize) as u16;
-                    touched.len += 1;
-                    word &= !(0xFF << (byte * 8));
-                }
+        touched.len = 0;
+        for index in 0..MAP_SIZE {
+            if self.count(index) != 0 {
+                touched.list[touched.len] = index as u16;
+                touched.len += 1;
             }
         }
     }
@@ -147,23 +178,35 @@ impl Coverage {
 
     fn count(&self, index: usize) -> u8 {
         assert!(index < MAP_SIZE);
-        unsafe { *self.counts.add(index * self.bank.lanes) }
+        unsafe { *self.counts.add(index * self.bank.lanes) }.wrapping_neg()
     }
 
+    // An indirect jump
     #[inline(always)]
     pub fn edge(&mut self, from: u64, to: u64) {
         if self.mode == Mode::Off { return; }
-        let index = edge_index(from, to);
-        self.hit(index);
+        self.hit(edge_index(from, to));
     }
 
+    // A branch
+    #[inline(always)]
+    pub fn branch(&mut self, from: u64, to: u64) {
+        if self.mode == Mode::Off { return; }
+        self.hit(branch_index(from, to));
+    }
+
+    // The same steps as the generated code
     #[inline(always)]
     pub fn hit(&mut self, index: usize) {
+        let single = self.bank.lanes == 1;
         let counter = self.counter(index);
-        *counter = match counter.wrapping_add(1) {
-            0 => SATURATED,
-            count => count,
-        };
+        let (count, first) = counter.overflowing_sub(1);
+        *counter = if count == 0 { SATURATED } else { count };
+        if first && single && index < HASHED {
+            let touched = unsafe { &mut *self.touched };
+            touched.list[touched.len] = index as u16;
+            touched.len += 1;
+        }
     }
 
     // Record the operands of the comparison at `pc`
@@ -261,6 +304,31 @@ mod tests {
             }
             other.clear();
             assert_eq!(unsafe { (*bank.touched(lane)).len }, 0);
+        }
+    }
+
+    #[test]
+    fn branches_and_jumps_find_their_edges() {
+        for lanes in [1, 4] {
+            let bank = Bank::new(lanes);
+            let mut coverage = Coverage::new(&bank, lanes - 1);
+            coverage.mode = Mode::Edges;
+            for _ in 0..300 { coverage.branch(0x2000, 0x2008); }
+            coverage.branch(0x2000, 0x2004);
+            coverage.edge(0x3000, 0x2000);
+            coverage.edge(0x3000, 0x2000);
+            coverage.collect();
+            let mut edges: Vec<_> = coverage.edges().collect();
+            edges.sort();
+            let (taken, passed) = (branch_index(0x2000, 0x2008), branch_index(0x2000, 0x2004));
+            assert!(taken >= HASHED && passed >= HASHED && taken != passed);
+            let mut expected = [(taken, 128), (passed, 1), (edge_index(0x3000, 0x2000), 2)];
+            expected.sort();
+            assert_eq!(edges, expected);
+            coverage.clear();
+            coverage.collect();
+            assert_eq!(coverage.edges().count(), 0);
+            assert!((0..MAP_SIZE).all(|index| coverage.count(index) == 0));
         }
     }
 

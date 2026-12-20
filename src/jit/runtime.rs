@@ -32,6 +32,8 @@ pub const ARGS: usize = MXCSR + 16;
 
 // Distance of the edge counters from the slots, without lanes
 pub const COUNTS_OFFSET: i32 = ((SLOTS + HOST_SLOTS) * 8) as i32;
+// Distance of the list of visited edges of a single lane
+pub const TOUCHED_OFFSET: i32 = COUNTS_OFFSET + MAP_SIZE as i32;
 
 // Spilled values that a block may have at the same time
 pub const SPILLS: usize = 240;
@@ -113,8 +115,6 @@ pub struct Thunks {
     pub eval: usize,
     pub fix_nan: usize,
     pub fix_int: usize,
-    // Index in RCX
-    pub edge: usize,
     // Block in RAX, remaining instructions in RDX. Returns a status in RAX.
     pub taint: usize,
     // Continue at the program counter in its slot
@@ -422,15 +422,6 @@ impl Writer<'_> {
         self.restore();
         self.a.ret();
     }
-
-    // The count of the edge at index RCX went past 255
-    fn edge(&mut self) {
-        let lanes = self.opts.lanes;
-        let counter = if lanes == 1 { indexed(RBP, RCX, 1, COUNTS_OFFSET) } else { indexed(RDX, RCX, lanes as u8, 0) };
-        if lanes > 1 { self.a.load(64, RDX, self.slot(COUNTS)); }
-        self.a.store_imm(8, counter, crate::coverage::SATURATED as i32);
-        self.a.ret();
-    }
 }
 
 // Jump to the block at the key in a register, with one entry of the table
@@ -529,8 +520,6 @@ pub fn write_thunks(opts: &mut Options, origin: usize) -> Vec<u8> {
     w.function(4, true, Some(fp::fix_nan as *const () as usize));
     t.fix_int = start(&mut w);
     w.function(1, true, Some(fp::fix_int as *const () as usize));
-    t.edge = start(&mut w);
-    w.edge();
 
     t.dispatch = start(&mut w);
     w.a.load(64, RAX, w.slot(PC));
