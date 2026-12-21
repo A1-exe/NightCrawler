@@ -102,6 +102,12 @@ const UNINIT_WORD: usize = WORD;
 pub const DIRTY_BLOCK_SIZE: usize = 0x80;
 const _: () = assert!(DIRTY_BLOCK_SIZE % WORD == 0);
 
+// Lanes of a group that a reset restores together
+const GROUP: usize = 4;
+
+// Distance from the bit of a writable byte to its Clean bit
+const CLEAN_SHIFT: u32 = (PermBit::Clean as u8 / PermBit::Write as u8).trailing_zeros();
+
 pub const PAGE_SIZE: usize = 0x1000;
 
 // Far memory sits behind the flat window for 64-bit guests, mapped in 1 MiB
@@ -192,6 +198,30 @@ impl Iterator for Pieces {
         Some(start..self.at)
     }
 }
+
+// Splits a guest range into the words that it touches. The mask selects those
+// bytes of a word that belong to the range.
+struct Words {
+    at: usize,
+    end: usize,
+}
+
+impl Iterator for Words {
+    type Item = (usize, u64);
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<(usize, u64)> {
+        if self.at >= self.end { return None; }
+        let word = self.at & !(WORD - 1);
+        let mut mask = !0u64 << (self.at % WORD * 8);
+        if self.end - word < WORD { mask &= !(!0 << (self.end % WORD * 8)); }
+        self.at = word + WORD;
+        Some((word, mask))
+    }
+}
+
+// A word whose bytes all hold `bits`
+const fn every(bits: u8) -> u64 { u64::from_ne_bytes([bits; WORD]) }
 
 // The address space of one lane
 pub struct Mmu {
@@ -375,6 +405,24 @@ impl Mmu {
         }).collect()
     }
 
+    // Copy one block of a single lane into all lanes of a group, which the
+    // compiler turns into one load and one store for each row of words
+    #[target_feature(enable = "avx2")]
+    unsafe fn spread_block(into: Layout, from: Layout, block: usize, clean: bool) {
+        let start = block * DIRTY_BLOCK_SIZE;
+        let (writable, keep) = (every(PermBit::Write as u8), every(!(PermBit::Clean as u8)));
+        type Row = [u64; GROUP];
+        for i in 0..DIRTY_BLOCK_SIZE / WORD {
+            // SAFETY: the caller passes a block inside both address spaces
+            unsafe {
+                *(into.contents.add(start * GROUP) as *mut Row).add(i) = [*(from.contents.add(start) as *const u64).add(i); GROUP];
+                let perms = *(from.permissions.add(start) as *const u64).add(i) & keep;
+                let perms = if clean { perms | (perms & writable) << CLEAN_SHIFT } else { perms };
+                *(into.permissions.add(start * GROUP) as *mut Row).add(i) = [perms; GROUP];
+            }
+        }
+    }
+
     // Copy the contents and permissions of one block from another address space.
     // A clean block notes the next write to it.
     #[inline(always)]
@@ -382,9 +430,7 @@ impl Mmu {
         let start = block * DIRTY_BLOCK_SIZE;
         let (into, from) = (self.layout(), other.layout());
         let word = |base: *mut u8, lanes: usize, i: usize| unsafe { (base.add(start * lanes) as *mut u64).add(i * lanes) };
-        let writable = u64::from_ne_bytes([PermBit::Write as u8; 8]);
-        let keep = u64::from_ne_bytes([!(PermBit::Clean as u8); 8]);
-        const SHIFT: u32 = (PermBit::Clean as u8 / PermBit::Write as u8).trailing_zeros();
+        let (writable, keep) = (every(PermBit::Write as u8), every(!(PermBit::Clean as u8)));
         if into.lanes == 1 && from.lanes == 1 {
             // Whole blocks, which the compiler turns into vector moves
             type Block = [u64; DIRTY_BLOCK_SIZE / WORD];
@@ -394,7 +440,7 @@ impl Mmu {
                 let out = &mut *(into.permissions.add(start) as *mut Block);
                 for (out, &perms) in out.iter_mut().zip(perms) {
                     let perms = perms & keep;
-                    *out = if clean { perms | (perms & writable) << SHIFT } else { perms };
+                    *out = if clean { perms | (perms & writable) << CLEAN_SHIFT } else { perms };
                 }
             }
             return;
@@ -403,7 +449,7 @@ impl Mmu {
             unsafe {
                 *word(into.contents, into.lanes, i) = *word(from.contents, from.lanes, i);
                 let perms = *word(from.permissions, from.lanes, i) & keep;
-                *word(into.permissions, into.lanes, i) = if clean { perms | (perms & writable) << SHIFT } else { perms };
+                *word(into.permissions, into.lanes, i) = if clean { perms | (perms & writable) << CLEAN_SHIFT } else { perms };
             }
         }
     }
@@ -416,17 +462,55 @@ impl Mmu {
     // through Rust. Every RELEARN resets, all blocks become clean again, which
     // drops the ones that cases no longer write.
     pub fn reset(&mut self, other: &Mmu) {
+        let clean = self.relearns();
+        let dirty = std::mem::take(&mut self.dirty);
+        for &block in &dirty { self.copy_block(other, block as usize, clean); }
+        self.dirty = dirty;
+        if clean { self.forget_dirty(); }
+        self.reset_tables(other);
+    }
+
+    // The same for a whole group. A block that one lane changed then counts as
+    // changed by all lanes, so that one store restores a word of all of them.
+    pub fn reset_group(mut lanes: [&mut Mmu; GROUP], other: &Mmu) {
+        assert!(other.store.lanes == 1);
+        assert!(lanes.iter().enumerate().all(|(i, lane)| lane.store.lanes == GROUP && lane.lane == i));
+        let [first, rest @ ..] = &mut lanes;
+        let clean = first.relearns();
+        for lane in rest.iter() {
+            for &block in &lane.dirty { first.list_block(block); }
+        }
+        let (into, from) = (first.layout(), other.layout());
+        for &block in &first.dirty {
+            // SAFETY: `main` checks the processor for AVX2, and lists hold blocks of the address space
+            unsafe { Self::spread_block(into, from, block as usize, clean); }
+        }
+        for lane in rest {
+            // Every list is a part of the first one, so equal lengths mean equal lists
+            if !clean && lane.dirty.len() != first.dirty.len() {
+                for &block in &first.dirty { lane.list_block(block); }
+            }
+        }
+        for lane in lanes {
+            if clean { lane.forget_dirty(); }
+            lane.reset_tables(other);
+        }
+    }
+
+    // Whether this reset must make all blocks clean
+    fn relearns(&mut self) -> bool {
         const RELEARN: u32 = 64;
         self.resets = self.resets.wrapping_add(1);
-        let clean = self.resets % RELEARN == 0;
-        let dirty = std::mem::take(&mut self.dirty);
-        for &block in &dirty {
-            self.copy_block(other, block as usize, clean);
-            if clean { self.dirty_map[block as usize / 64] = 0; }
-        }
-        self.dirty = dirty;
-        if clean { self.dirty.clear(); }
+        self.resets % RELEARN == 0
+    }
 
+    fn forget_dirty(&mut self) {
+        for &block in &self.dirty { self.dirty_map[block as usize / 64] = 0; }
+        self.dirty.clear();
+    }
+
+    // Undo the changes to everything beside the contents and permissions
+    fn reset_tables(&mut self, other: &Mmu) {
         // Restore allocation base
         self.alloc_base = other.alloc_base;
 
@@ -534,7 +618,12 @@ impl Mmu {
     #[inline(always)]
     fn copy_out(&self, range: Range<usize>, buf: &mut [u8]) {
         for piece in self.pieces(range.clone()) {
-            buf[piece.start - range.start..piece.end - range.start].copy_from_slice(self.bytes(piece));
+            let into = &mut buf[piece.start - range.start..piece.end - range.start];
+            // A copy of known length takes one move, and any other one a call
+            match <&mut [u8; WORD]>::try_from(&mut *into) {
+                Ok(word) => word.copy_from_slice(self.bytes(piece)),
+                Err(_) => into.copy_from_slice(self.bytes(piece)),
+            }
         }
     }
 
@@ -542,7 +631,10 @@ impl Mmu {
     fn copy_in(&mut self, range: Range<usize>, buf: &[u8]) {
         for piece in self.pieces(range.clone()) {
             let part = &buf[piece.start - range.start..piece.end - range.start];
-            self.bytes_mut(piece).copy_from_slice(part);
+            match <&[u8; WORD]>::try_from(part) {
+                Ok(word) => self.bytes_mut(piece).copy_from_slice(word),
+                Err(_) => self.bytes_mut(piece).copy_from_slice(part),
+            }
         }
     }
 
@@ -550,7 +642,22 @@ impl Mmu {
     #[inline(always)]
     fn perms_word(&mut self, at: usize) -> &mut u64 {
         debug_assert!(at % WORD == 0 && at + WORD <= self.store.total());
-        unsafe { &mut *(self.permissions().add(self.offset(at)) as *mut u64) }
+        unsafe { &mut *(self.permissions().add(at * self.store.lanes) as *mut u64) }
+    }
+
+    // The permissions of the words in a range, without those of other bytes
+    #[inline(always)]
+    fn perm_words(&self, range: &Range<usize>) -> impl Iterator<Item = (u64, u64)> + '_ {
+        debug_assert!(range.end <= self.store.total());
+        let (base, lanes) = (self.permissions(), self.store.lanes);
+        Words { at: range.start, end: range.end }.map(move |(at, mask)| unsafe { (*(base.add(at * lanes) as *const u64) & mask, mask) })
+    }
+
+    // Every permission that at least one byte of a range has
+    #[inline(always)]
+    fn union(&self, range: &Range<usize>) -> u8 {
+        let all = self.perm_words(range).fold(0, |acc, (perms, _)| acc | perms);
+        all.to_ne_bytes().into_iter().fold(0, |acc, perms| acc | perms)
     }
 
     // Give every byte of a range the same permissions
@@ -559,15 +666,10 @@ impl Mmu {
             self.perms_mut(range).fill(perm);
             return;
         }
-        let (first, last) = (range.start.next_multiple_of(WORD), range.end & !(WORD - 1));
-        if first >= last {
-            self.update_perms(range, |p| *p = perm);
-            return;
+        for (at, mask) in (Words { at: range.start, end: range.end }) {
+            let word = self.perms_word(at);
+            *word = *word & !mask | every(perm.0) & mask;
         }
-        self.update_perms(range.start..first, |p| *p = perm);
-        let word = u64::from_ne_bytes([perm.0; WORD]);
-        for at in (first..last).step_by(WORD) { *self.perms_word(at) = word; }
-        self.update_perms(last..range.end, |p| *p = perm);
     }
 
     // Change every permission in a range
@@ -584,10 +686,19 @@ impl Mmu {
         }
     }
 
+    // Add a block to the list, unless the list holds it
+    #[inline(always)]
+    fn list_block(&mut self, block: u32) {
+        let (word, bit) = (&mut self.dirty_map[block as usize / 64], 1 << (block % 64));
+        if *word & bit == 0 {
+            *word |= bit;
+            self.dirty.push(block);
+        }
+    }
+
     fn mark_block(&mut self, block: usize) {
-        self.dirty_map[block / 64] |= 1 << (block % 64);
-        self.dirty.push(block as u32);
-        let keep = u64::from_ne_bytes([!(PermBit::Clean as u8); 8]);
+        self.list_block(block as u32);
+        let keep = every(!(PermBit::Clean as u8));
         let lanes = self.store.lanes;
         unsafe {
             let perms = self.permissions().add(block * DIRTY_BLOCK_SIZE * lanes) as *mut u64;
@@ -903,8 +1014,8 @@ impl Mmu {
     // Verify that every byte in a storage range carries all `expected` bits
     #[inline(always)]
     fn check_storage(&self, range: &Range<usize>, size: usize, expected: Perm) -> Result<(), MmuError> {
-        let common = self.pieces(range.clone()).flat_map(|piece| self.perms(piece)).fold(0xFF, |acc, p| acc & p.0);
-        if common & expected.0 != expected.0 {
+        let lacking = self.perm_words(range).fold(0, |acc, (perms, mask)| acc | !perms & mask);
+        if lacking & every(expected.0) != 0 {
             // The common case needs no position, so find the byte only now
             let at = range.clone().find(|&at| self.perm(at).0 & expected.0 != expected.0).unwrap();
             return Err(MmuError::InvalidPerms(expected, self.guest_addr(at), size, self.perm(at)));
@@ -936,7 +1047,6 @@ impl Mmu {
         const WRITE: u8 = PermBit::Write as u8;
         const FRESH: u8 = PermBit::ReadAfterWrite as u8;
         const GONE: u8 = PermBit::Read as u8 | PermBit::Shadowed as u8;
-        let every = |bits: u8| u64::from_ne_bytes([bits; WORD]);
         let (start, end) = (range.start, range.end);
         let mut at = end;
         let mut stopped = false;
@@ -1108,7 +1218,7 @@ impl Mmu {
         self.copy_in(range.clone(), buf);
         self.mark(range.clone());
 
-        let union = self.pieces(range.clone()).flat_map(|piece| self.perms(piece)).fold(0, |acc, p| acc | p.0);
+        let union = self.union(&range);
         if union & PermBit::Execute as u8 != 0 { self.note_code(&range, hash_bytes(buf)); }
         if union & PermBit::ReadAfterWrite as u8 != 0 {
             let around = range.start & !(granule - 1)..range.end.next_multiple_of(granule);
@@ -1148,11 +1258,16 @@ impl Mmu {
     #[inline(always)]
     fn initialize(&mut self, written: Range<usize>, around: Range<usize>) {
         let (raw, shadowed) = (PermBit::ReadAfterWrite as u8, PermBit::Shadowed as u8);
-        let union = self.pieces(around.clone()).flat_map(|piece| self.perms(piece)).fold(0, |acc, p| acc | p.0);
+        let union = self.union(&around);
         if union & shadowed != 0 {
             self.initialize_shadowed(written, around);
         } else if union & raw != 0 {
-            self.update_perms(around, |p| if p.0 & raw != 0 { p.0 = (p.0 | PermBit::Read as u8) & !raw });
+            const DOWN: u32 = (PermBit::ReadAfterWrite as u8 / PermBit::Read as u8).trailing_zeros();
+            for (at, mask) in (Words { at: around.start, end: around.end }) {
+                let word = self.perms_word(at);
+                let untouched = *word & every(raw) & mask;
+                *word = (*word | untouched >> DOWN) & !untouched;
+            }
         }
     }
 
@@ -1260,14 +1375,14 @@ impl Mmu {
         let write = Perm(PermBit::Write as u8);
         let Ok(range) = self.range(VirtAddr(addr as usize), size, write) else { return false };
         self.check_storage(&range, size, write).is_ok()
-            && !self.pieces(range).flat_map(|piece| self.perms(piece)).any(|p| p.0 & PermBit::Execute as u8 != 0)
+            && self.union(&range) & PermBit::Execute as u8 == 0
     }
 
     // Store on behalf of generated code. Returns false if the interpreter should
     // do it instead, because the store faults or changes code.
     pub fn try_store(&mut self, addr: u64, val: u64, size: usize) -> bool {
         let Ok(range) = self.range(VirtAddr(addr as usize), size, Perm(0)) else { return false };
-        let code = self.pieces(range.clone()).flat_map(|piece| self.perms(piece)).any(|p| p.0 & PermBit::Execute as u8 != 0);
+        let code = self.union(&range) & PermBit::Execute as u8 != 0;
         !code && self.store_from(VirtAddr(addr as usize), &val.to_le_bytes()[..size]).is_ok()
     }
 
@@ -1577,6 +1692,38 @@ mod tests {
         assert_eq!(fork.dirty.len(), 1);
         fork.reset(&base);
         assert!(state(&fork) == state(&base));
+    }
+
+    // Lanes that wrote different blocks, or nothing at all, start the next case
+    // from the same state, and each of them still notes its own first write
+    #[test]
+    fn a_group_resets_together() {
+        const SMALL: usize = 0x20000;
+        let mut base = Mmu::new(SMALL, UninitMode::Word);
+        let blocks: Vec<VirtAddr> = (0..4).map(|_| base.alloc(0x400).unwrap()).collect();
+        for &block in &blocks { base.write_from(block, &[0x55; 0x400]).unwrap(); }
+        let state = |mmu: &Mmu| -> Vec<(u8, Perm)> { (0..SMALL).map(|at| (mmu.bytes(at..at + 1)[0], mmu.perm(at))).collect() };
+        let expected = state(&base);
+
+        let mut group = base.fork_lanes(GROUP);
+        for round in 0..130 {
+            for (i, lane) in group.iter_mut().enumerate() {
+                // The last lane writes nothing in most rounds
+                if i == 3 && round % 5 != 0 { continue; }
+                lane.write(VirtAddr(blocks[i].0 + round % 64 * 8 + i), 0xABCD_EF01u32).unwrap();
+                lane.set_perms(VirtAddr(blocks[(i + round) % 4].0 + 0x200), 16, Perm(PermBit::Read as u8)).unwrap();
+                lane.alloc(0x80).unwrap();
+            }
+            let [a, b, c, d] = &mut group[..] else { unreachable!() };
+            Mmu::reset_group([a, b, c, d], &base);
+            for (i, lane) in group.iter().enumerate() {
+                assert!(state(lane) == expected, "round {round} lane {i}");
+                assert_eq!(lane.allocations, base.allocations);
+                // The order of a list means nothing
+                let sorted = |mmu: &Mmu| { let mut list = mmu.dirty.clone(); list.sort(); list };
+                assert_eq!(sorted(lane), sorted(&group[0]));
+            }
+        }
     }
 
     #[test]

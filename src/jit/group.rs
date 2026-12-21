@@ -1,9 +1,12 @@
 // Runs four lanes from one snapshot and steers them back together.
 //
 // Each lane's scheduling key is (stack pointer, program counter) compared as
-// unsigned integers. The lane with the lowest key runs in shared scalar code
-// until it reaches or passes the highest key of the other unfinished lanes,
-// then the scheduler picks again.
+// unsigned integers. While all four agree, they run in vector code. Otherwise the
+// lane with the lowest key runs in shared scalar code until it reaches or passes
+// the highest key of the other unfinished lanes, then the scheduler picks again.
+//
+// If the lanes agree on a block that vector code cannot run, each lane runs that
+// block alone, and all of them try vector code again.
 
 use std::collections::HashSet;
 
@@ -12,8 +15,7 @@ use crate::emu::{Blocks, EmuExit, EngineKind, Emulator};
 use crate::jit::runtime::{WAIT_PC, WAIT_SP};
 use crate::jit::vector::{Turn, VectorEngine};
 use crate::jit::Engine;
-use crate::profile::{self, Activity};
-use crate::state::MODE;
+use crate::state::{MODE, PC};
 
 pub const LANES: usize = 4;
 
@@ -47,10 +49,26 @@ impl Group {
     }
 
     pub fn reset(&mut self, base: &Emulator) {
-        for lane in &mut self.lanes { lane.reset(base); }
-        let _scope = profile::scope(Activity::Reset);
-        let [a, b, c, d] = &mut self.lanes[..] else { unreachable!() };
-        Coverage::clear(&mut [&mut a.coverage, &mut b.coverage, &mut c.coverage, &mut d.coverage]);
+        Emulator::reset_group(&mut self.lanes, base);
+    }
+
+    // Whether all lanes can run the same code
+    fn agree(&self, keys: &[(u64, u64); LANES]) -> bool {
+        let state = |lane: &Emulator| (lane.regs.get(MODE), lane.memory.code_version);
+        let first = state(&self.lanes[0]);
+        (1..LANES).all(|i| keys[i] == keys[0] && state(&self.lanes[i]) == first)
+    }
+
+    fn run_vector(&mut self) -> Turn {
+        let edges = self.lanes[0].coverage.mode == Mode::Edges;
+        if self.vector.opts.edges != edges {
+            #[cfg(test)]
+            let stress = self.vector.opts.stress;
+            self.vector = Box::new(VectorEngine::new(&self.lanes[0]));
+            #[cfg(test)]
+            { self.vector.opts.stress = stress; }
+        }
+        self.vector.run(&mut self.lanes)
     }
 
     // Run all lanes until each one is finished. `settle` handles an exit of a
@@ -59,71 +77,40 @@ impl Group {
         let mut exits: [Option<EmuExit>; LANES] = std::array::from_fn(|_| None);
         let mut live = LANES;
         let mut last = LANES - 1;
-        let mut try_vector = true;
+        let sp = self.lanes[0].arch.abi().stack_pointer;
+        // Lanes that still have to run the block that stopped the vector code
+        let mut alone = 0..0;
         while live > 0 {
-            let mut keys = [(0u64, 0u64); LANES];
-            for i in 0..LANES {
-                if exits[i].is_none() {
-                    keys[i] = (self.lanes[i].sp(), self.lanes[i].pc());
-                }
-            }
-
-            if live == LANES && try_vector {
-                let (key0, mode0, version0) = (keys[0], self.lanes[0].regs.get(MODE), self.lanes[0].memory.code_version);
-                let aligned = (1..LANES).all(|i| {
-                    keys[i] == key0
-                        && self.lanes[i].regs.get(MODE) == mode0
-                        && self.lanes[i].memory.code_version == version0
+            let (lane, wait) = if let Some(lane) = alone.next() {
+                // Any key passes this one, so the lane stops after one block
+                (lane, (0, 0))
+            } else {
+                let keys: [_; LANES] = std::array::from_fn(|i| {
+                    let regs = &self.lanes[i].regs;
+                    if exits[i].is_none() { (regs.get(sp), regs.get(PC)) } else { (0, 0) }
                 });
-                if aligned {
-                    let want_edges = self.lanes[0].coverage.mode == Mode::Edges;
-                    if self.vector.opts.edges != want_edges {
-                        #[cfg(test)]
-                        let stress = self.vector.opts.stress;
-                        self.vector = Box::new(VectorEngine::new(&self.lanes[0]));
-                        #[cfg(test)]
-                        { self.vector.opts.stress = stress; }
-                    }
-                    match self.vector.run(&mut self.lanes) {
-                        Turn::Stuck => { try_vector = false; }
-                        Turn::Split => continue,
+                if live == LANES && self.agree(&keys) {
+                    match self.run_vector() {
+                        Turn::Stuck => alone = 0..LANES,
+                        Turn::Split => {}
                         Turn::Exits(batch) => {
-                            for i in 0..LANES {
-                                if let Some(exit) = batch[i].clone() {
-                                    if let Some(done) = settle(i, &mut self.lanes[i], exit) {
-                                        exits[i] = Some(done);
-                                        live -= 1;
-                                    }
-                                }
+                            for (i, exit) in batch.into_iter().enumerate() {
+                                let Some(exit) = exit else { continue };
+                                exits[i] = settle(i, &mut self.lanes[i], exit);
+                                live -= exits[i].is_some() as usize;
                             }
-                            continue;
                         }
                     }
+                    continue;
                 }
-            }
-
-            let mut chosen = None;
-            for step in 1..=LANES {
-                let i = (last + step) % LANES;
-                if exits[i].is_some() { continue; }
-                if chosen.is_none_or(|c| keys[i] < keys[c]) { chosen = Some(i); }
-            }
-            let lane = chosen.unwrap();
+                let others = |lane: usize| (1..=LANES).map(move |step| (lane + step) % LANES);
+                let lane = others(last).filter(|&i| exits[i].is_none()).min_by_key(|&i| keys[i]).unwrap();
+                let wait = others(lane).filter(|&i| i != lane && exits[i].is_none()).map(|i| keys[i]).max();
+                (lane, wait.unwrap_or((u64::MAX, u64::MAX)))
+            };
             last = lane;
 
-            let wait = if live == 1 {
-                (u64::MAX, u64::MAX)
-            } else {
-                let mut high = (0u64, 0u64);
-                for i in 0..LANES {
-                    if i != lane && exits[i].is_none() && keys[i] > high { high = keys[i]; }
-                }
-                high
-            };
-
             let emu = &mut self.lanes[lane];
-            let before_instret = emu.instret;
-            let before_key = keys[lane];
             emu.regs.set(WAIT_SP, wait.0);
             emu.regs.set(WAIT_PC, wait.1);
             emu.jit = self.engine.take();
@@ -134,15 +121,9 @@ impl Group {
             std::mem::swap(&mut emu.blocks, &mut self.blocks);
             self.engine = emu.jit.take();
 
-            if exit == EmuExit::Meeting {
-                if emu.instret != before_instret || (emu.sp(), emu.pc()) != before_key { try_vector = true; }
-                continue;
-            }
-            if let Some(done) = settle(lane, emu, exit) {
-                exits[lane] = Some(done);
-                live -= 1;
-            } else if emu.instret != before_instret || (emu.sp(), emu.pc()) != before_key {
-                try_vector = true;
+            if exit != EmuExit::Meeting {
+                exits[lane] = settle(lane, emu, exit);
+                live -= exits[lane].is_some() as usize;
             }
         }
         exits.map(Option::unwrap)
@@ -276,5 +257,53 @@ mod tests {
                 assert_eq!(lane.coverage.signature(), single.coverage.signature(), "lane {i} coverage");
             }
         }
+    }
+
+    // Vector code cannot run the floating-point instruction in the innermost
+    // function. The lanes must meet again right behind that block, and not only
+    // after the return from all functions.
+    #[test]
+    fn lanes_meet_right_after_a_block_that_vector_code_cannot_run() {
+        const FADD: u32 = 0x0220_F1D3; // fadd.d ft3, ft1, ft2
+        let (zero, ra, sp, s0, a0) = (0, 1, 2, 8, 10);
+        let ret = 0x0000_8067;
+        let mut program = vec![
+            addi(sp, sp, -16),        // 0x00: outer function
+            sd(ra, sp, 0),            // 0x04
+            jal(ra, 16),              // 0x08: call the inner function at 0x18
+            ld(ra, sp, 0),            // 0x0c
+            addi(sp, sp, 16),         // 0x10
+            jal(zero, 92),            // 0x14: go to the end at 0x70
+            addi(sp, sp, -16),        // 0x18: inner function
+            sd(ra, sp, 0),            // 0x1c
+            jal(ra, 72),              // 0x20: call the leaf at 0x68
+            addi(s0, zero, 200),      // 0x24: a long loop follows the call
+        ];
+        program.extend([addi(a0, a0, 3); 11]); // 0x28
+        program.extend([
+            addi(s0, s0, -1),         // 0x54
+            branch(1, s0, zero, -48), // 0x58: back to 0x28
+            ld(ra, sp, 0),            // 0x5c
+            addi(sp, sp, 16),         // 0x60
+            ret,                      // 0x64
+            FADD,                     // 0x68: leaf
+            ret,                      // 0x6c
+        ]);
+
+        let mut base = emulator(&program, UninitMode::Off);
+        let stack = base.memory.alloc(256).unwrap().0 as u64 + 256;
+        base.set_reg(Register::Sp, stack);
+        base.engine = EngineKind::Jit;
+        let mut group = Group::new(&base);
+        group.reset(&base);
+        for (value, lane) in group.lanes.iter_mut().enumerate() {
+            lane.coverage.mode = Mode::Edges;
+            lane.set_reg(Register::A0, value as u64);
+        }
+        let exits = group.run(|_, _, exit| Some(exit));
+        assert_eq!(exits, [const { EmuExit::Syscall }; LANES]);
+        let total: u64 = group.lanes.iter().map(|lane| lane.instret - base.instret).sum();
+        assert!(total > 4 * 200 * 13, "{total}");
+        assert!(group.vector.executed * 10 > total * 9, "{} of {total} instructions in vector code", group.vector.executed);
     }
 }

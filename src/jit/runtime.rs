@@ -615,13 +615,14 @@ pub fn write_thunks(opts: &mut Options, origin: usize) -> Vec<u8> {
     [code, rest.finish()].concat()
 }
 
-// Fill in the host slots of a lane
+// Fill in the host slots of a lane. They change only when the emulator moves.
+#[inline]
 pub fn prepare_slots(emu: &mut Emulator) {
-    let bank = emu.regs.bank().clone();
-    let counts = bank.counts(emu.memory.lane) as u64;
     let emulator = emu as *mut Emulator as u64;
+    if emu.regs.get(EMU) == emulator { return; }
+    let bank = emu.regs.bank().clone();
     for (slot, val) in [
-        (EMU, emulator), (COUNTS, counts), (HOST_MXCSR, MXCSR_DEFAULT), (LIMIT, emu.memory.len() as u64 - 8),
+        (EMU, emulator), (COUNTS, bank.counts(emu.memory.lane) as u64), (HOST_MXCSR, MXCSR_DEFAULT), (LIMIT, emu.memory.len() as u64 - 8),
     ] {
         emu.regs.set(slot, val);
     }

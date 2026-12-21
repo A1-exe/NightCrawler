@@ -124,6 +124,14 @@ impl Registers {
         unsafe { *self.base.add(slot * self.lanes) = val; }
     }
 
+    // Set a slot of all four lanes of a group. Any lane serves as `self`.
+    #[inline(always)]
+    pub fn set_row(&mut self, slot: usize, val: u64) {
+        assert!(slot < SLOTS + HOST_SLOTS && self.lanes == 4);
+        // SAFETY: the bank holds a row of four values for each slot
+        unsafe { *(self.bank.slots(0) as *mut [u64; 4]).add(slot) = [val; 4]; }
+    }
+
     // All guest state, including the floating-point environment
     pub fn save(&self) -> Vec<u64> {
         (0..=SLOTS).map(|slot| self.get(slot)).collect()

@@ -72,7 +72,7 @@ pub struct Analysis {
 // Decompose an address into `(base, constant offset, sum width)` by looking
 // through constant `Add`/`Sub` operations that cannot wrap differently from
 // the guest's pointer arithmetic.
-fn address_key(ops: &[Op], widths: &[u8], mut val: Val, word: u8) -> (Val, u64, u8) {
+pub fn address_key(ops: &[Op], widths: &[u8], mut val: Val, word: u8) -> (Val, u64, u8) {
     let mut offset = 0u64;
     if word == 64 {
         loop {

@@ -1,6 +1,6 @@
 # Roadmap
 
-**Status:** All six steps have commits on branch `vectorized`, and so does the work that followed the [profile of the whole system](#profile-of-the-whole-system). Steps 3 and 4 miss their speed targets, and the measurements of step 6 speak against all three of its ideas. No step is open. Next action: decide whether to merge the branch, and whether steps 3 and 4 deserve another attempt at their targets.
+**Status:** All six steps have commits on branch `vectorized`, and so do the [profile of the whole system](#profile-of-the-whole-system) and the round that moved [most instructions into vector code](#most-instructions-in-vector-code). Steps 3 and 4 miss their speed targets, and the measurements of step 6 speak against all three of its ideas. No step is open. Next action: decide whether to merge the branch, and whether `fuzz` should use `--engine vector` by default.
 
 NightCrawler runs programs for RISC-V, ARM, x86 and MIPS, each with 32 and 64 bits, on an interpreter and a scalar JIT. The work ahead makes it faster. Six steps lead there, in this order, and each one ends with numbers that a command can check.
 
@@ -147,7 +147,7 @@ Done when the JSON parser and Lua run at least 1.5 times as many cases per secon
 
 **Outcome.** Groups of four lanes run AVX2 code while they agree and scalar code while they do not. `--engine verify-vector` finds no difference between a lane and a single run on the JSON parser or on Lua for seven guests, in every mode for uninitialized memory. The step misses its speed target: vector groups reach 0.79 times the scalar JIT's cases per second on the JSON parser and 0.77 to 0.78 times on Lua. [vector.md](vector.md#results) holds later figures and their causes, and lists [where the engine departs from the directive](vector.md#differences-from-the-plan). Longer sessions have since found [two faults](#errors-that-this-work-exposed) that the checks of this step missed.
 
-The first groups ran scalar code only. Vector code then took over 50% of the parser's instructions and 16% of Lua's. The [profile of the whole system](#profile-of-the-whole-system) led to further gains.
+The first groups ran scalar code only. Vector code then took over 50% of the parser's instructions and 16% of Lua's. The [profile of the whole system](#profile-of-the-whole-system) led to further gains, and [a later round](#most-instructions-in-vector-code) raised both shares to 70% or more.
 
 ## 5. Memory
 
@@ -264,6 +264,56 @@ The new sessions reached code that earlier checks had missed, and four older fau
 - **The wrong input in a crash report.** The fuzzer shortens each new corpus entry by cutting parts out. If such a shorter input crashed, the fuzzer saved the input as it was before the cut, and that one does not crash. This fault dates from the first version of the fuzzer.
 
 My sessions of `--engine verify-vector` had 3,000 to 5,000 cases for Lua, too few to reach the second fault. They now run 20,000 cases for each of seven guests and five seeds, and a second check compares the corpus, the edges and the faults of whole sessions between both engines. New tests reproduce all four faults.
+
+## Most instructions in vector code
+
+Groups exist to run four inputs at once, yet after the profile above vector code still ran fewer than half of the guest's instructions. This round raised that share. `--profile on` counts the instructions of both kinds of code. All sessions use seed 2, with 40,000 cases for the JSON parser and 20,000 for Lua:
+
+| Program | Before | After |
+| --- | --- | --- |
+| JSON parser, rv64gc library | 42% | 70% |
+| Lua, RISC-V | 42% | 74% |
+| Lua, AArch64 | 43% | 77% |
+| Lua, 32-bit ARM | 47% | 79% |
+| Lua, i386 | 31% | 75% |
+| Lua, x86-64 | 32% | 74% |
+| Lua, MIPS o32 | 39% | 74% |
+| Lua, MIPS n64, little endian | 46% | 79% |
+
+The [simulation](vector.md#expected-gain) puts the limit of this design at 77% and 78%. Short sessions stay below these figures: after 3,000 Lua cases on RISC-V, the share reaches 55%, where it was 4% before.
+
+| Cause | Change |
+| --- | --- |
+| The trials that shorten a new corpus entry ran one at a time | The fuzzer predicts four trials and [runs them as a group](vector.md#the-scheduler) |
+| After a block without vector form, the scheduler compared old positions, and lanes ran ahead of each other through whole functions | Each lane runs that one block, and then the group tries vector code again |
+| Accesses to different addresses went through scalar checks, one lane after the other | Vector instructions check all four |
+| Every access asked again whether the lanes agree on its pointer | [Shared base registers](vector.md#lanes-in-memory) keep the answer |
+| Each block brought its own constants into the cache | All blocks share one pool |
+| A group reset its lanes one after the other | One store restores a word of all lanes |
+| Heap blocks and stack frames changed their permissions byte by byte, and each entry into translated code updated reference counts | Whole words, and no reference counts. This helps both engines |
+
+The speed in median cases per second, from five sessions of the build before and the build after in alternation, or seven for the JSON parser with the rv64gc library:
+
+| Session | JIT before | JIT after | Groups before | Groups after |
+| --- | --- | --- | --- | --- |
+| JSON parser, rv64gc library, seed 1 | 80,620 | 83,690 | 62,460 | 70,930 |
+| JSON parser, rv64gc library, seed 2 | 71,290 | 72,090 | 53,910 | 62,220 |
+| The same with 250,000 cases | 87,950 | 89,210 | 70,210 | 80,090 |
+| JSON parser, Ubuntu's library, seed 2 | 54,370 | 55,670 | 44,210 | 50,720 |
+| Lua, RISC-V | 6,080 | 6,420 | 5,290 | 5,570 |
+| Lua, AArch64 | 6,850 | 7,010 | 5,740 | 5,930 |
+| Lua, 32-bit ARM | 5,720 | 6,210 | 4,910 | 5,700 |
+| Lua, x86-64 | 5,270 | 5,560 | 4,600 | 4,770 |
+
+The sessions with 250,000 cases ran three times each, and Lua ran 6,000 cases. Groups gained 3% to 16%, and the JIT 1% to 9%. In these short sessions, groups reach 0.85 to 0.92 times the JIT's speed. Longer ones favor them: with 60,000 Lua cases, they reach 1.00 to 1.07 times its speed. [vector.md](vector.md#results) holds those figures and explains why step 4 still misses its target of 1.5.
+
+Three faults came to light:
+
+- **Different edges at a case limit.** A group claimed and evaluated its four cases at once. If the limit fell inside the group, a session on AArch64 ended with 3,423 edges on one engine and 3,426 on the other. Each case now counts in its turn, and a test compares both engines at 24 limits in a row.
+- **Needless turns in scalar code.** A Rust function that ended a block without an error reported that vector code cannot run the block, so each lane ran one more block alone. The results were correct, but the group lost time.
+- **A race in the test suite.** Two tests compiled the same program to the same file at once, and one of them could read it half written. The compiler now writes to a private file, and the test renames it.
+
+[`demo/`](../demo/README.md) shows the result on all twelve guests: groups find a heap overflow in a small image parser on each of them.
 
 ## Measurements
 

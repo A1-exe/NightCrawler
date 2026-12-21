@@ -13,16 +13,18 @@
 //   ymm0..ymm12  allocated values          ymm13, ymm14   temporaries
 //   ymm15        always zero
 
+use std::cell::Cell;
 use std::sync::Arc;
 
 use crate::coverage::{branch_index, Mode, EDGE_FACTOR, EDGE_SHIFT, HASHED};
 use crate::emu::{Blocks, EmuExit, Emulator};
-use crate::il::opt::{Analysis, Plan, NEVER};
+use crate::hash::FastMap;
+use crate::il::opt::{address_key, Analysis, Plan, NEVER};
 use crate::il::{self, Block, Code, Helper, Op, Stop, Val, KEEP_MODE, NO_OPERAND};
 use crate::jit::asm::*;
 use crate::jit::group::LANES;
 use crate::jit::runtime::*;
-use crate::jit::{Cache, Core, Enter, Entry, MAX_BUDGET};
+use crate::jit::{Cache, Core, Enter, Entry, Found, MAX_BUDGET};
 use crate::mmu::{UninitMode, WINDOW_32};
 use crate::profile::{self, Activity, Amount};
 use crate::state::{MODE, PC, SLOTS};
@@ -51,15 +53,19 @@ pub struct VecThunks {
     pub helper: usize,
     pub eval: usize,
     pub call: usize,
+    // Space for the pool of constants
+    pub pool: usize,
     // 32-byte aligned constants
     pub readable: usize,
     pub writable: usize,
     pub fresh: usize,
     pub fresh_xor_writable: usize,
     pub minus_one: usize,
-    // Per-offset 32-byte permission and byte masks for 8, 16, 32 bits
-    pub read_mask: [usize; 3],
-    pub byte_mask: [usize; 3],
+    // For 8, 16 and 32 bits, and for each offset in a word: a mask, followed by
+    // the shuffle that moves the value to the start of its word or back.
+    // Loads test permissions with their mask, stores select bytes with it.
+    pub narrow_load: [usize; 3],
+    pub narrow_store: [usize; 3],
 }
 
 // ---- Rust helpers called by vector thunks ----
@@ -191,9 +197,29 @@ extern "C" fn vec_call(slots: *mut u64, func: il::Function) {
 
 const SAVED_G: [u8; 6] = [RSI, RDI, R8, R9, R10, R11];
 
+// Registers for the offsets of accesses that differ between the lanes
+const EACH: [u8; LANES] = [RAX, RCX, R8, R9];
+
+// Constants for accesses to a different address in each lane
+#[derive(Default)]
+struct EachConsts {
+    readable: usize,
+    // Low three bits of an address, the bit above them, and the lanes' offsets
+    low: usize,
+    eight: usize,
+    words: usize,
+    lanes: usize,
+    // For 16 and 32 bits: distance to the last byte of the access
+    last: [usize; 2],
+    // For 8, 16 and 32 bits: permissions and bits of a value at the start of a word
+    readable_low: [usize; 3],
+    value: [usize; 3],
+}
+
 struct ThunkWriter<'a> {
     a: Asm,
     opts: &'a Options,
+    each: EachConsts,
 }
 
 impl ThunkWriter<'_> {
@@ -207,17 +233,22 @@ impl ThunkWriter<'_> {
         at
     }
 
-    fn emit_mask_table(&mut self, size: usize, fill: u8) -> usize {
-        self.a.align(32);
-        let at = self.a.here();
+    fn narrow_table(&mut self, size: usize, store: bool) -> usize {
+        let mut at = None;
         for off in 0..=8 - size {
-            let mut row = [0u8; 32];
-            for lane in 0..LANES {
-                for b in 0..size { row[lane * 8 + off + b] = fill; }
+            let (mut mask, mut shuffle) = ([0u8; 32], [0x80u8; 32]);
+            for (lane, b) in (0..LANES).flat_map(|lane| (0..size).map(move |b| (lane, b))) {
+                // A shuffle reaches the 16 bytes around each byte
+                let start = (lane % 2 * 8) as u8;
+                mask[lane * 8 + off + b] = if store { 0xFF } else { 0x04 };
+                let (to, from) = if store { (off + b, b) } else { (b, off + b) };
+                shuffle[lane * 8 + to] = start + from as u8;
             }
-            for b in row { self.a.byte(b); }
+            let row = self.emit_row(mask);
+            self.emit_row(shuffle);
+            at.get_or_insert(row);
         }
-        at
+        at.unwrap()
     }
 
     fn save(&mut self) {
@@ -252,73 +283,73 @@ impl ThunkWriter<'_> {
         self.a.ret();
     }
 
+    // Offsets of four accesses of `w` bits at the addresses in ymm14, for `EACH`.
+    // Narrow accesses find the position of their value inside its word, in bits,
+    // in the slots at ARGS + 3. Jumps to `slow` if an access leaves its word or
+    // the guest's memory.
+    fn locate_each(&mut self, w: u8, slow: Label) {
+        // A limit below 2^63 allows a signed comparison, and the sign bit
+        // catches the addresses above that
+        self.a.vpbroadcastq(Y_TEMP, self.slot(LIMIT));
+        self.a.vop38(true, 0x37, Y_TEMP, Y_TEMP2, Rm::R(Y_TEMP));
+        self.a.vop(true, 0xEB, Y_TEMP, Y_TEMP, Rm::R(Y_TEMP2));
+        self.a.vmovmskpd(RAX, Y_TEMP);
+        self.a.test(32, Rm::R(RAX), RAX);
+        self.a.jump_if(Cond::NotEqual, slow);
+        if w > 8 {
+            self.a.vop(true, 0xDB, Y_TEMP, Y_TEMP2, Rm::At(self.each.low));
+            if w < 64 { self.a.vop(true, 0xD4, Y_TEMP, Y_TEMP, Rm::At(self.each.last[w.trailing_zeros() as usize - 4])); }
+            self.a.vptest(true, Y_TEMP, Rm::At(if w == 64 { self.each.low } else { self.each.eight }));
+            self.a.jump_if(Cond::NotEqual, slow);
+        }
+        if w < 64 {
+            self.a.vop(true, 0xDB, Y_TEMP, Y_TEMP2, Rm::At(self.each.low));
+            self.a.vshift(true, Shift::Shl, 64, Y_TEMP, Y_TEMP, 3);
+            self.a.vstore(true, self.slot(ARGS + 3), Y_TEMP);
+        }
+        // offset = (addr & !7) * 4 + lane * 8
+        self.a.vshift(true, Shift::Shl, 64, Y_TEMP2, Y_TEMP2, 2);
+        self.a.vop(true, 0xDB, Y_TEMP2, Y_TEMP2, Rm::At(self.each.words));
+        self.a.vop(true, 0xEB, Y_TEMP2, Y_TEMP2, Rm::At(self.each.lanes));
+        self.a.vstore(true, self.slot(ARGS), Y_TEMP2);
+        for (lane, at) in EACH.into_iter().enumerate() { self.a.load(64, at, self.lane_slot(ARGS, lane)); }
+    }
+
+    // Collect one word per lane in ymm13. Four small stores and a load of all
+    // their bytes would stall the processor.
+    fn collect(&mut self, base: u8) {
+        let word = |lane: usize| indexed(base, EACH[lane], 1, 0);
+        self.a.vmov_from(64, Y_TEMP, word(0));
+        self.a.vpinsrq(Y_TEMP, Y_TEMP, word(1), 1);
+        self.a.vmov_from(64, Y_TEMP2, word(2));
+        self.a.vpinsrq(Y_TEMP2, Y_TEMP2, word(3), 1);
+        self.a.vinserti128(Y_TEMP, Y_TEMP, Rm::R(Y_TEMP2), 1);
+    }
+
     // Divergent load: ymm14 = addresses, RDX = wide -> ymm13 = values, CF=1 on failure
     fn load_each(&mut self, w: u8) {
         let size = w as i32 / 8;
-        self.a.vstore(true, self.slot(ARGS + 1), Y_TEMP2);
         let slow = self.a.label();
-        self.a.push(RSI);
-        self.a.push(RDI);
-        self.a.push(R8);
-        self.a.push(R9);
-        if w == 64 { self.a.constant(R9, 0x0404_0404_0404_0404); }
-        for lane in 0..LANES {
-            self.a.load(64, RAX, self.lane_slot(ARGS + 1, lane));
-            self.a.alu(Alu::Cmp, 64, RAX, self.slot(LIMIT));
-            self.a.jump_if(Cond::Above, slow);
-            if w == 64 {
-                self.a.test_imm(8, Rm::R(RAX), 7);
-                self.a.jump_if(Cond::NotEqual, slow);
-                // offset = addr * 4 + lane * 8
-                self.a.lea(64, RSI, indexed(RAX, RAX, 1, 0));
-                self.a.lea(64, RSI, indexed(RSI, RSI, 1, (lane * 8) as i32));
-            } else {
-                self.a.load(32, RCX, Rm::R(RAX));
-                self.a.alu_imm(Alu::And, 32, Rm::R(RCX), 7);
-                if w > 8 {
-                    self.a.alu_imm(Alu::Cmp, 32, Rm::R(RCX), 8 - size);
-                    self.a.jump_if(Cond::Above, slow);
-                }
-                self.a.mov(RSI, RAX);
-                self.a.alu(Alu::Sub, 64, RSI, Rm::R(RCX));
-                self.a.lea(64, RSI, indexed(RCX, RSI, 4, (lane * 8) as i32));
-            }
-            let perms = indexed(R13, RSI, 1, 0);
-            match w {
-                8 => {
-                    self.a.test_imm(8, perms, 4);
-                    self.a.jump_if(Cond::Equal, slow);
-                }
-                16 | 32 => {
-                    let bits = if w == 16 { 0x0404 } else { 0x0404_0404 };
-                    self.a.load(w, R8, perms);
-                    self.a.alu_imm(Alu::And, 32, Rm::R(R8), bits);
-                    self.a.alu_imm(Alu::Cmp, 32, Rm::R(R8), bits);
-                    self.a.jump_if(Cond::NotEqual, slow);
-                }
-                _ => {
-                    self.a.mov(R8, R9);
-                    self.a.alu(Alu::And, 64, R8, perms);
-                    self.a.alu(Alu::Cmp, 64, R8, Rm::R(R9));
-                    self.a.jump_if(Cond::NotEqual, slow);
-                }
-            }
-            self.a.load(w, RDI, indexed(R12, RSI, 1, 0));
-            self.a.store(64, self.lane_slot(ARGS, lane), RDI);
+        self.a.vstore(true, self.slot(ARGS + 1), Y_TEMP2);
+        self.locate_each(w, slow);
+        self.collect(R13);
+        if w == 64 {
+            self.a.vptest(true, Y_TEMP, Rm::At(self.each.readable));
+        } else {
+            self.a.vload(true, Y_TEMP2, Rm::At(self.each.readable_low[w.trailing_zeros() as usize - 3]));
+            self.a.vpsllvq(Y_TEMP2, Y_TEMP2, self.slot(ARGS + 3));
+            self.a.vptest(true, Y_TEMP, Rm::R(Y_TEMP2));
         }
-        self.a.pop(R9);
-        self.a.pop(R8);
-        self.a.pop(RDI);
-        self.a.pop(RSI);
-        self.a.vload(true, Y_TEMP, self.slot(ARGS));
+        self.a.jump_if(Cond::AboveEqual, slow);
+        self.collect(R12);
+        if w < 64 {
+            self.a.vpsrlvq(Y_TEMP, Y_TEMP, self.slot(ARGS + 3));
+            self.a.vop(true, 0xDB, Y_TEMP, Y_TEMP, Rm::At(self.each.value[w.trailing_zeros() as usize - 3]));
+        }
         self.a.clear_carry();
         self.a.ret();
 
         self.a.bind(slow);
-        self.a.pop(R9);
-        self.a.pop(R8);
-        self.a.pop(RDI);
-        self.a.pop(RSI);
         self.save();
         self.a.mov(RDI, RBP);
         self.a.constant(RSI, size as u64);
@@ -362,9 +393,9 @@ impl ThunkWriter<'_> {
                 self.a.push(RSI);
                 self.a.push(RDI);
                 self.a.load(32, RSI, Rm::R(RCX));
-                self.a.shift_imm(Shift::Shl, 32, Rm::R(RSI), 5);
+                self.a.shift_imm(Shift::Shl, 32, Rm::R(RSI), 6);
                 let idx = w.trailing_zeros() as usize - 3;
-                self.a.lea(64, RDI, Rm::At(vt.byte_mask[idx]));
+                self.a.lea(64, RDI, Rm::At(vt.narrow_store[idx]));
                 let mask_rm = indexed(RDI, RSI, 1, 0);
                 self.a.vload(true, Y_TEMP2, indexed(R13, RDX, 4, 0));
                 self.a.vop(true, 0xEF, Y_TEMP2, Y_TEMP2, Rm::At(vt.fresh));
@@ -381,14 +412,11 @@ impl ThunkWriter<'_> {
                     self.a.vop(true, 0xEF, Y_TEMP2, Y_TEMP2, indexed(R13, RDX, 4, 0));
                     self.a.vstore(true, indexed(R13, RDX, 4, 0), Y_TEMP2);
                 }
-                // Merge shifted values into the data row
-                self.a.shift_imm(Shift::Shl, 32, Rm::R(RCX), 3);
-                self.a.vmov_from(32, Y_TEMP2, Rm::R(RCX));
-                self.a.vop(true, 0xF3, Y_TEMP, Y_TEMP, Rm::R(Y_TEMP2));
-                self.a.vload(true, Y_TEMP2, indexed(R12, RDX, 4, 0));
-                self.a.vop(true, 0xEF, Y_TEMP, Y_TEMP, Rm::R(Y_TEMP2));
-                self.a.vop(true, 0xDB, Y_TEMP, Y_TEMP, mask_rm);
-                self.a.vop(true, 0xEF, Y_TEMP2, Y_TEMP2, Rm::R(Y_TEMP));
+                // Merge the values into the words
+                self.a.vop38(true, 0x00, Y_TEMP, Y_TEMP, indexed(RDI, RSI, 1, 32));
+                self.a.vload(true, Y_TEMP2, mask_rm);
+                self.a.vop(true, 0xDF, Y_TEMP2, Y_TEMP2, indexed(R12, RDX, 4, 0));
+                self.a.vop(true, 0xEB, Y_TEMP2, Y_TEMP2, Rm::R(Y_TEMP));
                 self.a.vstore(true, indexed(R12, RDX, 4, 0), Y_TEMP2);
                 self.a.pop(RDI);
                 self.a.pop(RSI);
@@ -418,56 +446,37 @@ impl ThunkWriter<'_> {
         self.a.vstore(true, self.slot(ARGS + 1), Y_TEMP2);
         self.a.vstore(true, self.slot(ARGS + 2), Y_TEMP);
         let slow = self.a.label();
-        let regs = [R8, R9, R10, R11];
-        for g in regs { self.a.push(g); }
-        self.a.push(RSI);
-        for lane in 0..LANES {
-            let off_reg = regs[lane];
-            self.a.load(64, RAX, self.lane_slot(ARGS + 1, lane));
-            self.a.alu(Alu::Cmp, 64, RAX, self.slot(LIMIT));
-            self.a.jump_if(Cond::Above, slow);
-            if w == 64 {
-                self.a.test_imm(8, Rm::R(RAX), 7);
-                self.a.jump_if(Cond::NotEqual, slow);
-                self.a.lea(64, off_reg, indexed(RAX, RAX, 1, 0));
-                self.a.lea(64, off_reg, indexed(off_reg, off_reg, 1, (lane * 8) as i32));
-            } else {
-                self.a.load(32, RCX, Rm::R(RAX));
-                self.a.alu_imm(Alu::And, 32, Rm::R(RCX), 7);
-                if w > 8 {
-                    self.a.alu_imm(Alu::Cmp, 32, Rm::R(RCX), 8 - size);
-                    self.a.jump_if(Cond::Above, slow);
-                }
-                self.a.mov(RSI, RAX);
-                self.a.alu(Alu::Sub, 64, RSI, Rm::R(RCX));
-                self.a.lea(64, off_reg, indexed(RCX, RSI, 4, (lane * 8) as i32));
-            }
-            let perms = indexed(R13, off_reg, 1, 0);
-            match w {
-                64 => {
-                    self.a.load(64, RDX, perms);
-                    self.a.alu(Alu::Cmp, 64, RDX, Rm::At(vt.writable));
-                }
-                16 => {
-                    self.a.load(16, RDX, perms);
-                    self.a.alu_imm(Alu::Cmp, 32, Rm::R(RDX), 0x0606);
-                }
-                _ => self.a.alu_imm(Alu::Cmp, w, perms, 0x0606_0606),
-            }
-            self.a.jump_if(Cond::NotEqual, slow);
+        self.locate_each(w, slow);
+        self.collect(R13);
+        self.a.vop(true, 0xEF, Y_TEMP, Y_TEMP, Rm::At(vt.writable));
+        if w == 64 {
+            self.a.vptest(true, Y_TEMP, Rm::R(Y_TEMP));
+        } else {
+            self.a.vload(true, Y_TEMP2, Rm::At(self.each.value[w.trailing_zeros() as usize - 3]));
+            self.a.vpsllvq(Y_TEMP2, Y_TEMP2, self.slot(ARGS + 3));
+            self.a.vptest(true, Y_TEMP, Rm::R(Y_TEMP2));
         }
-        for lane in 0..LANES {
-            self.a.load(64, RAX, self.lane_slot(ARGS + 2, lane));
-            self.a.store(w, indexed(R12, regs[lane], 1, 0), RAX);
+        self.a.jump_if(Cond::NotEqual, slow);
+        if w == 64 {
+            self.a.vload(true, Y_TEMP, self.slot(ARGS + 2));
+            self.a.vextracti128(Y_TEMP2, Y_TEMP);
+            for (lane, at) in EACH.into_iter().enumerate() {
+                let (from, into) = ([Y_TEMP, Y_TEMP2][lane / 2], indexed(R12, at, 1, 0));
+                if lane % 2 == 0 { self.a.vmov_to(64, into, from); } else { self.a.vpextrq(into, from, 1); }
+            }
+        } else {
+            for (lane, at) in EACH.into_iter().enumerate() {
+                self.a.load(32, RDX, self.lane_slot(ARGS + 1, lane));
+                self.a.alu_imm(Alu::And, 32, Rm::R(RDX), 7);
+                self.a.alu(Alu::Add, 64, at, Rm::R(RDX));
+                self.a.load(64, RDX, self.lane_slot(ARGS + 2, lane));
+                self.a.store(w, indexed(R12, at, 1, 0), RDX);
+            }
         }
-        self.a.pop(RSI);
-        for g in regs.into_iter().rev() { self.a.pop(g); }
         self.a.clear_carry();
         self.a.ret();
 
         self.a.bind(slow);
-        self.a.pop(RSI);
-        for g in regs.into_iter().rev() { self.a.pop(g); }
         self.save();
         self.a.mov(RDI, RBP);
         self.a.constant(RSI, size as u64);
@@ -524,16 +533,27 @@ impl ThunkWriter<'_> {
 
 pub fn write_vector_thunks(opts: &mut Options, origin: usize) -> (Vec<u8>, VecThunks) {
     let mut vt = VecThunks::default();
-    let mut w = ThunkWriter { a: Asm::new(origin), opts };
+    let mut w = ThunkWriter { a: Asm::new(origin), opts, each: EachConsts::default() };
     vt.readable = w.emit_row([0x04; 32]);
     vt.writable = w.emit_row([0x06; 32]);
     vt.fresh = w.emit_row([0x0A; 32]);
     vt.fresh_xor_writable = w.emit_row([0x0A ^ 0x06; 32]);
     vt.minus_one = w.emit_row([0xFF; 32]);
     for (i, size) in [1, 2, 4].into_iter().enumerate() {
-        vt.read_mask[i] = w.emit_mask_table(size, 0x04);
-        vt.byte_mask[i] = w.emit_mask_table(size, 0xFF);
+        vt.narrow_load[i] = w.narrow_table(size, false);
+        vt.narrow_store[i] = w.narrow_table(size, true);
     }
+    let word = |w: &mut ThunkWriter, val: u64| w.emit_row([val.to_le_bytes(); LANES].concat().try_into().unwrap());
+    w.each = EachConsts {
+        readable: vt.readable,
+        low: word(&mut w, 7),
+        eight: word(&mut w, 8),
+        words: word(&mut w, !31),
+        lanes: w.emit_row([0u64, 8, 16, 24].map(u64::to_le_bytes).concat().try_into().unwrap()),
+        last: [1, 3].map(|last| word(&mut w, last)),
+        readable_low: [0x04, 0x0404, 0x0404_0404].map(|perms| word(&mut w, perms)),
+        value: [0xFF, 0xFFFF, 0xFFFF_FFFF].map(|bits| word(&mut w, bits)),
+    };
 
     let start = |w: &mut ThunkWriter| {
         w.a.align(16);
@@ -616,7 +636,11 @@ pub fn write_vector_thunks(opts: &mut Options, origin: usize) -> (Vec<u8>, VecTh
     opts.thunks.dispatch = vt.dispatch;
     let mut rest = Asm::new(origin + code.len());
     emit_dispatch(&mut rest, opts, RAX);
-    ([code, rest.finish()].concat(), vt)
+    let mut code = [code, rest.finish()].concat();
+    code.resize((origin + code.len()).next_multiple_of(64) - origin, 0);
+    vt.pool = origin + code.len();
+    code.resize(code.len() + Pool::SIZE, 0);
+    (code, vt)
 }
 
 // ---- Vector block compiler ----
@@ -655,12 +679,58 @@ struct Exit {
     end: u32,
 }
 
+// Host registers that hold addresses on which the lanes agreed. The thunks for
+// memory accesses and the calls of Rust functions leave them alone.
+const BASES: [u8; 4] = [R14, RSI, RDI, R10];
+
+// Stands in a base register after the lanes disagreed. Every address made from
+// it fails the bounds check.
+const DISAGREED: u64 = 1 << 63;
+
+// A base register, and the distance to the address of an access
+#[derive(Clone, Copy)]
+struct Base {
+    val: Val,
+    offset: i32,
+    // The address has 32 bits
+    narrow: bool,
+}
+
+// How an access gets its address
+#[derive(Clone, Copy)]
+enum Target {
+    // RAX holds the address of all lanes
+    Uniform,
+    // A YMM register holds the addresses. If the lanes agree, later accesses
+    // want to use the base.
+    Lanes { y: u8, base: Option<Base> },
+    // The lanes agreed on the base in this register before
+    Known { reg: u8, base: Base, addr: Addr },
+}
+
+// Addresses of all lanes, for code that runs only if they differ
+#[derive(Clone, Copy)]
+enum Addr {
+    At(Src),
+    Sum(Src, u64, u8),
+}
+
+// Path for an access where the lanes disagree
+#[derive(Clone, Copy)]
+struct Divergent {
+    at: Label,
+    addr: Addr,
+    // Base register to spoil
+    spoils: Option<u8>,
+}
+
 #[derive(Clone, Copy)]
 enum Cold {
-    LoadUniform { slow: Label, back: Label, dst: u8, w: u8, extend: u8, wide: u64, exit: Exit },
-    LoadDivergent { at: Label, back: Label, addr: Src, dst: u8, w: u8, extend: u8, wide: u64, exit: Exit },
-    StoreUniform { slow: Label, back: Label, val: Src, val_mask: MaskKind, w: u8, exit: Exit },
-    StoreDivergent { at: Label, back: Label, addr: Src, val: Src, val_mask: MaskKind, w: u8, exit: Exit },
+    // `check` names a base register that may hold DISAGREED
+    LoadUniform { slow: Label, back: Label, dst: u8, w: u8, extend: u8, wide: u64, exit: Exit, check: Option<(u8, Label)> },
+    LoadDivergent { path: Divergent, back: Label, dst: u8, w: u8, extend: u8, wide: u64, exit: Exit },
+    StoreUniform { slow: Label, back: Label, val: Src, val_mask: MaskKind, w: u8, exit: Exit, check: Option<(u8, Label)> },
+    StoreDivergent { path: Divergent, back: Label, val: Src, val_mask: MaskKind, w: u8, exit: Exit },
     Branch {
         at: Label, from: u64, target: u64, not_taken: u64,
         taken_mode: Option<u64>, not_taken_mode: Option<u64>,
@@ -683,6 +753,8 @@ pub struct Workspace {
     next: Vec<u32>,
     masks: Vec<MaskKind>,
     uniform: Vec<Option<Uniform>>,
+    // Number of accesses that use a value as their base
+    shared: Vec<u32>,
     waiting: Vec<(u8, Val)>,
     states: Vec<(u8, Src, MaskKind)>,
     cold: Vec<Cold>,
@@ -700,6 +772,7 @@ impl Workspace {
             next: Vec::new(),
             masks: Vec::new(),
             uniform: Vec::new(),
+            shared: Vec::new(),
             waiting: Vec::new(),
             states: Vec::new(),
             cold: Vec::new(),
@@ -717,6 +790,36 @@ impl Workspace {
 
 pub struct Unit {
     pub cold: usize,
+}
+
+// Constants that all blocks share. Without it, each block would bring its own
+// copies into the cache.
+pub struct Pool {
+    rows: FastMap<[u64; 4], usize>,
+    // Free part of the code area for more of them
+    next: usize,
+    end: usize,
+    write: *mut u8,
+}
+
+impl Pool {
+    const SIZE: usize = 64 << 10;
+
+    fn new(core: &Core, start: usize) -> Self {
+        Self { rows: FastMap::default(), next: start, end: start + Self::SIZE, write: core.pages.write }
+    }
+
+    // Offset of the constant in the code area, if the pool holds it or has room
+    fn find(&mut self, row: [u64; 4]) -> Option<usize> {
+        if let Some(&at) = self.rows.get(&row) { return Some(at); }
+        if self.next == self.end { return None; }
+        let at = self.next;
+        self.next += 32;
+        self.rows.insert(row, at);
+        // SAFETY: the pool lies in the code area, and no block uses this row yet
+        unsafe { (self.write.add(at) as *mut [u64; 4]).write(row); }
+        Some(at)
+    }
 }
 
 // Reject blocks that vector code does not handle (floating point, FP calls, or
@@ -780,6 +883,13 @@ fn analyze_uniform(block: &Block, opts: &Options, out: &mut Vec<Option<Uniform>>
     needs_rbx
 }
 
+// Split an address into a value and a constant distance
+fn base_of(block: &Block, info: &Analysis, opts: &Options, addr: Val) -> Option<Base> {
+    let (val, offset, width) = address_key(&block.ops, &info.widths, addr, opts.word);
+    let offset = if width == 32 { offset as i32 as i64 } else { offset as i64 };
+    (val != NO_OPERAND && offset.abs() < 1 << 30).then_some(Base { val, offset: offset as i32, narrow: width == 32 })
+}
+
 struct Gen<'a> {
     a: &'a mut Asm,
     block: &'a Arc<Block>,
@@ -792,6 +902,10 @@ struct Gen<'a> {
     next: &'a mut Vec<u32>,
     masks: &'a mut Vec<MaskKind>,
     uniform: &'a [Option<Uniform>],
+    shared: &'a [u32],
+    // Values in the registers of BASES, and the register to replace next
+    bases: [Val; BASES.len()],
+    turn: usize,
     slots: [Val; SLOTS],
     waiting: &'a mut Vec<(u8, Val)>,
     states: &'a mut Vec<(u8, Src, MaskKind)>,
@@ -799,6 +913,7 @@ struct Gen<'a> {
     cold: &'a mut Vec<Cold>,
     links: &'a mut Vec<Link>,
     consts: &'a mut Vec<([u64; 4], Label)>,
+    pool: &'a mut Pool,
     first_link: usize,
     i: usize,
     pc: u64,
@@ -815,6 +930,7 @@ pub fn compile(
     block: &Arc<Block>,
     opts: &Options,
     vt: &VecThunks,
+    pool: &mut Pool,
     (origin, far): (usize, usize),
     first_link: usize,
     table: u64,
@@ -827,6 +943,12 @@ pub fn compile(
     }
     let _scope = profile::scope(Activity::Generate);
     let needs_rbx = analyze_uniform(block, opts, &mut work.uniform);
+    work.shared.clear();
+    work.shared.resize(count, 0);
+    for op in &block.ops {
+        if !matches!(op.code, Code::Load | Code::Store) || work.uniform[op.a as usize].is_some() { continue; }
+        if let Some(base) = base_of(block, &work.info, opts, op.a) { work.shared[base.val as usize] += 1; }
+    }
     work.reset(origin);
     work.places.clear();
     work.places.resize(count, NOWHERE);
@@ -850,6 +972,9 @@ pub fn compile(
         next: &mut work.next,
         masks: &mut work.masks,
         uniform: &work.uniform,
+        shared: &work.shared,
+        bases: [NO_OPERAND; BASES.len()],
+        turn: 0,
         slots: [NO_OPERAND; SLOTS],
         waiting: &mut work.waiting,
         states: &mut work.states,
@@ -857,6 +982,7 @@ pub fn compile(
         cold: &mut work.cold,
         links: &mut work.links,
         consts: &mut work.consts,
+        pool,
         first_link,
         i: 0,
         pc: block.pc,
@@ -920,13 +1046,13 @@ pub fn compile(
         let (reads_lo, reads_hi) = (block.reads as u64, (block.reads >> 64) as u64);
         if reads_lo != 0 {
             let mask = gen.const_u64(reads_lo);
-            gen.a.vptest(true, Y_TEMP, Rm::Label(mask));
+            gen.a.vptest(true, Y_TEMP, mask);
             gen.a.jump_if(Cond::NotEqual, slow);
         }
         if reads_hi != 0 {
             let mask = gen.const_u64(reads_hi);
             gen.a.vload(true, Y_TEMP2, gen.slot(LIVE + 1));
-            gen.a.vptest(true, Y_TEMP2, Rm::Label(mask));
+            gen.a.vptest(true, Y_TEMP2, mask);
             gen.a.jump_if(Cond::NotEqual, slow);
         }
         gen.a.constant(RAX, table);
@@ -966,19 +1092,35 @@ impl Gen<'_> {
     fn lane_slot(&self, slot: usize, lane: usize) -> Rm { mem(RBP, (slot * 32 + lane * 8) as i32) }
     fn spill_slot(&self, at: u8) -> Rm { mem(RSP, at as i32 * 32) }
 
-    fn const_row(&mut self, row: [u64; 4]) -> Label {
-        if let Some(&(_, label)) = self.consts.iter().find(|&&(r, _)| r == row) { return label; }
+    fn const_row(&mut self, row: [u64; 4]) -> Rm {
+        if let Some(at) = self.pool.find(row) { return Rm::At(at); }
+        if let Some(&(_, label)) = self.consts.iter().find(|&&(r, _)| r == row) { return Rm::Label(label); }
         let label = self.a.label();
         self.consts.push((row, label));
-        label
+        Rm::Label(label)
     }
 
-    fn const_u64(&mut self, val: u64) -> Label {
+    fn const_u64(&mut self, val: u64) -> Rm {
         self.const_row([val; 4])
     }
 
+    // Fill `dst` with a constant. Few blocks share an address, so those stay in
+    // the code instead of the pool. This uses R11.
+    fn load_constant(&mut self, dst: u8, val: u64) {
+        if val == 0 {
+            self.a.vload(true, dst, Rm::R(Y_ZERO));
+        } else if (val as i64).unsigned_abs() < 1 << 12 {
+            let rm = self.const_u64(val);
+            self.a.vload(true, dst, rm);
+        } else {
+            self.a.constant(R11, val);
+            self.a.vmov_from(64, dst, Rm::R(R11));
+            self.a.vpbroadcastq(dst, Rm::R(dst));
+        }
+    }
+
     fn const_rm(&mut self, val: u64) -> Rm {
-        if val == 0 { Rm::R(Y_ZERO) } else { Rm::Label(self.const_u64(val)) }
+        if val == 0 { Rm::R(Y_ZERO) } else { self.const_u64(val) }
     }
 
     fn emit_consts(&mut self) {
@@ -995,8 +1137,7 @@ impl Gen<'_> {
         if val == 0 {
             self.a.vstore(true, self.slot(slot), Y_ZERO);
         } else {
-            let label = self.const_u64(val);
-            self.a.vload(true, Y_TEMP, Rm::Label(label));
+            self.load_constant(Y_TEMP, val);
             self.a.vstore(true, self.slot(slot), Y_TEMP);
         }
     }
@@ -1051,11 +1192,7 @@ impl Gen<'_> {
             Src::Y(y) => if dst != y { self.a.vload(true, dst, Rm::R(y)); },
             Src::Spill(at) => self.a.vload(true, dst, self.spill_slot(at)),
             Src::Slot(slot) => self.a.vload(true, dst, self.slot(slot as usize)),
-            Src::Const(0) => self.a.vload(true, dst, Rm::R(Y_ZERO)),
-            Src::Const(c) => {
-                let label = self.const_u64(c);
-                self.a.vload(true, dst, Rm::Label(label));
-            }
+            Src::Const(c) => self.load_constant(dst, c),
         }
     }
 
@@ -1066,7 +1203,7 @@ impl Gen<'_> {
             MaskKind::Direct => self.a.vshift(true, Shift::Shr, 64, dst, src, 63),
             MaskKind::Inverted => {
                 let one = self.const_u64(1);
-                self.a.vop(true, 0xD4, dst, src, Rm::Label(one));
+                self.a.vop(true, 0xD4, dst, src, one);
             }
         }
     }
@@ -1284,30 +1421,36 @@ impl Gen<'_> {
         }
     }
 
-    fn truncate(&mut self, y: u8, w: u8) {
+    // dst = low `w` bits of `src`
+    fn truncate(&mut self, dst: u8, src: u8, w: u8) {
         match w {
-            64 => {}
-            32 => self.a.vpblendd(y, y, Rm::R(Y_ZERO), 0xAA),
-            16 => {
-                let mask = self.const_u64(0xFFFF);
-                self.a.vop(true, 0xDB, y, y, Rm::Label(mask));
-            }
-            8 => {
-                let mask = self.const_u64(0xFF);
-                self.a.vop(true, 0xDB, y, y, Rm::Label(mask));
+            64 => if dst != src { self.a.vload(true, dst, Rm::R(src)); },
+            32 => self.a.vpblendd(dst, src, Rm::R(Y_ZERO), 0xAA),
+            8 | 16 => {
+                let mask = self.const_u64(if w == 8 { 0xFF } else { 0xFFFF });
+                self.a.vop(true, 0xDB, dst, src, mask);
             }
             _ => unreachable!("unexpected width {w}"),
         }
     }
 
-    fn sign_extend(&mut self, y: u8, w: u8, to: u8, already_truncated: bool) {
-        if !already_truncated { self.truncate(y, w); }
-        if w < to {
-            let sign = self.const_u64(1u64 << (w - 1));
-            self.a.vop(true, 0xEF, y, y, Rm::Label(sign));
-            self.a.vop(true, 0xFB, y, y, Rm::Label(sign));
+    // dst = low `w` bits of `src` with their sign up to bit `to`
+    fn sign_extend(&mut self, dst: u8, src: u8, w: u8, to: u8, already_truncated: bool) {
+        if w >= to { return self.truncate(dst, src, to); }
+        if w == 32 {
+            // A signed product takes the low half of both factors
+            let one = self.const_u64(1);
+            return self.a.vop38(true, 0x28, dst, src, one);
         }
-        self.truncate(y, to);
+        let mut src = src;
+        if !already_truncated {
+            self.truncate(dst, src, w);
+            src = dst;
+        }
+        let sign = self.const_u64(1u64 << (w - 1));
+        self.a.vop(true, 0xEF, dst, src, sign);
+        self.a.vop(true, 0xFB, dst, dst, sign);
+        if to < 64 { self.truncate(dst, dst, to); }
     }
 
     fn emit(&mut self, op: &Op) {
@@ -1352,7 +1495,7 @@ impl Gen<'_> {
                 let (a, b) = (self.use_y(op.a), self.use_rm(op.b));
                 let dst = self.alloc_y();
                 self.a.vop(true, opcode, dst, a, b);
-                if matches!(op.code, Add | Sub) { self.truncate(dst, w); }
+                if matches!(op.code, Add | Sub) { self.truncate(dst, dst, w); }
                 self.define_y(dst, MaskKind::None);
             }
             Mul => self.mul(op),
@@ -1364,15 +1507,13 @@ impl Gen<'_> {
             Zext => {
                 let a = self.use_y(op.a);
                 let dst = self.alloc_y();
-                if dst != a { self.a.vload(true, dst, Rm::R(a)); }
-                self.truncate(dst, w);
+                self.truncate(dst, a, w);
                 self.define_y(dst, MaskKind::None);
             }
             Sext => {
                 let a = self.use_y(op.a);
                 let dst = self.alloc_y();
-                if dst != a { self.a.vload(true, dst, Rm::R(a)); }
-                self.sign_extend(dst, w, op.imm as u8, false);
+                self.sign_extend(dst, a, w, op.imm as u8, false);
                 self.define_y(dst, MaskKind::None);
             }
             Eq | Ne | LtU | LeU | LtS | LeS => {
@@ -1423,7 +1564,7 @@ impl Gen<'_> {
             let b = self.use_rm(op.b);
             let dst = self.alloc_y();
             self.a.vop(true, 0xF4, dst, a, b);
-            self.truncate(dst, w);
+            self.truncate(dst, dst, w);
             self.define_y(dst, MaskKind::None);
             return;
         }
@@ -1485,7 +1626,7 @@ impl Gen<'_> {
             self.a.vshift(true, Shift::Sar, 32, Y_TEMP2, Y_TEMP2, shift);
             self.a.vop38(true, 0x28, dst, Y_TEMP, Rm::R(Y_TEMP2));
             self.a.vshift(true, Shift::Shr, 64, dst, dst, w);
-            self.truncate(dst, w);
+            self.truncate(dst, dst, w);
             self.define_y(dst, MaskKind::None);
             return;
         }
@@ -1534,7 +1675,7 @@ impl Gen<'_> {
                     } else {
                         self.a.vshift(true, Shift::Shl, 64, dst, ya, n);
                     }
-                    self.truncate(dst, w);
+                    self.truncate(dst, dst, w);
                 }
                 Code::Shr => {
                     if n == 0 {
@@ -1554,7 +1695,7 @@ impl Gen<'_> {
                     let s = 32 - w;
                     self.a.vshift(true, Shift::Shl, 64, dst, ya, s);
                     self.a.vshift(true, Shift::Sar, 32, dst, dst, s + n);
-                    self.truncate(dst, w);
+                    self.truncate(dst, dst, w);
                 }
                 Code::Sar => {
                     if n == 0 {
@@ -1573,7 +1714,7 @@ impl Gen<'_> {
                         self.a.vshift(true, Shift::Shr, 64, Y_TEMP, ya, n);
                         self.a.vshift(true, Shift::Shl, 64, dst, ya, w - n);
                         self.a.vop(true, 0xEB, dst, dst, Rm::R(Y_TEMP));
-                        self.truncate(dst, w);
+                        self.truncate(dst, dst, w);
                     }
                 }
                 _ => unreachable!(),
@@ -1586,42 +1727,42 @@ impl Gen<'_> {
         let mask = self.const_u64(w as u64 - 1);
         match op.code {
             Code::Shl => {
-                self.a.vop(true, 0xDB, Y_TEMP, yb, Rm::Label(mask));
+                self.a.vop(true, 0xDB, Y_TEMP, yb, mask);
                 self.a.vpsllvq(dst, ya, Rm::R(Y_TEMP));
-                self.truncate(dst, w);
+                self.truncate(dst, dst, w);
             }
             Code::Shr => {
-                self.a.vop(true, 0xDB, Y_TEMP, yb, Rm::Label(mask));
+                self.a.vop(true, 0xDB, Y_TEMP, yb, mask);
                 self.a.vpsrlvq(dst, ya, Rm::R(Y_TEMP));
             }
             Code::Sar if w == 32 => {
-                self.a.vop(true, 0xDB, Y_TEMP, yb, Rm::Label(mask));
+                self.a.vop(true, 0xDB, Y_TEMP, yb, mask);
                 self.a.vpsravd(dst, ya, Rm::R(Y_TEMP));
             }
             Code::Sar if w < 32 => {
                 let s = 32 - w;
                 self.a.vshift(true, Shift::Shl, 64, Y_TEMP2, ya, s);
                 self.a.vshift(true, Shift::Sar, 32, Y_TEMP2, Y_TEMP2, s);
-                self.a.vop(true, 0xDB, Y_TEMP, yb, Rm::Label(mask));
+                self.a.vop(true, 0xDB, Y_TEMP, yb, mask);
                 self.a.vpsravd(dst, Y_TEMP2, Rm::R(Y_TEMP));
-                self.truncate(dst, w);
+                self.truncate(dst, dst, w);
             }
             Code::Sar => {
                 self.a.vop38(true, 0x37, Y_TEMP, Y_ZERO, Rm::R(ya));
                 self.a.vop(true, 0xEF, dst, ya, Rm::R(Y_TEMP));
-                self.a.vop(true, 0xDB, Y_TEMP2, yb, Rm::Label(mask));
+                self.a.vop(true, 0xDB, Y_TEMP2, yb, mask);
                 self.a.vpsrlvq(dst, dst, Rm::R(Y_TEMP2));
                 self.a.vop(true, 0xEF, dst, dst, Rm::R(Y_TEMP));
             }
             Code::Ror => {
                 let cw = self.const_u64(w as u64);
-                self.a.vop(true, 0xDB, Y_TEMP, yb, Rm::Label(mask));
+                self.a.vop(true, 0xDB, Y_TEMP, yb, mask);
                 self.a.vpsrlvq(dst, ya, Rm::R(Y_TEMP));
-                self.a.vload(true, Y_TEMP2, Rm::Label(cw));
+                self.a.vload(true, Y_TEMP2, cw);
                 self.a.vop(true, 0xFB, Y_TEMP2, Y_TEMP2, Rm::R(Y_TEMP));
                 self.a.vpsllvq(Y_TEMP2, ya, Rm::R(Y_TEMP2));
                 self.a.vop(true, 0xEB, dst, dst, Rm::R(Y_TEMP2));
-                self.truncate(dst, w);
+                self.truncate(dst, dst, w);
             }
             _ => unreachable!(),
         }
@@ -1642,7 +1783,7 @@ impl Gen<'_> {
             _ => [0x0001_0203_0405_0607, 0x0809_0A0B_0C0D_0E0F, 0x0001_0203_0405_0607, 0x0809_0A0B_0C0D_0E0F],
         };
         let mask = self.const_row(row);
-        self.a.vop38(true, 0x00, dst, ya, Rm::Label(mask));
+        self.a.vop38(true, 0x00, dst, ya, mask);
         self.define_y(dst, MaskKind::None);
     }
 
@@ -1652,10 +1793,10 @@ impl Gen<'_> {
             0x0302_0201_0201_0100, 0x0403_0302_0302_0201,
             0x0302_0201_0201_0100, 0x0403_0302_0302_0201,
         ]);
-        self.a.vop(true, 0xDB, Y_TEMP, src, Rm::Label(nib));
+        self.a.vop(true, 0xDB, Y_TEMP, src, nib);
         self.a.vshift(true, Shift::Shr, 64, Y_TEMP2, src, 4);
-        self.a.vop(true, 0xDB, Y_TEMP2, Y_TEMP2, Rm::Label(nib));
-        self.a.vload(true, dst, Rm::Label(lut));
+        self.a.vop(true, 0xDB, Y_TEMP2, Y_TEMP2, nib);
+        self.a.vload(true, dst, lut);
         self.a.vop38(true, 0x00, Y_TEMP, dst, Rm::R(Y_TEMP));
         self.a.vop38(true, 0x00, Y_TEMP2, dst, Rm::R(Y_TEMP2));
         self.a.vop(true, 0xFC, dst, Y_TEMP, Rm::R(Y_TEMP2));
@@ -1671,12 +1812,12 @@ impl Gen<'_> {
             Code::Ctz => {
                 if w < 64 {
                     let marker = self.const_u64(1u64 << w);
-                    self.a.vop(true, 0xEB, dst, ya, Rm::Label(marker));
+                    self.a.vop(true, 0xEB, dst, ya, marker);
                 } else if dst != ya {
                     self.a.vload(true, dst, Rm::R(ya));
                 }
                 let one = self.const_u64(1);
-                self.a.vop(true, 0xFB, Y_TEMP, dst, Rm::Label(one));
+                self.a.vop(true, 0xFB, Y_TEMP, dst, one);
                 self.a.vop(true, 0xDF, dst, dst, Rm::R(Y_TEMP));
                 self.emit_popcnt(dst, dst);
             }
@@ -1691,7 +1832,7 @@ impl Gen<'_> {
                 }
                 self.emit_popcnt(dst, dst);
                 let cw = self.const_u64(w as u64);
-                self.a.vload(true, Y_TEMP, Rm::Label(cw));
+                self.a.vload(true, Y_TEMP, cw);
                 self.a.vop(true, 0xFB, dst, Y_TEMP, Rm::R(dst));
             }
             _ => unreachable!(),
@@ -1756,8 +1897,8 @@ impl Gen<'_> {
                 let ya = self.use_y(op.a);
                 let yb = self.use_y(op.b);
                 let dst = self.alloc_y();
-                self.a.vop38(true, 0x00, Y_TEMP, ya, Rm::Label(mask_a));
-                self.a.vop38(true, 0x00, dst, yb, Rm::Label(mask_b));
+                self.a.vop38(true, 0x00, Y_TEMP, ya, mask_a);
+                self.a.vop38(true, 0x00, dst, yb, mask_b);
                 self.a.vop(true, 0xEB, dst, dst, Rm::R(Y_TEMP));
                 self.define_y(dst, MaskKind::None);
             }
@@ -1968,13 +2109,13 @@ impl Gen<'_> {
                 let x = match self.known(first) {
                     Some(c) => {
                         let lbl = self.const_u64(c ^ sign);
-                        self.a.vload(true, Y_TEMP, Rm::Label(lbl));
+                        self.a.vload(true, Y_TEMP, lbl);
                         Y_TEMP
                     }
                     None => {
                         let r = self.use_y(first);
                         let lbl = self.const_u64(sign);
-                        self.a.vop(true, 0xEF, Y_TEMP, r, Rm::Label(lbl));
+                        self.a.vop(true, 0xEF, Y_TEMP, r, lbl);
                         Y_TEMP
                     }
                 };
@@ -1983,7 +2124,7 @@ impl Gen<'_> {
                     None => {
                         let r = self.use_y(second);
                         let lbl = self.const_u64(sign);
-                        self.a.vop(true, 0xEF, Y_TEMP2, r, Rm::Label(lbl));
+                        self.a.vop(true, 0xEF, Y_TEMP2, r, lbl);
                         Rm::R(Y_TEMP2)
                     }
                 };
@@ -2070,22 +2211,66 @@ impl Gen<'_> {
         let ya = self.use_y(a);
         let rb = self.use_rm(b);
         self.a.vop(true, 0xD4, dst, ya, rb);
-        self.truncate(dst, w);
+        self.truncate(dst, dst, w);
     }
 
-    // Put a uniform address into RAX, or any other into the YMM register that
-    // this returns
-    fn address(&mut self, val: Val) -> Option<u8> {
+    // Find out how to get at an address. This allocates registers, so it comes
+    // before the record of the exit state.
+    fn target(&mut self, val: Val) -> Target {
         if let Some(u) = self.uniform[val as usize] {
             self.emit_uniform_addr(u, RAX);
-            return None;
+            return Target::Uniform;
         }
-        if self.info.plan[val as usize] == Plan::Fused {
-            let add = self.block.ops[val as usize];
+        let base = base_of(self.block, self.info, self.opts, val).filter(|base| self.shared[base.val as usize] > 1);
+        let fused = self.info.plan[val as usize] == Plan::Fused;
+        let add = self.block.ops[val as usize];
+        if let Some(base) = base {
+            let plain = self.masks[if fused { add.a } else { val } as usize] == MaskKind::None;
+            if let (Some(at), true) = (self.bases.iter().position(|&known| known == base.val), plain) {
+                let addr = match self.known(add.b) {
+                    Some(offset) if fused => Some(Addr::Sum(self.source(add.a), offset, add.w)),
+                    None if fused => None,
+                    _ => Some(Addr::At(self.source(val))),
+                };
+                if let Some(addr) = addr { return Target::Known { reg: BASES[at], base, addr }; }
+            }
+        }
+        let y = if fused {
             self.emit_fused_add(add.a, add.b, add.w, Y_TEMP2);
-            return Some(Y_TEMP2);
+            Y_TEMP2
+        } else {
+            self.use_y(val)
+        };
+        Target::Lanes { y, base }
+    }
+
+    // Put the address of all lanes into RAX. The results are the path for lanes
+    // that disagree, and a base register that may turn out to hold DISAGREED.
+    fn aim(&mut self, val: Val, target: Target) -> (Option<Divergent>, Option<(u8, Label)>) {
+        match target {
+            Target::Uniform => (None, None),
+            Target::Lanes { y, base } => {
+                let at = self.agree(y);
+                let spoils = base.map(|base| {
+                    let reg = BASES[self.turn];
+                    self.bases[self.turn] = base.val;
+                    self.turn = (self.turn + 1) % BASES.len();
+                    self.a.lea(if base.narrow { 32 } else { 64 }, reg, mem(RAX, -base.offset));
+                    reg
+                });
+                (Some(Divergent { at, addr: Addr::At(Src::Y(y)), spoils }), None)
+            }
+            Target::Known { reg, base, addr } => {
+                let at = self.a.label();
+                let early = base.narrow || !self.needs_bounds(val);
+                if early {
+                    self.a.test(64, Rm::R(reg), reg);
+                    self.a.jump_if(Cond::Sign, at);
+                }
+                self.a.lea(if base.narrow { 32 } else { 64 }, RAX, mem(reg, base.offset));
+                (Some(Divergent { at, addr, spoils: None }), (!early).then_some((reg, at)))
+            }
         }
-        Some(self.use_y(val))
     }
 
     // Put the address of all lanes into RAX, or jump to the label if they
@@ -2102,10 +2287,14 @@ impl Gen<'_> {
         divergent
     }
 
-    // Check the address in host register `addr`, which holds the value `val`.
-    // The window of a 32-bit guest covers all addresses it can form.
+    // The window of a 32-bit guest covers all addresses it can form
+    fn needs_bounds(&self, val: Val) -> bool {
+        self.opts.size != WINDOW_32 || self.info.widths[val as usize] > 32
+    }
+
+    // Check the address in host register `addr`, which holds the value `val`
     fn bounds_check(&mut self, addr: u8, val: Val, slow: Label) {
-        if self.opts.size == WINDOW_32 && self.info.widths[val as usize] <= 32 { return; }
+        if !self.needs_bounds(val) { return; }
         match i32::try_from(self.opts.size - 8) {
             Ok(limit) => self.a.alu_imm(Alu::Cmp, 64, Rm::R(addr), limit),
             Err(_) => self.a.alu(Alu::Cmp, 64, addr, self.slot(LIMIT)),
@@ -2120,9 +2309,9 @@ impl Gen<'_> {
         // The exit describes where values lie, so it comes behind the last
         // allocation and in front of the first jump
         let dst = self.alloc_y();
-        let addr = self.address(op.a);
+        let target = self.target(op.a);
         let exit = self.retry();
-        let divergent = addr.map(|addr| (self.agree(addr), Src::Y(addr)));
+        let (divergent, check) = self.aim(op.a, target);
         self.bounds_check(RAX, op.a, slow);
         if w == 64 {
             self.a.test_imm(8, Rm::R(RAX), 7);
@@ -2142,26 +2331,20 @@ impl Gen<'_> {
             }
             self.a.mov(RDX, RAX);
             self.a.alu(Alu::Sub, 64, RDX, Rm::R(RCX));
-            self.a.load(32, R8, Rm::R(RCX));
-            self.a.shift_imm(Shift::Shl, 32, Rm::R(R8), 5);
-            self.a.lea(64, R9, Rm::At(self.vt.read_mask[idx]));
+            self.a.shift_imm(Shift::Shl, 32, Rm::R(RCX), 6);
+            self.a.lea(64, R9, Rm::At(self.vt.narrow_load[idx]));
             self.a.vload(true, Y_TEMP, indexed(R13, RDX, 4, 0));
-            self.a.vptest(true, Y_TEMP, indexed(R9, R8, 1, 0));
+            self.a.vptest(true, Y_TEMP, indexed(R9, RCX, 1, 0));
             self.a.jump_if(Cond::AboveEqual, slow);
             self.a.vload(true, dst, indexed(R12, RDX, 4, 0));
-            self.a.shift_imm(Shift::Shl, 32, Rm::R(RCX), 3);
-            self.a.vmov_from(32, Y_TEMP, Rm::R(RCX));
-            self.a.vop(true, 0xD3, dst, dst, Rm::R(Y_TEMP));
-            if extend != 0 {
-                self.sign_extend(dst, w, extend, false);
-            } else {
-                self.truncate(dst, w);
-            }
+            // Move the value to the start of the word, and clear the rest
+            self.a.vop38(true, 0x00, dst, dst, indexed(R9, RCX, 1, 32));
+            if extend != 0 { self.sign_extend(dst, dst, w, extend, true); }
         }
         self.a.bind(back);
-        self.cold.push(Cold::LoadUniform { slow, back, dst, w, extend, wide: op.imm, exit });
-        if let Some((at, addr)) = divergent {
-            self.cold.push(Cold::LoadDivergent { at, back, addr, dst, w, extend, wide: op.imm, exit });
+        self.cold.push(Cold::LoadUniform { slow, back, dst, w, extend, wide: op.imm, exit, check });
+        if let Some(path) = divergent {
+            self.cold.push(Cold::LoadDivergent { path, back, dst, w, extend, wide: op.imm, exit });
         }
         self.define_y(dst, MaskKind::None);
     }
@@ -2170,9 +2353,9 @@ impl Gen<'_> {
         let w = op.w;
         let (slow, back) = (self.a.label(), self.a.label());
         let val_y = self.use_y(op.b);
-        let addr = self.address(op.a);
+        let target = self.target(op.a);
         let exit = self.retry();
-        let divergent = addr.map(|addr| (self.agree(addr), Src::Y(addr)));
+        let (divergent, check) = self.aim(op.a, target);
         self.bounds_check(RAX, op.a, slow);
         if w == 64 {
             self.a.test_imm(8, Rm::R(RAX), 7);
@@ -2193,29 +2376,26 @@ impl Gen<'_> {
             }
             self.a.mov(RDX, RAX);
             self.a.alu(Alu::Sub, 64, RDX, Rm::R(RCX));
-            self.a.load(32, R8, Rm::R(RCX));
-            self.a.shift_imm(Shift::Shl, 32, Rm::R(R8), 5);
-            self.a.lea(64, R9, Rm::At(self.vt.byte_mask[idx]));
-            let mask_rm = indexed(R9, R8, 1, 0);
+            self.a.shift_imm(Shift::Shl, 32, Rm::R(RCX), 6);
+            self.a.lea(64, R9, Rm::At(self.vt.narrow_store[idx]));
+            let mask_rm = indexed(R9, RCX, 1, 0);
             self.a.vload(true, Y_TEMP, indexed(R13, RDX, 4, 0));
             self.a.vop(true, 0xEF, Y_TEMP, Y_TEMP, Rm::At(self.vt.writable));
             self.a.vptest(true, Y_TEMP, mask_rm);
             self.a.jump_if(Cond::NotEqual, slow);
-            self.a.shift_imm(Shift::Shl, 32, Rm::R(RCX), 3);
-            self.a.vmov_from(32, Y_TEMP, Rm::R(RCX));
-            self.a.vop(true, 0xF3, Y_TEMP, val_y, Rm::R(Y_TEMP));
-            self.a.vload(true, Y_TEMP2, indexed(R12, RDX, 4, 0));
-            self.a.vop(true, 0xEF, Y_TEMP, Y_TEMP, Rm::R(Y_TEMP2));
-            self.a.vop(true, 0xDB, Y_TEMP, Y_TEMP, mask_rm);
-            self.a.vop(true, 0xEF, Y_TEMP2, Y_TEMP2, Rm::R(Y_TEMP));
+            // Move the value to its place, and take all other bytes from memory
+            self.a.vop38(true, 0x00, Y_TEMP, val_y, indexed(R9, RCX, 1, 32));
+            self.a.vload(true, Y_TEMP2, mask_rm);
+            self.a.vop(true, 0xDF, Y_TEMP2, Y_TEMP2, indexed(R12, RDX, 4, 0));
+            self.a.vop(true, 0xEB, Y_TEMP2, Y_TEMP2, Rm::R(Y_TEMP));
             self.a.vstore(true, indexed(R12, RDX, 4, 0), Y_TEMP2);
         }
         self.a.bind(back);
         // `val_y` holds the numeric value already, so no mask conversion is needed
         let val_src = Src::Y(val_y);
-        self.cold.push(Cold::StoreUniform { slow, back, val: val_src, val_mask: MaskKind::None, w, exit });
-        if let Some((at, addr)) = divergent {
-            self.cold.push(Cold::StoreDivergent { at, back, addr, val: val_src, val_mask: MaskKind::None, w, exit });
+        self.cold.push(Cold::StoreUniform { slow, back, val: val_src, val_mask: MaskKind::None, w, exit, check });
+        if let Some(path) = divergent {
+            self.cold.push(Cold::StoreDivergent { path, back, val: val_src, val_mask: MaskKind::None, w, exit });
         }
     }
 
@@ -2397,45 +2577,45 @@ impl Gen<'_> {
 
     fn rare_case(&mut self, cold: Cold) {
         match cold {
-            Cold::LoadUniform { slow, back, dst, w, extend, wide, exit, .. } => {
+            Cold::LoadUniform { slow, back, dst, w, extend, wide, exit, check } => {
                 self.mark_rare("load");
                 self.a.bind(slow);
+                self.check_base(check);
                 self.a.constant(RDX, wide);
                 self.a.call_at(self.vt.load[w.trailing_zeros() as usize - 3]);
                 let failed = self.a.label();
                 self.a.jump_if(Cond::Below, failed);
                 if dst != Y_TEMP { self.a.vload(true, dst, Rm::R(Y_TEMP)); }
-                if extend != 0 { self.sign_extend(dst, w, extend, true); }
+                if extend != 0 { self.sign_extend(dst, dst, w, extend, true); }
                 self.a.jump(back);
                 self.a.bind(failed);
                 self.give_up(exit);
             }
-            Cold::LoadDivergent { at, back, addr, dst, w, extend, wide, exit, .. } => {
+            Cold::LoadDivergent { path, back, dst, w, extend, wide, exit } => {
                 self.mark_rare("divergent load");
-                self.a.bind(at);
-                self.fetch_raw(Y_TEMP2, addr);
+                self.diverge(path);
                 self.a.constant(RDX, wide);
                 self.a.call_at(self.vt.load_each[w.trailing_zeros() as usize - 3]);
                 let failed = self.a.label();
                 self.a.jump_if(Cond::Below, failed);
                 if dst != Y_TEMP { self.a.vload(true, dst, Rm::R(Y_TEMP)); }
-                if extend != 0 { self.sign_extend(dst, w, extend, true); }
+                if extend != 0 { self.sign_extend(dst, dst, w, extend, true); }
                 self.a.jump(back);
                 self.a.bind(failed);
                 self.give_up(exit);
             }
-            Cold::StoreUniform { slow, back, val, val_mask, w, exit } => {
+            Cold::StoreUniform { slow, back, val, val_mask, w, exit, check } => {
                 self.mark_rare("store");
                 self.a.bind(slow);
+                self.check_base(check);
                 self.fetch_num(Y_TEMP, val, val_mask);
                 self.a.call_at(self.vt.store[w.trailing_zeros() as usize - 3]);
                 self.a.jump_if(Cond::AboveEqual, back);
                 self.give_up(exit);
             }
-            Cold::StoreDivergent { at, back, addr, val, val_mask, w, exit, .. } => {
+            Cold::StoreDivergent { path, back, val, val_mask, w, exit } => {
                 self.mark_rare("divergent store");
-                self.a.bind(at);
-                self.fetch_raw(Y_TEMP2, addr);
+                self.diverge(path);
                 self.fetch_num(Y_TEMP, val, val_mask);
                 self.a.call_at(self.vt.store_each[w.trailing_zeros() as usize - 3]);
                 self.a.jump_if(Cond::AboveEqual, back);
@@ -2541,6 +2721,29 @@ impl Gen<'_> {
         }
     }
 
+    // An access failed its check. Lanes that disagreed earlier have a path of
+    // their own.
+    fn check_base(&mut self, check: Option<(u8, Label)>) {
+        let Some((reg, disagreed)) = check else { return };
+        self.a.test(64, Rm::R(reg), reg);
+        self.a.jump_if(Cond::Sign, disagreed);
+    }
+
+    // Start of the path for lanes that disagree: put their addresses into ymm14
+    fn diverge(&mut self, Divergent { at, addr, spoils }: Divergent) {
+        self.a.bind(at);
+        if let Some(reg) = spoils { self.a.constant(reg, DISAGREED); }
+        match addr {
+            Addr::At(src) => self.fetch_raw(Y_TEMP2, src),
+            Addr::Sum(src, offset, w) => {
+                self.fetch_raw(Y_TEMP2, src);
+                let offset = self.const_rm(offset);
+                self.a.vop(true, 0xD4, Y_TEMP2, Y_TEMP2, offset);
+                self.truncate(Y_TEMP2, Y_TEMP2, w);
+            }
+        }
+    }
+
     fn mark_rare(&mut self, kind: &'static str) {
         if profile::sampling() { self.marks.push((self.a.code.len() as u32, profile::rare_kind(kind))); }
     }
@@ -2562,8 +2765,12 @@ pub struct VectorEngine {
     pub(crate) opts: Options,
     vt: VecThunks,
     core: Core,
+    pool: Pool,
     blocks: Box<Blocks>,
     work: Workspace,
+    // Instructions of all lanes that ran in vector code
+    #[cfg(test)]
+    pub executed: u64,
     #[cfg(test)]
     stress_state: u64,
 }
@@ -2592,9 +2799,12 @@ impl VectorEngine {
         Self {
             opts,
             vt,
+            pool: Pool::new(&core, vt.pool),
             core,
             blocks: Box::default(),
             work: Workspace::new(),
+            #[cfg(test)]
+            executed: 0,
             #[cfg(test)]
             stress_state: 0x9E37_79B9_7F4A_7C15,
         }
@@ -2614,11 +2824,9 @@ impl VectorEngine {
         (emu.memory.code_version, if self.opts.has_modes { 0 } else { emu.regs.get(MODE) })
     }
 
-    fn translate(&mut self, emu: &mut Emulator) -> Result<Entry, EmuExit> {
+    fn translate(&mut self, emu: &mut Emulator) -> Result<Found, EmuExit> {
         let (version, key) = (self.version(emu), (emu.pc(), emu.regs.get(MODE)));
-        if let Some(entry) = self.core.caches.get(&version).and_then(|cache| cache.entries.get(&key)) {
-            return Ok(entry.clone());
-        }
+        if let Some(found) = self.core.caches.get_mut(&version).and_then(|cache| cache.found(&key)) { return Ok(found); }
         debug_assert!(emu.joins.is_none());
         std::mem::swap(&mut emu.blocks, &mut self.blocks);
         let block = emu.translation();
@@ -2627,20 +2835,19 @@ impl VectorEngine {
         if self.core.needs_reset() {
             self.core.reset();
         }
-        let mut entry = Entry { code: 0, body: 0, graph: 0, block: block.clone(), table: None };
+        let mut entry = Entry { code: 0, body: 0, graph: Cell::new(0), block: block.clone(), table: None };
         profile::amount(Amount::Blocks, 1);
         profile::amount(Amount::Instructions, block.insns as u64);
         profile::amount(Amount::Operations, block.ops.len() as u64);
         let table = self.opts.watch_taint.then(|| written_table(&block));
         let table_addr = table.as_ref().map_or(0, |t| t.as_ptr().wrapping_add(1) as u64);
-        if let Some(unit) = compile(&mut self.work, &block, &self.opts, &self.vt, self.core.next(), self.core.links.len(), table_addr) {
+        if let Some(unit) = compile(&mut self.work, &block, &self.opts, &self.vt, &mut self.pool, self.core.next(), self.core.links.len(), table_addr) {
             let _scope = profile::scope(Activity::Install);
             let at = self.core.install(&self.work.a, &self.work.links, unit.cold, &mut self.work.marks, "vector code");
             entry.code = self.core.exec(at);
             entry.table = table;
         }
-        self.core.caches.entry(version).or_insert_with(Cache::new).entries.insert(key, entry.clone());
-        Ok(entry)
+        Ok(self.core.caches.entry(version).or_insert_with(Cache::new).add(key, entry))
     }
 
     pub fn run(&mut self, lanes: &mut [Emulator]) -> Turn {
@@ -2661,13 +2868,12 @@ impl VectorEngine {
             if left == 0 { return Turn::Stuck; }
 
             let version = self.version(&lanes[0]);
-            let Ok(entry) = self.translate(&mut lanes[0]) else { return Turn::Stuck; };
+            let Ok(found) = self.translate(&mut lanes[0]) else { return Turn::Stuck; };
+            // SAFETY: the next translation belongs to the next round
+            let entry = unsafe { found.entry() };
             if entry.code == 0 { return Turn::Stuck; }
 
-            let cache = self.core.caches.get_mut(&version).unwrap();
-            let (key, at) = table_key(&self.opts, lanes[0].pc(), lanes[0].regs.get(MODE));
-            cache.table[at] = [key, entry.code];
-            let table = cache.table.as_ptr() as u64;
+            let table = found.announce(table_key(&self.opts, lanes[0].pc(), lanes[0].regs.get(MODE)), entry.code);
             if let Some((from, generation, at)) = waiting.take() {
                 #[cfg(test)]
                 let patch = !self.opts.stress;
@@ -2741,8 +2947,9 @@ impl VectorEngine {
                     }
                 }
                 profile::instructions(Activity::Vector, total_instrs);
-                if exits.iter().any(Option::is_some) { return Turn::Exits(exits); }
-                return Turn::Stuck;
+                // Undefined bits may keep the lanes out of the next block, which
+                // the next call finds out
+                return if exits.iter().any(Option::is_some) { Turn::Exits(exits) } else { Turn::Split };
             }
 
             for (k, lane) in lanes.iter_mut().enumerate() {
@@ -2756,6 +2963,8 @@ impl VectorEngine {
                 lane.finish_tainted(lane.instret);
             }
             profile::instructions(Activity::Vector, spent * LANES as u64);
+            #[cfg(test)]
+            { self.executed += spent * LANES as u64; }
 
             match reason {
                 Reason::Link => {
@@ -2824,7 +3033,7 @@ mod tests {
         let (thunks, vt) = write_vector_thunks(&mut opts, 0);
         let mut core = Core::new(&thunks);
         let mut work = Workspace::new();
-        let unit = compile(&mut work, block, &opts, &vt, core.next(), 0, 0).expect("block must compile");
+        let unit = compile(&mut work, block, &opts, &vt, &mut Pool::new(&core, vt.pool), core.next(), 0, 0).expect("block must compile");
         let at = core.install(&work.a, &work.links, unit.cold, &mut work.marks, "test");
         let code = core.exec(at);
         for lane in lanes.iter_mut() {

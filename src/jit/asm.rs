@@ -583,6 +583,14 @@ impl Asm {
     // Broadcast a 64-bit value into all four lanes of a YMM register
     pub fn vpbroadcastq(&mut self, dst: u8, rm: Rm) { self.vex(P66, M38, false, true, 0x59, dst, 0, rm); }
 
+    // Put a quadword into one half of a 128-bit register
+    pub fn vpinsrq(&mut self, dst: u8, a: u8, b: Rm, half: u8) { self.vex_imm(P66, M3A, true, false, 0x22, dst, a, b, half); }
+    pub fn vinserti128(&mut self, dst: u8, a: u8, b: Rm, half: u8) { self.vex_imm(P66, M3A, false, true, 0x38, dst, a, b, half); }
+
+    // Store half 0 or 1 of an XMM register, and put the upper half of YMM into XMM
+    pub fn vpextrq(&mut self, dst: Rm, src: u8, half: u8) { self.vex_imm(P66, M3A, true, false, 0x16, src, 0, dst, half); }
+    pub fn vextracti128(&mut self, dst: u8, src: u8) { self.vex_imm(P66, M3A, false, true, 0x39, src, 0, Rm::R(dst), 1); }
+
     // Blend 32-bit dwords by an immediate mask
     pub fn vpblendd(&mut self, dst: u8, a: u8, b: Rm, imm: u8) { self.vex_imm(P66, M3A, false, true, 0x02, dst, a, b, imm); }
 
@@ -635,6 +643,12 @@ mod tests {
         assert_eq!(bytes(|a| a.shift_by(Shift::Shl, 64, R9, Rm::R(R10), RDX)), [0xC4, 0x42, 0xE9, 0xF7, 0xCA]);
         // vpaddq ymm1, ymm2, ymm11
         assert_eq!(bytes(|a| a.vop(true, 0xD4, 1, 2, Rm::R(11))), [0xC4, 0xC1, 0x6D, 0xD4, 0xCB]);
+        // vpinsrq xmm1, xmm2, [rax], 1 and vinserti128 ymm1, ymm2, xmm3, 1
+        assert_eq!(bytes(|a| a.vpinsrq(1, 2, mem(RAX, 0), 1)), [0xC4, 0xE3, 0xE9, 0x22, 0x08, 1]);
+        assert_eq!(bytes(|a| a.vinserti128(1, 2, Rm::R(3), 1)), [0xC4, 0xE3, 0x6D, 0x38, 0xCB, 1]);
+        // vpextrq [rax], xmm1, 1 and vextracti128 xmm2, ymm3, 1
+        assert_eq!(bytes(|a| a.vpextrq(mem(RAX, 0), 1, 1)), [0xC4, 0xE3, 0xF9, 0x16, 0x08, 1]);
+        assert_eq!(bytes(|a| a.vextracti128(2, 3)), [0xC4, 0xE3, 0x7D, 0x39, 0xDA, 1]);
         // vmovq xmm3, r8
         assert_eq!(bytes(|a| a.vmov_from(64, 3, Rm::R(R8))), [0xC4, 0xC1, 0xF9, 0x6E, 0xD8]);
         // movabs, then the short forms

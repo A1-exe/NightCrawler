@@ -8,6 +8,7 @@
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const SYSROOT: &str = "/usr/riscv64-linux-gnu";
 const NIGHTCRAWLER: &str = env!("CARGO_BIN_EXE_nightcrawler");
@@ -27,8 +28,13 @@ fn compile(source: &str, flags: &[&str]) -> PathBuf {
     let name = format!("{source}{}", flags.concat()).replace(['/', '='], "_");
     let output = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
     let source = format!("{}/tests/guest/{source}", env!("CARGO_MANIFEST_DIR"));
-    let result = Command::new(compiler).arg(source).args(["-w", "-lm", "-o"]).arg(&output).args(flags).output().unwrap();
+    // Several tests share a program and run at the same time. A rename shows them
+    // either the old file or the new one, never half of it.
+    static PARTS: AtomicUsize = AtomicUsize::new(0);
+    let part = output.with_extension(format!("{}-{}.part", std::process::id(), PARTS.fetch_add(1, Ordering::Relaxed)));
+    let result = Command::new(compiler).arg(source).args(["-w", "-lm", "-o"]).arg(&part).args(flags).output().unwrap();
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    std::fs::rename(&part, &output).unwrap();
     output
 }
 
@@ -324,6 +330,27 @@ fn a_fault_found_while_shortening_keeps_its_input() {
     let replay = nightcrawler("word", &program, &input);
     assert_eq!(replay.status.code(), Some(128 + 11), "{}", String::from_utf8_lossy(&replay.stderr));
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+// The case limit may end a session in the middle of a group. Lanes behind that
+// point must leave no trace, because the other engines never run their inputs.
+#[test]
+fn groups_and_single_lanes_agree_at_every_case_limit() {
+    if !tools_present() { return; }
+    let program = compile("magic.c", &["-O2"]);
+    let summary = |engine: &str, cases: u32| {
+        let output = run(Command::new(NIGHTCRAWLER)
+            .args(["fuzz", "--cores", "0", "--seed", "3", "--uninit", "off", "--engine", engine, "--cases", &cases.to_string()])
+            .arg(&program), b"");
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        let last = text.lines().rfind(|line| line.starts_with('[')).unwrap();
+        let start = last.find("cases").unwrap();
+        last[start..last.find("| fcps").unwrap()].to_string()
+    };
+    for cases in 56..80 {
+        assert_eq!(summary("jit", cases), summary("vector", cases), "{cases} cases");
+    }
 }
 
 // Randomized comparison of every instruction. Run tests/isa_diff.py directly for

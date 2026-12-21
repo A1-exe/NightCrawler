@@ -318,6 +318,21 @@ impl Emulator {
         let _scope = profile::scope(Activity::Reset);
         self.memory.reset(&other.memory);
         for slot in 0..=MXCSR { self.regs.set(slot, other.regs.get(slot)); }
+        self.reset_rest(other);
+    }
+
+    // The same for all lanes of a group at once
+    pub fn reset_group(lanes: &mut [Self], other: &Self) {
+        let _scope = profile::scope(Activity::Reset);
+        let [a, b, c, d] = &mut *lanes else { panic!("A group has four lanes") };
+        Mmu::reset_group([&mut a.memory, &mut b.memory, &mut c.memory, &mut d.memory], &other.memory);
+        Coverage::clear(&mut [&mut a.coverage, &mut b.coverage, &mut c.coverage, &mut d.coverage]);
+        for slot in 0..=MXCSR { a.regs.set_row(slot, other.regs.get(slot)); }
+        for lane in lanes { lane.reset_rest(other); }
+    }
+
+    // Everything beside memory and registers
+    fn reset_rest(&mut self, other: &Self) {
         self.taint.reset(&other.taint);
         self.frm = other.frm;
         self.fflags = other.fflags;

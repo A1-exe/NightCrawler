@@ -14,6 +14,7 @@ pub mod scalar;
 pub mod vector;
 pub mod verify;
 
+use std::cell::Cell;
 use std::sync::Arc;
 
 use crate::coverage::Mode;
@@ -34,7 +35,6 @@ pub(crate) const RESERVE: usize = 1 << 20;
 const POPULATE_CHUNK: usize = 256 << 10;
 
 // Cached translation of one block
-#[derive(Clone)]
 pub(crate) struct Entry {
     // Address of the code in the executable mapping, or 0 if only the
     // interpreter can run this block
@@ -42,7 +42,7 @@ pub(crate) struct Entry {
     // Distance to the code behind the budget check
     pub body: u64,
     // Address of the tier-2 graph entry in the executable mapping, or 0
-    pub graph: u64,
+    pub graph: Cell<u64>,
     pub block: Arc<Block>,
     pub table: Option<Arc<[[u64; 2]]>>,
 }
@@ -50,7 +50,7 @@ pub(crate) struct Entry {
 // Translations of one version of the code. Modes that only a helper can change get
 // a cache of their own as well.
 pub(crate) struct Cache {
-    pub entries: FastMap<(u64, u64), Entry>,
+    pub entries: FastMap<(u64, u64), Box<Entry>>,
     // Pairs of key and address for indirect jumps
     pub table: Box<[[u64; 2]]>,
 }
@@ -58,6 +58,38 @@ pub(crate) struct Cache {
 impl Cache {
     pub fn new() -> Self {
         Self { entries: FastMap::default(), table: vec![[!0, 0]; TABLE_SIZE].into_boxed_slice() }
+    }
+
+    pub fn add(&mut self, key: (u64, u64), entry: Entry) -> Found {
+        self.entries.insert(key, Box::new(entry));
+        self.found(&key).unwrap()
+    }
+
+    pub fn found(&mut self, key: &(u64, u64)) -> Option<Found> {
+        let entry: *const Entry = &**self.entries.get(key)?;
+        Some(Found { entry, table: self.table.as_mut_ptr() })
+    }
+}
+
+// A translation and the table for indirect jumps next to it. Engines look them up
+// at every entry into generated code, where a reference count would cost more
+// than the lookup itself. Both pointers hold until the next call of `translate`,
+// because nothing else empties the caches.
+pub(crate) struct Found {
+    entry: *const Entry,
+    table: *mut [u64; 2],
+}
+
+impl Found {
+    // SAFETY: the caller drops the reference before it translates again
+    pub unsafe fn entry<'a>(&self) -> &'a Entry { unsafe { &*self.entry } }
+
+    // Let indirect jumps to the block find its code. Returns the table's address.
+    pub fn announce(&self, (key, at): (u64, usize), code: u64) -> u64 {
+        assert!(at < TABLE_SIZE);
+        // SAFETY: the table has TABLE_SIZE rows, and no other reference to it exists
+        unsafe { *self.table.add(at) = [key, code]; }
+        self.table as u64
     }
 }
 
@@ -220,9 +252,9 @@ impl Engine {
     }
 
     // The translation of the code at the program counter
-    fn translate(&mut self, emu: &mut Emulator) -> Result<Entry, EmuExit> {
+    fn translate(&mut self, emu: &mut Emulator) -> Result<Found, EmuExit> {
         let (version, key) = (self.version(emu), (emu.pc(), emu.regs.get(MODE)));
-        if let Some(entry) = self.core.caches.get(&version).and_then(|cache| cache.entries.get(&key)) { return Ok(entry.clone()); }
+        if let Some(found) = self.core.caches.get_mut(&version).and_then(|cache| cache.found(&key)) { return Ok(found); }
         let block = emu.translation()?;
         if self.core.needs_reset() {
             // Start over with an empty code area
@@ -232,7 +264,7 @@ impl Engine {
             self.graph_blocks.clear();
             self.hot.fill(HOT_START);
         }
-        let mut entry = Entry { code: 0, body: 0, graph: 0, block: block.clone(), table: None };
+        let mut entry = Entry { code: 0, body: 0, graph: Cell::new(0), block: block.clone(), table: None };
         profile::amount(Amount::Blocks, 1);
         profile::amount(Amount::Instructions, block.insns as u64);
         profile::amount(Amount::Operations, block.ops.len() as u64);
@@ -249,8 +281,7 @@ impl Engine {
             self.hot.fill(HOT_START);
             self.core.caches.insert(version, Cache::new());
         }
-        self.core.caches.get_mut(&version).unwrap().entries.insert(key, entry.clone());
-        Ok(entry)
+        Ok(self.core.caches.get_mut(&version).unwrap().add(key, entry))
     }
 
     pub fn run(&mut self, emu: *mut Emulator) -> Result<(), EmuExit> {
@@ -275,16 +306,15 @@ impl Engine {
                 }
             }
             let version = self.version(emu());
-            let entry = self.translate(emu())?;
+            let found = self.translate(emu())?;
+            // SAFETY: the next translation belongs to the next round
+            let entry = unsafe { found.entry() };
             if entry.code == 0 {
                 emu().interpret_as(Activity::Plain, &entry.block, left)?;
                 waiting = None;
                 continue;
             }
-            let cache = self.core.caches.get_mut(&version).unwrap();
-            let (key, at) = table_key(&self.opts, emu().pc(), emu().regs.get(MODE));
-            cache.table[at] = [key, entry.code];
-            let table = cache.table.as_ptr() as u64;
+            let table = found.announce(table_key(&self.opts, emu().pc(), emu().regs.get(MODE)), entry.code);
             if let Some((from, generation, at)) = waiting.take() {
                 if (from, generation) == (version, self.core.generation) {
                     self.core.patch(at, (entry.code - self.core.pages.exec as u64) as usize);
@@ -356,7 +386,7 @@ impl Engine {
                     let link = self.core.links[second as usize];
                     let target = self.core.caches[&version].entries.get(&(link.pc, link.mode)).filter(|entry| entry.code != 0);
                     if let Some(target) = target {
-                        let code = if target.graph != 0 { target.graph } else { target.code };
+                        let code = if target.graph.get() != 0 { target.graph.get() } else { target.code };
                         self.core.patch(link.detour, (code - self.core.pages.exec as u64) as usize);
                     }
                 }

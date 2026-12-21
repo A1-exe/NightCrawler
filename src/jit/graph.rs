@@ -90,7 +90,7 @@ impl Engine {
         let Some(head_entry) = self.core.caches.get(&version).and_then(|c| c.entries.get(&head)) else {
             return;
         };
-        if head_entry.code == 0 || head_entry.graph != 0 {
+        if head_entry.code == 0 || head_entry.graph.get() != 0 {
             return;
         }
         self.tried.insert(tried_key, ());
@@ -249,8 +249,8 @@ impl Engine {
         self.graph_blocks.extend(members);
         profile::amount(Amount::Graphs, 1);
 
-        let entry = self.core.caches.get_mut(&version).unwrap().entries.get_mut(&head).unwrap();
-        entry.graph = graph_addr;
+        let entry = &self.core.caches[&version].entries[&head];
+        entry.graph.set(graph_addr);
         let head_offset = (entry.code - self.core.pages.exec as u64) as usize;
         let distance = (at as i64 - (head_offset + 5) as i64) as i32;
         // SAFETY: head_offset points to the start of the head's tier-1 entry,

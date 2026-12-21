@@ -23,6 +23,11 @@ The guest's environment holds one variable, `LD_BIND_NOW=1`. It makes the dynami
 
 The host must run Linux on an x86-64 processor with AVX2, FMA, BMI, LZCNT and POPCNT, such as Intel Haswell or AMD Zen and anything later. NightCrawler checks for them when it starts.
 
+## Demo
+[`demo/run.sh`](demo/run.sh) compiles a small image parser with a heap overflow for all twelve guests, finds the bug on each one, and replays the crashing input. [demo/README.md](demo/README.md) shows a screenshot of every session.
+
+![NightCrawler finds the overflow on RISC-V](demo/screenshots/riscv64.png)
+
 ## Options
 | Option | Default | Effect |
 | --- | --- | --- |
@@ -44,8 +49,8 @@ The host must run Linux on an x86-64 processor with AVX2, FMA, BMI, LZCNT and PO
 | Engine | Effect |
 | --- | --- |
 | `interpreter` | Runs the intermediate language step by step. Slow, and the reference for the others |
-| `jit` | Translates code for one input at a time. The default, and the fastest engine today |
-| `vector` | Fuzzes with groups of four inputs. `run` has a single guest and uses the scalar JIT instead |
+| `jit` | Translates code for one input at a time. The default, and the fastest engine for short sessions and small programs |
+| `vector` | Fuzzes with groups of four inputs. In sessions of 60,000 cases on the Lua interpreter, it runs at 1.00 to 1.07 times the speed of `jit`. `run` has a single guest and uses the scalar JIT instead |
 | `verify` | Runs the JIT, repeats each stretch in the interpreter, and stops at the first difference |
 | `verify-vector` | Fuzzes with groups, repeats each lane in the interpreter, and stops at the first difference |
 
