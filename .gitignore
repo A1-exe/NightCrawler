@@ -2,3 +2,4 @@
 /demo/build
 /demo/output/*/corpus
 /demo/output/targets
+/demo/output/compares

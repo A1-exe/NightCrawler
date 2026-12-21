@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem::Discriminant;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::coverage::{Coverage, Mode, Seen, EDGE_FACTOR};
@@ -775,6 +775,7 @@ impl<'a> Worker<'a> {
     fn examine(&mut self, entry: &Entry) -> Result<(), Finished> {
         // Expensive inputs get fewer attempts
         const INSTRUCTIONS: u64 = 50_000_000;
+        let level = compares_level();
         let mut data = entry.data.clone();
         self.execute(&data, Mode::Trace)?;
         // How often each value held in a comparison, at most, along the chain.
@@ -793,6 +794,16 @@ impl<'a> Worker<'a> {
             let scope = profile::scope(Activity::Solve);
             let solutions = solve(&data, &comparisons, &strings, self.session.max_len, limit);
             let found = tokens(&comparisons, &strings);
+            if level > 0 {
+                eprintln!("entry {:02x?} step {step} -> {} inputs", &data[..data.len().min(40)], solutions.len());
+                for &(a, b) in &comparisons { eprintln!("  compare {a:#x} {b:#x}"); }
+                for (a, b) in &strings { eprintln!("  buffers {:02x?} {:02x?}", &a[..a.len().min(40)], &b[..b.len().min(40)]); }
+                if level == 2 {
+                    for solution in &solutions {
+                        eprintln!("  try {:?} {:02x?}", solution.source, &solution.input[..solution.input.len().min(40)]);
+                    }
+                }
+            }
             // The next reset clears the tables that belong to this list
             self.emu.coverage.comparisons = comparisons;
             drop(scope);
@@ -836,9 +847,17 @@ impl<'a> Worker<'a> {
             };
             let mut next = None;
             for &i in &probes {
-                if self.probed > PROBE_ALLOWANCE + self.executed / PROBE_SHARE { return Ok(()); }
+                if self.probed > PROBE_ALLOWANCE + self.executed / PROBE_SHARE {
+                    if level > 0 { eprintln!("  the probes used up their share of the work"); }
+                    return Ok(());
+                }
                 let solution = &solutions[i];
                 self.probed += self.execute(&solution.input, Mode::Trace)?.instrs;
+                if level > 0 {
+                    eprintln!("  probe {:?} targets {:x?} held {} record {} {:02x?}", solution.source, solution.targets,
+                        score(&self.emu.coverage.held, &solution.targets), score(&record, &solution.targets),
+                        &solution.input[..solution.input.len().min(40)]);
+                }
                 if score(&self.emu.coverage.held, &solution.targets) > score(&record, &solution.targets) {
                     next = Some(solution.input.clone());
                     break;
@@ -913,6 +932,19 @@ impl<'a> Watch<'a> {
         if !is_normal(&exit) { self.record(emu, &exit); }
         Run { uninit: self.uninit, keys: self.keys, faults: self.faults, instrs: emu.instret - base.instret, exit }
     }
+}
+
+// NIGHTCRAWLER_COMPARES=1 makes a worker print each input that it examines, with
+// the operands of its comparisons, the buffers of its string functions and the
+// probes of each step of the chain. A value of 2 adds every input that the
+// solver derives from them.
+fn compares_level() -> u8 {
+    static LEVEL: OnceLock<u8> = OnceLock::new();
+    *LEVEL.get_or_init(|| match std::env::var_os("NIGHTCRAWLER_COMPARES") {
+        None => 0,
+        Some(level) if level == "2" => 2,
+        Some(_) => 1,
+    })
 }
 
 fn timeout() -> Discriminant<EmuExit> { std::mem::discriminant(&EmuExit::Timeout) }
