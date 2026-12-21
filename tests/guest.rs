@@ -74,6 +74,19 @@ fn check_against_qemu(source: &str) {
 #[test] fn allocation_functions_match_qemu() { check_against_qemu("heap.c"); }
 #[test] fn threads_and_signals_match_qemu() { check_against_qemu("threads.c"); }
 #[test] fn loops_match_qemu() { check_against_qemu("loops.c"); }
+#[test] fn far_memory_matches_qemu() { check_against_qemu("far.c"); }
+
+#[test]
+fn far_memory_matches_under_verify() {
+    if !tools_present() { return; }
+    let program = compile("far.c", &["-O2"]);
+    let expected = run(Command::new("qemu-riscv64").args(["-cpu", "max", "-L", SYSROOT]).arg(&program), b"");
+    assert_eq!(expected.status.code(), Some(0), "QEMU failed on far.c");
+    let actual = run(Command::new(NIGHTCRAWLER).args(["run", "--engine", "verify"]).arg(&program), b"");
+    let context = format!("far.c verify: {}", String::from_utf8_lossy(&actual.stderr));
+    assert_eq!(String::from_utf8_lossy(&actual.stdout), String::from_utf8_lossy(&expected.stdout), "{context}");
+    assert_eq!(actual.status.code(), expected.status.code(), "{context}");
+}
 
 #[test]
 fn loops_match_under_verify() {
@@ -318,6 +331,50 @@ fn programs_run_on_every_architecture() {
                 assert_eq!(actual.status.code(), Some(7), "{context}");
             }
         }
+    }
+}
+
+#[test]
+fn high_32bit_mapping_matches_qemu() {
+    for (directory, prefix, qemu) in [("x86-i686", "i686", "qemu-i386"), ("armv7-eabihf", "arm", "qemu-arm")] {
+        let Some((compiler, sysroot)) = toolchain(directory, prefix) else {
+            eprintln!("skipped {directory}: tests/toolchains.sh installs its toolchain");
+            continue;
+        };
+        let program = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("high32-{directory}"));
+        let source = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/guest/high32.c");
+        let built = Command::new(&compiler).args(["-O2", "-w", "-o"]).arg(&program).arg(source).output().unwrap();
+        assert!(built.status.success(), "{directory}: {}", String::from_utf8_lossy(&built.stderr));
+        let expected = run(Command::new(qemu).arg("-L").arg(&sysroot).arg(&program), b"");
+        assert_eq!(expected.status.code(), Some(0), "{qemu}: {}", String::from_utf8_lossy(&expected.stderr));
+        for engine in ["interpreter", "jit", "verify"] {
+            let actual = run(Command::new(NIGHTCRAWLER).args(["run", "--engine", engine, "--sysroot"])
+                .arg(&sysroot).arg(&program), b"");
+            let context = format!("{directory} {engine}: {}", String::from_utf8_lossy(&actual.stderr));
+            assert_eq!(String::from_utf8_lossy(&actual.stdout), String::from_utf8_lossy(&expected.stdout), "{context}");
+            assert_eq!(actual.status.code(), Some(0), "{context}");
+        }
+    }
+}
+
+#[test]
+fn mips64el_high_static_runs_in_far_memory() {
+    let Some((compiler, sysroot)) = toolchain("mips64el", "mips64el") else {
+        eprintln!("skipped mips64el: tests/toolchains.sh installs its toolchain");
+        return;
+    };
+    let program = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("everywhere-mips64el-nopie");
+    let source = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/guest/everywhere.c");
+    let built = Command::new(&compiler).args(["-O2", "-static", "-no-pie", "-w", "-o"]).arg(&program).arg(source).arg("-lm").output().unwrap();
+    assert!(built.status.success(), "mips64el: {}", String::from_utf8_lossy(&built.stderr));
+    let expected = run(Command::new("qemu-mips64el").arg("-L").arg(&sysroot).arg(&program), b"");
+    assert_eq!(expected.status.code(), Some(7), "qemu-mips64el");
+    for engine in ["interpreter", "jit", "verify"] {
+        let actual = run(Command::new(NIGHTCRAWLER).args(["run", "--mem", "64", "--engine", engine, "--sysroot"])
+            .arg(&sysroot).arg(&program), b"");
+        let context = format!("mips64el nopie {engine}: {}", String::from_utf8_lossy(&actual.stderr));
+        assert_eq!(String::from_utf8_lossy(&actual.stdout), String::from_utf8_lossy(&expected.stdout), "{context}");
+        assert_eq!(actual.status.code(), Some(7), "{context}");
     }
 }
 

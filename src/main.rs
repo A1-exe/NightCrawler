@@ -198,7 +198,10 @@ fn main() {
     let stdin = if opts.fuzz { FileType::FuzzInput } else { FileType::HostInput };
     let load = || -> Result<Emulator, EmuExit> {
         let program = loader::inspect(&opts.command[0])?;
-        let mut emu = Emulator::new(program.arch, program.end + opts.memory * 1024 * 1024, opts.uninit);
+        // Images linked above 1 GiB on 64-bit guests live in far memory so they
+        // do not inflate the flat window.
+        let start = if program.arch.register_bits() == 64 && program.end > 1 << 30 { 0x10_0000 } else { program.end };
+        let mut emu = Emulator::new(program.arch, start + opts.memory * 1024 * 1024, opts.uninit);
         let sysroot = opts.sysroot.clone().or_else(|| program.arch.sysroots().into_iter().next()).unwrap_or_default();
         emu.sysroot = std::fs::canonicalize(&sysroot).map_or(sysroot, |dir| dir.to_string_lossy().into_owned());
         emu.echo = !opts.fuzz;

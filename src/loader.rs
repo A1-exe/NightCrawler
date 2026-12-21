@@ -9,7 +9,7 @@ use crate::files::{FileType, Files};
 use crate::heap::{heap_symbols, HeapCall};
 use crate::lift::mips::{NAN_2008, WIDE_FPU};
 use crate::state::MODE;
-use crate::mmu::{page_align, Perm, PermBit, VirtAddr, PAGE_SIZE};
+use crate::mmu::{page_align, Perm, PermBit, VirtAddr, MAX_FAR_ADDR, PAGE_SIZE};
 
 // Auxiliary vector keys, from the kernel's auxvec.h
 const AT_NULL: u64 = 0;
@@ -65,8 +65,9 @@ pub fn inspect(path: &str) -> Result<Program, EmuExit> {
         for segment in file.segments().into_iter().flatten().filter(|s| s.p_type == PT_LOAD) {
             end = end.max(segment.p_vaddr.saturating_add(segment.p_memsz));
         }
-        // Enough for every link address in use, and no excuse to exhaust the host
-        if end > 1 << 36 { return Err(load_error(format!("{path}: segments lie too high"))); }
+        // Keep link addresses within the guest address space
+        let limit = if arch.word() == 8 { MAX_FAR_ADDR as u64 } else { 1u64 << 32 };
+        if end > limit { return Err(load_error(format!("{path}: segments lie too high"))); }
     }
     Ok(Program { arch, end: page_align(end as usize) })
 }
@@ -149,13 +150,20 @@ impl Emulator {
         let loads = || segments.iter().filter(|s| s.p_type == PT_LOAD);
 
         let low = loads().map(|s| s.p_vaddr).min().ok_or_else(|| parse_error("no loadable segments"))? as usize;
+        let limit = if self.arch.word() == 8 { MAX_FAR_ADDR as u64 } else { 1u64 << 32 };
         let high = loads().try_fold(0, |end, s| Some(end.max(s.p_vaddr.checked_add(s.p_memsz)?)))
-            .filter(|&end| end <= self.memory.len() as u64)
+            .filter(|&end| end <= limit)
             .ok_or_else(|| parse_error("segments do not fit in guest memory"))? as usize;
 
         let bias = match file.ehdr.e_type {
             ET_EXEC => {
-                self.memory.alloc_base.0 = self.memory.alloc_base.0.max(page_align(high));
+                for segment in loads() {
+                    let end = page_align((segment.p_vaddr + segment.p_memsz) as usize);
+                    // High images live in far memory and must not push `alloc_base` out of the window
+                    if end <= self.memory.alloc_end {
+                        self.memory.alloc_base.0 = self.memory.alloc_base.0.max(end);
+                    }
+                }
                 0
             }
             ET_DYN => {
@@ -179,6 +187,9 @@ impl Emulator {
             // The permissions end with the segment, not with its last page, so
             // overflows out of global data fault
             let addr = VirtAddr(bias + segment.p_vaddr as usize);
+            if file.ehdr.e_type == ET_EXEC {
+                self.memory.reach(addr, segment.p_memsz as usize)?;
+            }
             self.memory.map(addr, segment.p_memsz as usize, data, perm)?;
             if perm.0 & PermBit::Execute as u8 != 0 {
                 self.add_image(addr.0, segment.p_memsz as usize, offset, path);
@@ -218,7 +229,7 @@ impl Emulator {
 
         // The heap starts after the program and may take a quarter of the free
         // memory. A one-page gap catches overflows from global data into the heap.
-        let free = self.memory.len().saturating_sub(self.memory.alloc_base.0);
+        let free = self.memory.alloc_end.saturating_sub(self.memory.alloc_base.0);
         let heap = self.memory.reserve(free / 4, PAGE_SIZE)?.0 + PAGE_SIZE;
         self.brk = VirtAddr(heap);
         self.brk_region = heap..self.memory.alloc_base.0;

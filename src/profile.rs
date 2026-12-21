@@ -55,14 +55,16 @@ activities! {
 const COUNT: usize = ACTIVITIES.len();
 
 #[derive(Clone, Copy)]
-pub enum Amount { Blocks, Instructions, Operations, Bytes, Graphs }
+pub enum Amount { Blocks, Instructions, Operations, Bytes, Graphs, Checks, OmittedChecks }
+
+const AMOUNTS: usize = 7;
 
 #[derive(Clone, Default)]
 struct Totals {
     cycles: [u64; COUNT],
     entries: [u64; COUNT],
     instrs: [u64; COUNT],
-    amounts: [u64; 5],
+    amounts: [u64; AMOUNTS],
     // Entries and cycles by place
     places: HashMap<(Activity, u64), (u64, u64)>,
 }
@@ -72,7 +74,7 @@ struct Clock {
     cycles: [Cell<u64>; COUNT],
     entries: [Cell<u64>; COUNT],
     instrs: [Cell<u64>; COUNT],
-    amounts: [Cell<u64>; 5],
+    amounts: [Cell<u64>; AMOUNTS],
     places: RefCell<Option<HashMap<(Activity, u64), (u64, u64)>>>,
 }
 
@@ -105,7 +107,7 @@ thread_local! {
         cycles: [const { Cell::new(0) }; COUNT],
         entries: [const { Cell::new(0) }; COUNT],
         instrs: [const { Cell::new(0) }; COUNT],
-        amounts: [const { Cell::new(0) }; 5],
+        amounts: [const { Cell::new(0) }; AMOUNTS],
         places: RefCell::new(None),
     } };
 }
@@ -362,13 +364,17 @@ pub fn report(emu: &Emulator) {
         let count = |n: u64| if n == 0 { String::new() } else { n.to_string() };
         eprintln!("{:6.2}% {:>14} {:>10} {:>16} {:>9}  {name}", share(cycles), count(entries), per(entries), count(instrs), per(instrs));
     }
-    let [blocks, instrs, ops, bytes, graphs] = totals.amounts;
+    let [blocks, instrs, ops, bytes, graphs, checks, omitted] = totals.amounts;
     if blocks > 0 {
         eprintln!("Translated {blocks} blocks: {instrs} instructions, {ops} operations, {bytes} bytes, {:.1} bytes per instruction",
             bytes as f64 / instrs.max(1) as f64);
     }
     if graphs > 0 {
         eprintln!("Built {graphs} graphs");
+    }
+    if checks + omitted > 0 {
+        eprintln!("Memory checks: {checks} emitted, {omitted} omitted ({:.1}%)",
+            omitted as f64 * 100.0 / (checks + omitted) as f64);
     }
     let scopes: u64 = totals.entries.iter().sum();
     eprintln!("The clock itself took about {:.1}% of the time", scopes as f64 * price() * 100.0 / all);

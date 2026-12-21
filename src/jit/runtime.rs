@@ -119,6 +119,8 @@ pub struct Options {
     pub sp: usize,
     // Size of guest memory
     pub size: usize,
+    // Width of guest general registers in bits
+    pub word: u8,
     pub edges: bool,
     // Whether a lower stack pointer makes memory uninitialized
     pub forgets: bool,
@@ -169,6 +171,7 @@ impl Options {
             lanes: emu.regs.bank().lanes,
             sp: emu.arch.abi().stack_pointer,
             size: emu.memory.len(),
+            word: emu.arch.register_bits(),
             edges: emu.coverage.mode == Mode::Edges,
             forgets: emu.memory.uninit() != UninitMode::Off,
             watch_taint: emu.memory.uninit() != UninitMode::Off,

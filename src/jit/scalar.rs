@@ -20,7 +20,8 @@ use crate::il::opt::{Analysis, Plan, NEVER};
 use crate::il::{Block, Code, Op, Stop, Val, KEEP_MODE, NO_OPERAND};
 use crate::jit::asm::*;
 use crate::jit::runtime::*;
-use crate::profile::{self, Activity};
+use crate::mmu::WINDOW_32;
+use crate::profile::{self, Activity, Amount};
 use crate::state::{FP, MODE, PC, SLOTS};
 
 const NONE: u8 = 0xFF;
@@ -62,9 +63,14 @@ enum Address { In(u8), Sum(u8, Rm), Const(u64) }
 // Code that goes behind the block
 #[derive(Clone, Copy)]
 enum Cold {
-    Load { slow: Label, back: Label, addr: u8, into: Place, w: u8, extend: u8, wide: u64, exit: Exit },
-    // `fresh` handles a word that no store has touched since a new stack frame
-    Store { slow: Label, back: Label, fresh: Option<Label>, addr: u8, val: Src, w: u8, exit: Exit },
+    // `back` is None when this load proves a later unchecked access: the slow
+    // path leaves directly for the interpreter so far memory, `Tail` or `wide`
+    // loads never let a later unchecked inline access run.
+    Load { slow: Label, back: Option<Label>, addr: u8, into: Place, w: u8, extend: u8, wide: u64, exit: Exit },
+    // `fresh` handles a word that no store has touched since a new stack frame;
+    // `bail` leaves directly for the interpreter when `locate` fails on a store
+    // that proves a later unchecked store.
+    Store { slow: Label, back: Label, fresh: Option<Label>, bail: Option<Label>, addr: u8, val: Src, w: u8, exit: Exit },
     // Leave the instruction at `from` for another block, with the edge to report
     Go { at: Label, from: u64, target: u64, mode: Option<u64>, changes: bool, edge: Option<usize>, exit: Exit },
     Trap { at: Label, stop: u64, operand: Src, exit: Exit },
@@ -161,6 +167,9 @@ pub struct Gen<'a> {
     marks: &'a mut Vec<(u32, u64)>,
     // Graph context when compiling a member of a loop graph
     graph: Option<&'a Graph>,
+    // Counts of emitted and omitted memory checks in this block
+    emitted_checks: u64,
+    omitted_checks: u64,
 }
 
 // Offsets of a compiled unit inside `Workspace::code`
@@ -183,7 +192,7 @@ fn emit_block(
     let count = block.ops.len();
     {
         let _scope = profile::scope(Activity::Optimize);
-        work.info.analyze(&block.ops);
+        work.info.analyze(&block.ops, opts.word, true);
     }
     let _scope = profile::scope(Activity::Generate);
     work.places.clear();
@@ -220,6 +229,8 @@ fn emit_block(
         failed: false,
         marks: &mut work.marks,
         graph,
+        emitted_checks: 0,
+        omitted_checks: 0,
     };
     let bail = gen.a.label();
     gen.a.alu_imm(Alu::Sub, 64, Rm::R(R15), block.insns as i32);
@@ -316,6 +327,8 @@ fn emit_block(
     gen.set_slot(PC, block.pc);
     gen.leave(Reason::Budget);
     if gen.failed { return None; }
+    profile::amount(Amount::Checks, gen.emitted_checks);
+    profile::amount(Amount::OmittedChecks, gen.omitted_checks);
     Some((body, cold))
 }
 
@@ -1326,12 +1339,14 @@ impl Gen<'_> {
 
     // Check the bounds of an access and return where its data and permissions
     // lie in the host. Groups need RCX as an index.
-    fn locate(&mut self, addr: u8, w: u8, slow: Label) -> (Rm, Rm) {
-        match i32::try_from(self.opts.size - 8) {
-            Ok(limit) => self.a.alu_imm(Alu::Cmp, 64, Rm::R(addr), limit),
-            Err(_) => self.a.alu(Alu::Cmp, 64, addr, self.slot(LIMIT)),
+    fn locate(&mut self, addr: u8, w: u8, fits32: bool, slow: Label) -> (Rm, Rm) {
+        if !(self.opts.size == WINDOW_32 && fits32) {
+            match i32::try_from(self.opts.size - 8) {
+                Ok(limit) => self.a.alu_imm(Alu::Cmp, 64, Rm::R(addr), limit),
+                Err(_) => self.a.alu(Alu::Cmp, 64, addr, self.slot(LIMIT)),
+            }
+            self.a.jump_if(Cond::Above, slow);
         }
-        self.a.jump_if(Cond::Above, slow);
         if self.opts.lanes == 1 { return (indexed(R12, addr, 1, 0), indexed(R13, addr, 1, 0)); }
         assert!(self.opts.lanes == 4);
         if w == 64 {
@@ -1352,6 +1367,20 @@ impl Gen<'_> {
         (indexed(R12, RCX, 1, 0), indexed(R13, RCX, 1, 0))
     }
 
+    // Host data address for an access whose bounds and permissions an earlier
+    // access in the same block already proved
+    fn unchecked_data(&mut self, addr: u8, w: u8) -> Rm {
+        if self.opts.lanes == 1 { return indexed(R12, addr, 1, 0); }
+        assert!(self.opts.lanes == 4);
+        if w == 64 { return indexed(R12, addr, 4, 0); }
+        self.a.load(32, RCX, Rm::R(addr));
+        self.a.alu_imm(Alu::And, 32, Rm::R(RCX), 7);
+        self.a.unary(Unary::Neg, 64, Rm::R(RCX));
+        self.a.lea(64, RCX, indexed(RCX, RCX, 2, 0));
+        self.a.lea(64, RCX, indexed(RCX, addr, 4, 0));
+        indexed(R12, RCX, 1, 0)
+    }
+
     fn load(&mut self, op: &Op) {
         let w = op.w;
         let extend = self.info.extend[self.i];
@@ -1359,10 +1388,22 @@ impl Gen<'_> {
         let address = self.address(op.a);
         let mut into = NOWHERE;
         if to_x { into.x = self.alloc_x(); } else { into.g = self.alloc_g(); }
-        let (slow, back) = (self.a.label(), self.a.label());
+        if !self.info.checked[self.i] {
+            self.omitted_checks += 1;
+            let addr = self.finish_address(address);
+            let data = self.unchecked_data(addr, w);
+            if to_x { self.a.vmov_from(w, into.x, data); } else { self.extended_load(into.g, data, w, extend); }
+            if to_x { self.define_x(into.x) } else { self.define_g(into.g) }
+            return;
+        }
+        self.emitted_checks += 1;
+        let proves = self.info.proves[self.i] != 0;
+        let slow = self.a.label();
+        let back = (!proves).then(|| self.a.label());
         let exit = self.retry();
         let addr = self.finish_address(address);
-        let (data, perms) = self.locate(addr, w, slow);
+        let fits32 = self.info.widths[op.a as usize] <= 32;
+        let (data, perms) = self.locate(addr, w, fits32, slow);
         match w {
             8 => {
                 self.a.test_imm(8, perms, 4);
@@ -1387,7 +1428,7 @@ impl Gen<'_> {
         } else {
             self.extended_load(into.g, data, w, extend);
         }
-        self.a.bind(back);
+        if let Some(back) = back { self.a.bind(back); }
         self.cold.push(Cold::Load { slow, back, addr, into, w, extend, wide: op.imm, exit });
         if to_x { self.define_x(into.x) } else { self.define_g(into.g) }
     }
@@ -1415,10 +1456,27 @@ impl Gen<'_> {
                 _ => Src::G(self.use_g(op.b)),
             },
         };
+        if !self.info.checked[self.i] {
+            self.omitted_checks += 1;
+            let addr = self.finish_address(address);
+            let data = self.unchecked_data(addr, w);
+            self.put_store(w, data, val);
+            return;
+        }
+        self.emitted_checks += 1;
+        let proves = self.info.proves[self.i] != 0;
         let (slow, back) = (self.a.label(), self.a.label());
+        // When a store proves a later unchecked store, `locate` must bail on
+        // out-of-window (far) or cross-word 4-lane accesses so the later inline
+        // store never misses a bounds or lane-boundary check. Once `locate`
+        // passes, `slow_store` (`Mmu::try_store`) checks `Write`, rejects
+        // `Execute`, marks dirty blocks (clearing `Clean`) and initializes
+        // `ReadAfterWrite`/`Shadowed` bytes, so returning to the block is sound.
+        let bail = proves.then(|| self.a.label());
         let exit = self.retry();
         let addr = self.finish_address(address);
-        let (data, perms) = self.locate(addr, w, slow);
+        let fits32 = self.info.widths[op.a as usize] <= 32;
+        let (data, perms) = self.locate(addr, w, fits32, bail.unwrap_or(slow));
         // Stores to words that no store touched since a new stack frame opened
         // happen all the time. The rare path handles aligned ones without a call.
         let fresh = (w == 64 && self.opts.forgets).then(|| self.a.label());
@@ -1438,7 +1496,7 @@ impl Gen<'_> {
         self.a.jump_if(Cond::NotEqual, fresh.unwrap_or(slow));
         self.put_store(w, data, val);
         self.a.bind(back);
-        self.cold.push(Cold::Store { slow, back, fresh, addr, val, w, exit });
+        self.cold.push(Cold::Store { slow, back, fresh, bail, addr, val, w, exit });
     }
 
     fn put_store(&mut self, w: u8, data: Rm, val: Src) {
@@ -1827,17 +1885,19 @@ impl Gen<'_> {
             match cold {
                 Cold::Load { slow, back, addr, into, w, extend, wide, exit } => {
                     self.a.bind(slow);
-                    self.a.mov(RAX, addr);
-                    self.a.constant(RDX, wide);
-                    self.a.call_at(self.opts.thunks.load[w.trailing_zeros() as usize - 3]);
-                    let failed = self.a.label();
-                    self.a.jump_if(Cond::Below, failed);
-                    if into.x != NONE { self.a.vmov_from(64, into.x, Rm::R(RAX)) } else { self.extended_load(into.g, Rm::R(RAX), w, extend) }
-                    self.a.jump(back);
-                    self.a.bind(failed);
+                    if let Some(back) = back {
+                        self.a.mov(RAX, addr);
+                        self.a.constant(RDX, wide);
+                        self.a.call_at(self.opts.thunks.load[w.trailing_zeros() as usize - 3]);
+                        let failed = self.a.label();
+                        self.a.jump_if(Cond::Below, failed);
+                        if into.x != NONE { self.a.vmov_from(64, into.x, Rm::R(RAX)) } else { self.extended_load(into.g, Rm::R(RAX), w, extend) }
+                        self.a.jump(back);
+                        self.a.bind(failed);
+                    }
                     self.give_up(exit);
                 }
-                Cold::Store { slow, back, fresh, addr, val, w, exit } => {
+                Cold::Store { slow, back, fresh, bail, addr, val, w, exit } => {
                     if let Some(fresh) = fresh {
                         // RDX still holds the permissions of the word. For groups
                         // `locate` already verified 8-byte alignment.
@@ -1859,6 +1919,7 @@ impl Gen<'_> {
                     self.fetch(RDX, val);
                     self.a.call_at(self.opts.thunks.store[w.trailing_zeros() as usize - 3]);
                     self.a.jump_if(Cond::AboveEqual, back);
+                    if let Some(bail) = bail { self.a.bind(bail); }
                     self.give_up(exit);
                 }
                 Cold::Go { at, from, target, mode, changes, edge, exit } => {

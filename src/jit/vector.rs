@@ -23,7 +23,7 @@ use crate::jit::asm::*;
 use crate::jit::group::LANES;
 use crate::jit::runtime::*;
 use crate::jit::{Cache, Core, Enter, Entry, MAX_BUDGET};
-use crate::mmu::UninitMode;
+use crate::mmu::{UninitMode, WINDOW_32};
 use crate::profile::{self, Activity, Amount};
 use crate::state::{MODE, PC, SLOTS};
 
@@ -825,7 +825,7 @@ pub fn compile(
     let count = block.ops.len();
     {
         let _scope = profile::scope(Activity::Optimize);
-        work.info.analyze(&block.ops);
+        work.info.analyze(&block.ops, opts.word, false);
     }
     let _scope = profile::scope(Activity::Generate);
     let needs_rbx = analyze_uniform(block, opts, &mut work.uniform);
@@ -2099,7 +2099,10 @@ impl Gen<'_> {
         Err((divergent, addr_src))
     }
 
-    fn bounds_check(&mut self, addr: u8, slow: Label) {
+    // Check the address in host register `addr`, which holds the value `val`.
+    // The window of a 32-bit guest covers all addresses it can form.
+    fn bounds_check(&mut self, addr: u8, val: Val, slow: Label) {
+        if self.opts.size == WINDOW_32 && self.info.widths[val as usize] <= 32 { return; }
         match i32::try_from(self.opts.size - 8) {
             Ok(limit) => self.a.alu_imm(Alu::Cmp, 64, Rm::R(addr), limit),
             Err(_) => self.a.alu(Alu::Cmp, 64, addr, self.slot(LIMIT)),
@@ -2114,7 +2117,7 @@ impl Gen<'_> {
         let exit = self.retry();
         let div = self.prepare_addr(op.a);
         let dst = self.alloc_y();
-        self.bounds_check(RAX, slow);
+        self.bounds_check(RAX, op.a, slow);
         if w == 64 {
             self.a.test_imm(8, Rm::R(RAX), 7);
             self.a.jump_if(Cond::NotEqual, slow);
@@ -2163,7 +2166,7 @@ impl Gen<'_> {
         let exit = self.retry();
         let val_y = self.use_y(op.b);
         let div = self.prepare_addr(op.a);
-        self.bounds_check(RAX, slow);
+        self.bounds_check(RAX, op.a, slow);
         if w == 64 {
             self.a.test_imm(8, Rm::R(RAX), 7);
             self.a.jump_if(Cond::NotEqual, slow);

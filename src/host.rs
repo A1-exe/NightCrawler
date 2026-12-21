@@ -37,10 +37,14 @@ unsafe impl Send for Pages {}
 unsafe impl Sync for Pages {}
 
 impl Pages {
-    pub fn new(len: usize) -> Self {
+    pub fn try_new(len: usize) -> Option<Self> {
         let flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
         let base = unsafe { mmap(std::ptr::null_mut(), len, PROT_READ | PROT_WRITE, flags, -1, 0) };
-        Self { base: check(base, "guest memory"), len }
+        (base as isize != -1).then_some(Self { base: base as *mut u8, len })
+    }
+
+    pub fn new(len: usize) -> Self {
+        Self::try_new(len).unwrap_or_else(|| panic!("Cannot map guest memory: {}", std::io::Error::last_os_error()))
     }
 }
 

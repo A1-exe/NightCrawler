@@ -104,6 +104,15 @@ const _: () = assert!(DIRTY_BLOCK_SIZE % WORD == 0);
 
 pub const PAGE_SIZE: usize = 0x1000;
 
+// Far memory sits behind the flat window for 64-bit guests, mapped in 1 MiB
+// pieces. 32-bit guests reserve a full 4 GiB flat window instead.
+pub const FAR_SIZE: usize = 256 << 20;
+pub const FAR_PIECE: usize = 1 << 20;
+pub const MAX_FAR_ADDR: usize = 1 << 47;
+pub const WINDOW_32: usize = 1usize << 32;
+const _: () = assert!(FAR_SIZE % FAR_PIECE == 0);
+const _: () = assert!(FAR_PIECE % DIRTY_BLOCK_SIZE == 0 && FAR_PIECE % PAGE_SIZE == 0);
+
 pub const fn page_align(addr: usize) -> usize {
     (addr + PAGE_SIZE - 1) & !(PAGE_SIZE - 1)
 }
@@ -120,18 +129,39 @@ pub enum MmuError {
 }
 
 // Host memory behind a group of lanes: the contents, then the permissions. Both
-// interleave the lanes word by word.
+// interleave the lanes word by word and carry `size + far` bytes per lane.
 struct Storage {
     pages: Pages,
     size: usize,
+    far: usize,
     lanes: usize,
+    // Distance from the contents to the permissions
+    distance: usize,
 }
 
+// Each access touches a word and its permissions. If both addresses agree in
+// their low 28 bits, Zen processors confuse the two lines in the L1 cache, and
+// Lua on MIPS takes 40% longer. The distance between the arrays is therefore
+// one page more than a multiple of this value.
+const SPREAD: usize = 1 << 28;
+
 impl Storage {
-    fn new(size: usize, lanes: usize) -> Self {
+    fn total(&self) -> usize { self.size + self.far }
+
+    fn try_new(size: usize, far: usize, lanes: usize) -> Option<Self> {
         assert!(lanes.is_power_of_two());
-        // The spare page lets generated code load a whole vector at the very end
-        Self { pages: Pages::new(2 * size * lanes + PAGE_SIZE), size, lanes }
+        let total = size + far;
+        // Contents come before permissions, followed by a zeroed spare page. On
+        // a 32-bit 4 GiB window, an access at 0xFFFFFFFF reads permissions
+        // first and hits zeros in the spare page, so its check always fails.
+        let distance = total * lanes + (PAGE_SIZE.wrapping_sub(total * lanes) & (SPREAD - 1));
+        Pages::try_new(distance + total * lanes + PAGE_SIZE).map(|pages| Self { pages, size, far, lanes, distance })
+    }
+
+    fn new(size: usize, far: usize, lanes: usize) -> Self {
+        Self::try_new(size, far, lanes).unwrap_or_else(|| {
+            panic!("Cannot map guest memory: {}", std::io::Error::last_os_error())
+        })
     }
 }
 
@@ -215,6 +245,12 @@ pub struct Mmu {
     // contents. Two lanes with equal numbers run the same code.
     code: Vec<Range<usize>>,
     pub code_version: u64,
+
+    // Page table for guest addresses beyond the flat window: piece number to
+    // storage offset behind the window, and the reverse table for errors.
+    far: FastMap<usize, usize>,
+    far_pieces: Vec<usize>,
+    far_changed: bool,
 }
 
 // SAFETY (for every raw access below): the pointers lead into `store`, and each
@@ -234,20 +270,36 @@ fn hash_bytes(data: &[u8]) -> u64 {
 }
 
 impl Mmu {
-    // Create new address space with `size` bytes of memory
+    // Create new address space with `size` bytes of memory (64-bit layout)
     pub fn new(size: usize, uninit: UninitMode) -> Self {
+        Self::new_for(size, 64, uninit)
+    }
+
+    // Create new address space for a guest with `register_bits`-wide registers.
+    // 32-bit guests reserve a 4 GiB flat window (falling back to `size` if the
+    // host refuses) and keep `alloc_end` at the requested limit.
+    pub fn new_for(size: usize, register_bits: u8, uninit: UninitMode) -> Self {
         // `reset` copies whole blocks, so the last block must be complete
-        let size = size.next_multiple_of(DIRTY_BLOCK_SIZE);
+        let alloc_end = size.next_multiple_of(DIRTY_BLOCK_SIZE);
+        let (store, alloc_end) = if register_bits == 32 {
+            match Storage::try_new(WINDOW_32, 0, 1) {
+                Some(store) => (store, alloc_end.min(WINDOW_32)),
+                None => (Storage::new(alloc_end, 0, 1), alloc_end),
+            }
+        } else {
+            (Storage::new(alloc_end, FAR_SIZE, 1), alloc_end)
+        };
+        let total = store.total();
         Self {
             uninit,
-            store:       Arc::new(Storage::new(size, 1)),
+            store:       Arc::new(store),
             lane:        0,
             dirty:       Vec::new(),
-            dirty_map:   vec![0; Self::map_len(size)],
+            dirty_map:   vec![0; Self::map_len(total)],
             resets:      0,
             inherited:   Arc::new(Vec::new()),
             alloc_base:  VirtAddr(0x10000),
-            alloc_end:   size,
+            alloc_end,
             allocations: FastMap::default(),
             unmapped:    Vec::new(),
             allocation_log: Vec::new(),
@@ -259,6 +311,9 @@ impl Mmu {
             shadows_changed: false,
             code:        Vec::new(),
             code_version: 0,
+            far:         FastMap::default(),
+            far_pieces:  Vec::new(),
+            far_changed: false,
         }
     }
 
@@ -273,17 +328,27 @@ impl Mmu {
 
     // Create a group of `count` lanes that all start as copies of this MMU
     pub fn fork_lanes(&self, count: usize) -> Vec<Self> {
-        let store = Arc::new(Storage::new(self.len(), count));
         let mut blocks: Vec<u32> = self.inherited.iter().chain(&self.dirty).copied().collect();
         blocks.sort_unstable();
         blocks.dedup();
+        let store = match Storage::try_new(self.store.size, self.store.far, count) {
+            Some(store) => store,
+            None if self.store.size == WINDOW_32 && self.alloc_end < WINDOW_32
+                && blocks.iter().all(|&b| (b as usize + 1) * DIRTY_BLOCK_SIZE <= self.alloc_end) =>
+            {
+                Storage::new(self.alloc_end, 0, count)
+            }
+            None => Storage::new(self.store.size, self.store.far, count),
+        };
+        let total = store.total();
+        let store = Arc::new(store);
         let blocks = Arc::new(blocks);
         (0..count).map(|lane| {
             let mut fork = Mmu {
                 store: store.clone(),
                 lane,
                 dirty: Vec::new(),
-                dirty_map: vec![0; Self::map_len(self.len())],
+                dirty_map: vec![0; Self::map_len(total)],
                 resets: 0,
                 inherited: blocks.clone(),
                 alloc_base: self.alloc_base,
@@ -300,6 +365,9 @@ impl Mmu {
                 uninit: self.uninit,
                 code: self.code.clone(),
                 code_version: self.code_version,
+                far: self.far.clone(),
+                far_pieces: self.far_pieces.clone(),
+                far_changed: false,
             };
             // Untouched blocks hold zeros on both sides
             for &block in blocks.iter() { fork.copy_block(self, block as usize, true); }
@@ -385,6 +453,11 @@ impl Mmu {
             self.code.clone_from(&other.code);
             self.code_version = other.code_version;
         }
+        if self.far_changed {
+            self.far.clone_from(&other.far);
+            self.far_pieces.clone_from(&other.far_pieces);
+            self.far_changed = false;
+        }
     }
 
     // First address where the contents or permissions of two address spaces
@@ -399,7 +472,7 @@ impl Mmu {
                 word(one.contents, one.lanes, at) != word(two.contents, two.lanes, at)
                     || (word(one.permissions, one.lanes, at) ^ word(two.permissions, two.lanes, at)) & keep != 0
             })
-        })
+        }).map(|at| self.try_guest_addr(at).or_else(|| other.try_guest_addr(at)).map_or(at, |a| a.0))
     }
 
     pub fn layout(&self) -> Layout {
@@ -412,7 +485,7 @@ impl Mmu {
     }
 
     fn permissions(&self) -> *mut u8 {
-        unsafe { self.contents().add(self.store.size * self.store.lanes) }
+        unsafe { self.contents().add(self.store.distance) }
     }
 
     // Distance of a guest byte from the start of its lane
@@ -426,7 +499,7 @@ impl Mmu {
 
     #[inline(always)]
     fn pieces(&self, range: Range<usize>) -> Pieces {
-        debug_assert!(range.end <= self.store.size);
+        debug_assert!(range.end <= self.store.total());
         Pieces { at: range.start, end: range.end, whole: self.store.lanes == 1 }
     }
 
@@ -554,10 +627,14 @@ impl Mmu {
         })
     }
 
-    // Remove whole pages from the address space
+    // Remove whole pages from the address space. Pages beyond `alloc_end`
+    // (far memory on 64-bit guests, or high fixed mappings on 32-bit guests)
+    // do not return to `reserve_pages`.
     pub fn unmap(&mut self, addr: VirtAddr, size: usize) -> Result<(), MmuError> {
         self.set_perms(addr, size, Perm(PermBit::Unknown as u8))?;
-        let (mut start, mut end) = (addr.0, addr.0 + size);
+        if addr.0 >= self.alloc_end { return Ok(()); }
+        let (mut start, mut end) = (addr.0, addr.0.saturating_add(size).min(self.alloc_end));
+        if start >= end { return Ok(()); }
         // Merge with neighbours, so that larger mappings fit again
         self.unmapped.retain(|&(base, len)| {
             let touches = base <= end && start <= base + len;
@@ -645,74 +722,197 @@ impl Mmu {
 
     // Whether this address lies in a freed allocation
     pub fn is_freed(&self, addr: VirtAddr) -> bool {
-        addr.0 < self.len() && self.perm(addr.0).0 & PermBit::Freed as u8 != 0
+        self.range(addr, 1, Perm(0)).is_ok_and(|r| self.perm(r.start).0 & PermBit::Freed as u8 != 0)
     }
 
     // Copy the contents of one allocation to another, together with the state of
     // every byte
     pub fn copy_allocation(&mut self, from: VirtAddr, to: VirtAddr, size: usize) -> Result<(), MmuError> {
-        let (source, target) = (self.range(from, size, Perm(0))?, self.range(to, size, Perm(0))?);
-        // Both addresses are multiples of 16, so whole words correspond
-        for piece in self.pieces(source.clone()) {
-            let into = piece.start - source.start + target.start..piece.end - source.start + target.start;
-            let bytes = self.bytes(piece.clone()).to_vec();
-            let perms: Vec<Perm> = piece.map(|at| self.perm(at)).collect();
-            self.bytes_mut(into.clone()).copy_from_slice(&bytes);
-            self.perms_mut(into).copy_from_slice(&perms);
-        }
-        self.mark(target);
-        if !self.shadows.is_empty() {
-            for word in 0..size.div_ceil(UNINIT_WORD) {
-                if let Some(&shadow) = self.shadows.get(&(from.0 / UNINIT_WORD + word)) {
-                    self.shadows.insert(to.0 / UNINIT_WORD + word, shadow);
-                    self.shadows_changed = true;
+        if size == 0 { return Ok(()); }
+        let (sources, targets) = (self.split_or_single(from, size, Perm(0))?, self.split_or_single(to, size, Perm(0))?);
+        let (mut si, mut ti, mut soff, mut toff, mut copied) = (0, 0, 0, 0, 0);
+        while copied < size {
+            let (s, t) = (&sources[si], &targets[ti]);
+            let chunk = (s.len() - soff).min(t.len() - toff);
+            let sr = s.start + soff..s.start + soff + chunk;
+            let tr = t.start + toff..t.start + toff + chunk;
+            // Both addresses are multiples of 16, so whole words correspond
+            for piece in self.pieces(sr.clone()) {
+                let into = piece.start - sr.start + tr.start..piece.end - sr.start + tr.start;
+                let bytes = self.bytes(piece.clone()).to_vec();
+                let perms: Vec<Perm> = piece.map(|at| self.perm(at)).collect();
+                self.bytes_mut(into.clone()).copy_from_slice(&bytes);
+                self.perms_mut(into).copy_from_slice(&perms);
+            }
+            self.mark(tr.clone());
+            if !self.shadows.is_empty() {
+                for word in 0..chunk.div_ceil(UNINIT_WORD) {
+                    if let Some(&shadow) = self.shadows.get(&(sr.start / UNINIT_WORD + word)) {
+                        self.shadows.insert(tr.start / UNINIT_WORD + word, shadow);
+                        self.shadows_changed = true;
+                    }
                 }
+            }
+            copied += chunk;
+            soff += chunk;
+            toff += chunk;
+            if soff == s.len() { si += 1; soff = 0; }
+            if toff == t.len() { ti += 1; toff = 0; }
+        }
+        Ok(())
+    }
+
+    // Translate a storage offset back to its guest address
+    fn try_guest_addr(&self, offset: usize) -> Option<VirtAddr> {
+        if offset < self.store.size { return Some(VirtAddr(offset)); }
+        let rel = offset - self.store.size;
+        let piece = *self.far_pieces.get(rel / FAR_PIECE)?;
+        Some(VirtAddr(piece * FAR_PIECE + rel % FAR_PIECE))
+    }
+
+    fn guest_addr(&self, offset: usize) -> VirtAddr {
+        self.try_guest_addr(offset).unwrap_or(VirtAddr(offset))
+    }
+
+    // Make far pieces behind the flat window available for a mapping. Missing
+    // pieces receive consecutive offsets so one mapping stays contiguous.
+    pub fn reach(&mut self, addr: VirtAddr, size: usize) -> Result<(), MmuError> {
+        if size == 0 { return Ok(()); }
+        let end = addr.0.checked_add(size).ok_or(MmuError::AddressOverflow(addr, size))?;
+        if end <= self.len() { return Ok(()); }
+        if end > MAX_FAR_ADDR {
+            return Err(MmuError::OutOfMemory(format!("Address {:#x} exceeds far memory limit", addr.0)));
+        }
+        let start = addr.0.max(self.len());
+        let (first, last) = (start / FAR_PIECE, (end - 1) / FAR_PIECE);
+        let missing = (first..=last).filter(|p| !self.far.contains_key(p)).count();
+        if (self.far_pieces.len() + missing) * FAR_PIECE > self.store.far {
+            return Err(MmuError::OutOfMemory(format!("Far memory exhausted for {size:#x} bytes at {:#x}", addr.0)));
+        }
+        for piece in first..=last {
+            if !self.far.contains_key(&piece) {
+                let offset = self.store.size + self.far_pieces.len() * FAR_PIECE;
+                self.far.insert(piece, offset);
+                self.far_pieces.push(piece);
+                self.far_changed = true;
             }
         }
         Ok(())
     }
 
-    // Byte range of an access, or the error for an access that leaves memory
-    fn range(&self, addr: VirtAddr, size: usize, expected: Perm) -> Result<std::ops::Range<usize>, MmuError> {
+    // Storage offset range of a contiguous access, or an error if the access
+    // leaves mapped memory or crosses a seam between non-consecutive pieces.
+    // Single-range callers (such as `read_undefined`, `write_undefined` and
+    // `try_store`) reject seams; bulk range methods split across them.
+    #[inline(always)]
+    fn range(&self, addr: VirtAddr, size: usize, expected: Perm) -> Result<Range<usize>, MmuError> {
         let end = addr.0.checked_add(size).ok_or(MmuError::AddressOverflow(addr, size))?;
-        if end > self.len() {
-            return Err(MmuError::InvalidPerms(expected, addr, size, Perm(PermBit::Unknown as u8)));
-        }
-        Ok(addr.0..end)
+        if end <= self.len() { return Ok(addr.0..end); }
+        self.far_range(addr, size, end, expected)
     }
 
-    // Byte range of an access whose bytes all carry every `expected` permission
+    #[cold]
+    fn far_range(&self, addr: VirtAddr, size: usize, end: usize, expected: Perm) -> Result<Range<usize>, MmuError> {
+        let missing = |at| Err(MmuError::InvalidPerms(expected, VirtAddr(at), size, Perm(PermBit::Unknown as u8)));
+        if size == 0 {
+            if let Some(&base) = self.far.get(&(addr.0 / FAR_PIECE)) {
+                let off = base + addr.0 % FAR_PIECE;
+                return Ok(off..off);
+            }
+            if addr.0 % FAR_PIECE == 0 && addr.0 > 0 {
+                if let Some(&prev) = self.far.get(&(addr.0 / FAR_PIECE - 1)) {
+                    let off = prev + FAR_PIECE;
+                    return Ok(off..off);
+                }
+            }
+            return missing(addr.0);
+        }
+        // An access crossing the end of the flat window is not contiguous in storage
+        if addr.0 < self.len() { return missing(self.len()); }
+        let (first, last) = (addr.0 / FAR_PIECE, (end - 1) / FAR_PIECE);
+        let Some(&base) = self.far.get(&first) else { return missing(addr.0); };
+        for piece in first + 1..=last {
+            if self.far.get(&piece) != Some(&(base + (piece - first) * FAR_PIECE)) {
+                return missing(piece * FAR_PIECE);
+            }
+        }
+        Ok(base + addr.0 % FAR_PIECE..base + (end - first * FAR_PIECE))
+    }
+
+    // Split a guest range at the window end and at seams between non-consecutive
+    // far pieces, merging adjacent pieces whose storage offsets follow each other.
+    #[cold]
+    fn split_range(&self, addr: VirtAddr, size: usize, expected: Perm) -> Result<Vec<Range<usize>>, MmuError> {
+        if size == 0 { return self.range(addr, 0, expected).map(|r| vec![r]); }
+        let end = addr.0.checked_add(size).ok_or(MmuError::AddressOverflow(addr, size))?;
+        let mut out: Vec<Range<usize>> = Vec::new();
+        let mut at = addr.0;
+        if at < self.len() {
+            let stop = end.min(self.len());
+            out.push(at..stop);
+            at = stop;
+        }
+        while at < end {
+            let piece = at / FAR_PIECE;
+            let next = end.min((piece + 1) * FAR_PIECE);
+            let Some(&base) = self.far.get(&piece) else {
+                return Err(MmuError::InvalidPerms(expected, VirtAddr(at), size, Perm(PermBit::Unknown as u8)));
+            };
+            let seg = base + at % FAR_PIECE..base + (next - piece * FAR_PIECE);
+            if out.last().is_some_and(|prev| prev.end == seg.start) {
+                out.last_mut().unwrap().end = seg.end;
+            } else {
+                out.push(seg);
+            }
+            at = next;
+        }
+        Ok(out)
+    }
+
+    fn split_or_single(&self, addr: VirtAddr, size: usize, expected: Perm) -> Result<Vec<Range<usize>>, MmuError> {
+        match self.range(addr, size, expected) {
+            Ok(range) => Ok(vec![range]),
+            Err(_) => self.split_range(addr, size, expected),
+        }
+    }
+
+    // Verify that every byte in a storage range carries all `expected` bits
     #[inline(always)]
-    fn checked_range(&self, addr: VirtAddr, size: usize, expected: Perm) -> Result<std::ops::Range<usize>, MmuError> {
-        let range = self.range(addr, size, expected)?;
+    fn check_storage(&self, range: &Range<usize>, size: usize, expected: Perm) -> Result<(), MmuError> {
         let common = self.pieces(range.clone()).flat_map(|piece| self.perms(piece)).fold(0xFF, |acc, p| acc & p.0);
         if common & expected.0 != expected.0 {
             // The common case needs no position, so find the byte only now
             let at = range.clone().find(|&at| self.perm(at).0 & expected.0 != expected.0).unwrap();
-            return Err(MmuError::InvalidPerms(expected, VirtAddr(at), size, self.perm(at)));
+            return Err(MmuError::InvalidPerms(expected, self.guest_addr(at), size, self.perm(at)));
         }
-        Ok(range)
+        Ok(())
     }
 
     // Set permissions for a region of memory
     pub fn set_perms(&mut self, addr: VirtAddr, size: usize, perm: Perm) -> Result<(), MmuError> {
-        let range = self.range(addr, size, perm)?;
-        self.update_perms(range.clone(), |p| *p = perm);
-        self.note_perms(&range, perm);
-
-        // A reset must restore the permissions as well as the contents
-        self.mark(range);
+        if let Ok(range) = self.range(addr, size, perm) {
+            self.update_perms(range.clone(), |p| *p = perm);
+            self.note_perms(&range, perm);
+            // A reset must restore the permissions as well as the contents
+            self.mark(range);
+            return Ok(());
+        }
+        for range in self.split_range(addr, size, perm)? {
+            self.update_perms(range.clone(), |p| *p = perm);
+            self.note_perms(&range, perm);
+            self.mark(range);
+        }
         Ok(())
     }
 
-    // Make memory uninitialized again, from `end` down to `start` or to the
-    // first byte that the guest cannot write
-    pub fn forget(&mut self, start: usize, end: usize) {
-        if self.uninit == UninitMode::Off || end > self.len() || start >= end {
-            return;
-        }
+    // Make memory uninitialized again across one storage range, from `range.end`
+    // down to `range.start` or to the first non-writable byte. Returns true if a
+    // non-writable byte stopped the scan early.
+    fn forget_storage(&mut self, range: Range<usize>) -> bool {
         let write = PermBit::Write as u8;
+        let (start, end) = (range.start, range.end);
         let mut at = end;
+        let mut stopped = false;
         while at > start {
             let piece = match self.store.lanes {
                 1 => start..at,
@@ -725,59 +925,125 @@ impl Mmu {
                 p.0 = (p.0 | PermBit::ReadAfterWrite as u8) & !(PermBit::Read as u8 | PermBit::Shadowed as u8);
             }
             at = first + skip;
-            if skip != 0 { break; }
+            if skip != 0 {
+                stopped = true;
+                break;
+            }
         }
         self.mark(at..end);
+        stopped
+    }
+
+    // Make memory uninitialized again, from `end` down to `start` or to the
+    // first byte that the guest cannot write
+    pub fn forget(&mut self, start: usize, end: usize) {
+        if self.uninit == UninitMode::Off || start >= end {
+            return;
+        }
+        if end <= self.len() {
+            self.forget_storage(start..end);
+            return;
+        }
+        let Ok(ranges) = self.split_or_single(VirtAddr(start), end - start, Perm(0)) else { return };
+        for range in ranges.into_iter().rev() {
+            if self.forget_storage(range) { break; }
+        }
     }
 
     // Change permissions the way mprotect does. Bytes that no write has touched
     // stay uninitialized instead of becoming readable.
     pub fn protect(&mut self, addr: VirtAddr, size: usize, perm: Perm) -> Result<(), MmuError> {
-        let range = self.range(addr, size, perm)?;
         let raw = PermBit::ReadAfterWrite as u8;
         let read = PermBit::Read as u8;
-        self.update_perms(range.clone(), |p| {
-            *p = match p.0 & (raw | read) == raw && perm.0 & read != 0 {
-                true => Perm((perm.0 & !read) | raw),
-                false => perm,
-            }
-        });
-        self.note_perms(&range, perm);
-        self.mark(range);
+        let apply = |mmu: &mut Self, range: Range<usize>| {
+            mmu.update_perms(range.clone(), |p| {
+                *p = match p.0 & (raw | read) == raw && perm.0 & read != 0 {
+                    true => Perm((perm.0 & !read) | raw),
+                    false => perm,
+                }
+            });
+            mmu.note_perms(&range, perm);
+            mmu.mark(range);
+        };
+        if let Ok(range) = self.range(addr, size, perm) {
+            apply(self, range);
+            return Ok(());
+        }
+        for range in self.split_range(addr, size, perm)? {
+            apply(self, range);
+        }
         Ok(())
     }
 
     // Replace a region with `data` followed by zeros, ignoring the current
     // permissions. The loader and mmap use this.
     pub fn map(&mut self, addr: VirtAddr, size: usize, data: &[u8], perm: Perm) -> Result<(), MmuError> {
-        let range = self.range(addr, size, perm)?;
         let data = &data[..data.len().min(size)];
-        let filled = addr.0 + data.len();
-        self.copy_in(addr.0..filled, data);
-        for piece in self.pieces(filled..range.end) { self.bytes_mut(piece).fill(0); }
+        if let Ok(range) = self.range(addr, size, perm) {
+            let filled = range.start + data.len();
+            self.copy_in(range.start..filled, data);
+            for piece in self.pieces(filled..range.end) { self.bytes_mut(piece).fill(0); }
+            if perm.0 & PermBit::Execute as u8 != 0 { self.code_version = mix(self.code_version, hash_bytes(data)); }
+            self.update_perms(range.clone(), |p| *p = perm);
+            self.note_perms(&range, perm);
+            self.mark(range);
+            return Ok(());
+        }
+        let ranges = self.split_range(addr, size, perm)?;
+        let mut pos = 0;
+        for range in ranges {
+            let len = range.len();
+            let take = data.len().saturating_sub(pos).min(len);
+            if take > 0 { self.copy_in(range.start..range.start + take, &data[pos..pos + take]); }
+            for piece in self.pieces(range.start + take..range.end) { self.bytes_mut(piece).fill(0); }
+            self.update_perms(range.clone(), |p| *p = perm);
+            self.note_perms(&range, perm);
+            self.mark(range);
+            pos += len;
+        }
         if perm.0 & PermBit::Execute as u8 != 0 { self.code_version = mix(self.code_version, hash_bytes(data)); }
-        self.set_perms(addr, size, perm)
+        Ok(())
     }
 
     // Overwrite bytes whatever their permissions, which stay the same
     pub fn patch(&mut self, addr: VirtAddr, data: &[u8]) -> Result<(), MmuError> {
-        let range = self.range(addr, data.len(), Perm(PermBit::Write as u8))?;
-        self.copy_in(range.clone(), data);
-        self.note_code(&range, hash_bytes(data));
-        self.mark(range);
+        if let Ok(range) = self.range(addr, data.len(), Perm(PermBit::Write as u8)) {
+            self.copy_in(range.clone(), data);
+            self.note_code(&range, hash_bytes(data));
+            self.mark(range);
+            return Ok(());
+        }
+        let ranges = self.split_range(addr, data.len(), Perm(PermBit::Write as u8))?;
+        let mut pos = 0;
+        for range in ranges {
+            let part = &data[pos..pos + range.len()];
+            self.copy_in(range.clone(), part);
+            self.note_code(&range, hash_bytes(part));
+            self.mark(range);
+            pos += part.len();
+        }
         Ok(())
     }
 
     // Check that every byte has the expected permissions
     pub fn check(&self, addr: VirtAddr, size: usize, expected: Perm) -> Result<(), MmuError> {
-        self.checked_range(addr, size, expected).map(|_| ())
+        if let Ok(range) = self.range(addr, size, expected) {
+            return self.check_storage(&range, size, expected);
+        }
+        for range in self.split_range(addr, size, expected)? {
+            self.check_storage(&range, size, expected)?;
+        }
+        Ok(())
     }
 
     // Copy memory after checking that every byte has the expected permissions
     pub fn read_vec(&self, addr: VirtAddr, size: usize, expected: Perm) -> Result<Vec<u8>, MmuError> {
-        let range = self.checked_range(addr, size, expected)?;
+        // The guest chooses the size, so check it before the host allocates
+        if size > self.store.total() {
+            return Err(MmuError::InvalidPerms(expected, addr, size, Perm(PermBit::Unknown as u8)));
+        }
         let mut out = vec![0; size];
-        self.copy_out(range, &mut out);
+        self.read_with_perms(addr, &mut out, expected)?;
         Ok(out)
     }
 
@@ -802,7 +1068,16 @@ impl Mmu {
         if buf.is_empty() {
             return Ok(());
         }
-        let range = self.checked_range(addr, buf.len(), Perm(PermBit::Write as u8))?;
+        if let Ok(range) = self.range(addr, buf.len(), Perm(PermBit::Write as u8)) {
+            self.check_storage(&range, buf.len(), Perm(PermBit::Write as u8))?;
+            self.write_storage(range, buf, granule);
+            return Ok(());
+        }
+        self.write_bytes_split(addr, buf, granule)
+    }
+
+    #[inline(always)]
+    fn write_storage(&mut self, range: Range<usize>, buf: &[u8], granule: usize) {
         self.copy_in(range.clone(), buf);
         self.mark(range.clone());
 
@@ -812,15 +1087,28 @@ impl Mmu {
             let around = range.start & !(granule - 1)..range.end.next_multiple_of(granule);
             self.initialize(range, around);
         }
+    }
+
+    #[cold]
+    fn write_bytes_split(&mut self, addr: VirtAddr, buf: &[u8], granule: usize) -> Result<(), MmuError> {
+        let ranges = self.split_range(addr, buf.len(), Perm(PermBit::Write as u8))?;
+        for range in &ranges {
+            self.check_storage(range, buf.len(), Perm(PermBit::Write as u8))?;
+        }
+        let mut pos = 0;
+        for range in ranges {
+            let part = &buf[pos..pos + range.len()];
+            self.write_storage(range, part, granule);
+            pos += part.len();
+        }
         Ok(())
     }
 
     // Make the uninitialized bytes of the word at `addr` readable without
     // writing them. This lets the guest continue after an uninitialized read.
     pub fn accept_uninit(&mut self, addr: VirtAddr) {
-        let start = addr.0 & !(UNINIT_WORD - 1);
-        if start < self.len() {
-            let word = start..start + UNINIT_WORD;
+        let start = VirtAddr(addr.0 & !(UNINIT_WORD - 1));
+        if let Ok(word) = self.range(start, UNINIT_WORD, Perm(0)) {
             self.initialize(word.clone(), word.clone());
             self.mark(word);
         }
@@ -880,29 +1168,31 @@ impl Mmu {
         let mut origin = None;
         let readable = PermBit::Read as u8 | PermBit::ReadAfterWrite as u8;
         let start = (addr.0 + 1).saturating_sub(wide);
-        let inside = |at: usize| self.perm(at).0 & readable != 0;
+        let inside = |guest: usize| self.range(VirtAddr(guest), 1, Perm(0)).is_ok_and(|r| self.perm(r.start).0 & readable != 0);
         let tolerant = wide == PARTIAL as usize || wide > 0 && (inside(start) || start % 16 == 0 && (start.saturating_sub(48)..start).any(inside));
+        let base_word = range.start / UNINIT_WORD;
         for (i, at) in range.enumerate() {
+            let guest = addr.0 + i;
             let perm = self.perm(at);
             let has = |bit: PermBit| perm.0 & bit as u8 != 0;
             let (state, from) = if has(PermBit::Read) {
-                (0, at)
+                (0, guest)
             } else if has(PermBit::ReadAfterWrite) && self.uninit.tracks_copies() {
                 match self.shadows.get(&(at / UNINIT_WORD)) {
                     Some(shadow) if has(PermBit::Shadowed) => (shadow.bits[at % UNINIT_WORD], shadow.origin),
-                    _ => (0xFF, at),
+                    _ => (0xFF, guest),
                 }
-            } else if has(PermBit::Tail) && i > 0 && at / UNINIT_WORD == addr.0 / UNINIT_WORD {
+            } else if has(PermBit::Tail) && i > 0 && at / UNINIT_WORD == base_word {
                 // The access began inside the allocation and stays in its last
                 // word. A store into that word defines all of it in word mode.
                 let written = self.uninit == UninitMode::Word && self.perm(at & !(UNINIT_WORD - 1)).0 & PermBit::Read as u8 != 0;
-                (if self.uninit.tracks_copies() && !written { 0xFF } else { 0 }, at)
+                (if self.uninit.tracks_copies() && !written { 0xFF } else { 0 }, guest)
             } else if wide == PARTIAL as usize
                 || tolerant && !has(PermBit::Freed) && !has(PermBit::ReadAfterWrite) && !has(PermBit::Write)
             {
-                (if self.uninit.tracks_copies() { 0xFF } else { 0 }, at)
+                (if self.uninit.tracks_copies() { 0xFF } else { 0 }, guest)
             } else {
-                return Err(MmuError::InvalidPerms(Perm(PermBit::Read as u8), VirtAddr(at), size, perm));
+                return Err(MmuError::InvalidPerms(Perm(PermBit::Read as u8), VirtAddr(guest), size, perm));
             };
             bits[i] = state;
             if state != 0 { origin.get_or_insert(from); }
@@ -913,12 +1203,13 @@ impl Mmu {
     // Store up to 16 bytes, some of whose bits are undefined
     #[cold]
     pub fn write_undefined(&mut self, addr: VirtAddr, buf: &[u8], undefined: Undefined) -> Result<(), MmuError> {
+        let range = self.range(addr, buf.len(), Perm(PermBit::Write as u8))?;
         self.write_bytes(addr, buf, 1)?;
         if !self.uninit.tracks_copies() { return Ok(()); }
         let (read, raw, shadowed) = (PermBit::Read as u8, PermBit::ReadAfterWrite as u8, PermBit::Shadowed as u8);
         for (i, state) in undefined.bits.to_le_bytes().into_iter().take(buf.len()).enumerate() {
             if state == 0 { continue; }
-            let at = addr.0 + i;
+            let at = range.start + i;
             let key = at / UNINIT_WORD;
             let room = self.shadows.len() < MAX_SHADOWS || self.shadows.contains_key(&key);
             let perm = &mut self.perms_mut(at..at + 1)[0];
@@ -938,8 +1229,10 @@ impl Mmu {
 
     // Whether `try_store` will succeed for this access without changing memory
     pub fn can_store(&self, addr: u64, size: usize) -> bool {
-        let Ok(range) = self.checked_range(VirtAddr(addr as usize), size, Perm(PermBit::Write as u8)) else { return false };
-        !self.pieces(range).flat_map(|piece| self.perms(piece)).any(|p| p.0 & PermBit::Execute as u8 != 0)
+        let write = Perm(PermBit::Write as u8);
+        let Ok(range) = self.range(VirtAddr(addr as usize), size, write) else { return false };
+        self.check_storage(&range, size, write).is_ok()
+            && !self.pieces(range).flat_map(|piece| self.perms(piece)).any(|p| p.0 & PermBit::Execute as u8 != 0)
     }
 
     // Store on behalf of generated code. Returns false if the interpreter should
@@ -963,8 +1256,26 @@ impl Mmu {
     // Read from `addr` into `buf` with expected permissions
     #[inline(always)]
     pub fn read_with_perms(&self, addr: VirtAddr, buf: &mut [u8], expected_perm: Perm) -> Result<(), MmuError> {
-        let range = self.checked_range(addr, buf.len(), expected_perm)?;
-        self.copy_out(range, buf);
+        if let Ok(range) = self.range(addr, buf.len(), expected_perm) {
+            self.check_storage(&range, buf.len(), expected_perm)?;
+            self.copy_out(range, buf);
+            return Ok(());
+        }
+        self.read_with_perms_split(addr, buf, expected_perm)
+    }
+
+    #[cold]
+    fn read_with_perms_split(&self, addr: VirtAddr, buf: &mut [u8], expected_perm: Perm) -> Result<(), MmuError> {
+        let ranges = self.split_range(addr, buf.len(), expected_perm)?;
+        for range in &ranges {
+            self.check_storage(range, buf.len(), expected_perm)?;
+        }
+        let mut pos = 0;
+        for range in ranges {
+            let len = range.len();
+            self.copy_out(range, &mut buf[pos..pos + len]);
+            pos += len;
+        }
         Ok(())
     }
 
@@ -1193,5 +1504,136 @@ mod tests {
         assert_eq!(fork.dirty.len(), 1);
         fork.reset(&base);
         assert!(state(&fork) == state(&base));
+    }
+
+    #[test]
+    fn far_memory_map_read_write_protect_unmap_and_errors() {
+        let rw = Perm(PermBit::Read as u8 | PermBit::Write as u8);
+        let ro = Perm(PermBit::Read as u8);
+        let rx = Perm(PermBit::Read as u8 | PermBit::Execute as u8);
+        let mut mmu = Mmu::new(SIZE, UninitMode::Strict);
+        let far_a = VirtAddr(0x1_2000_0000);
+        let far_b = VirtAddr(0x7f00_0000_0000);
+
+        // Unreached far memory faults with the guest address
+        match mmu.read::<u8>(far_a) {
+            Err(MmuError::InvalidPerms(_, at, _, _)) => assert_eq!(at, far_a),
+            other => panic!("unexpected result: {other:?}"),
+        }
+        // A length from the guest fails before the host allocates that much
+        assert!(mmu.read_vec(VirtAddr(0x1000), usize::MAX / 2, ro).is_err());
+        // Addresses at or above 2^47 fail reach
+        assert!(matches!(mmu.reach(VirtAddr(MAX_FAR_ADDR), PAGE_SIZE), Err(MmuError::OutOfMemory(_))));
+
+        mmu.reach(far_a, 2 * PAGE_SIZE).unwrap();
+        mmu.map(far_a, 2 * PAGE_SIZE, &[1, 2, 3, 4], rw).unwrap();
+        assert_eq!(mmu.read::<u32>(far_a).unwrap(), 0x0403_0201);
+        assert_eq!(mmu.read::<u64>(VirtAddr(far_a.0 + 8)).unwrap(), 0);
+        mmu.write(VirtAddr(far_a.0 + 16), 0x1122_3344_5566_7788u64).unwrap();
+        assert_eq!(mmu.read::<u64>(VirtAddr(far_a.0 + 16)).unwrap(), 0x1122_3344_5566_7788);
+
+        // Protect to read-only and verify write fault reports the exact guest address
+        mmu.protect(far_a, PAGE_SIZE, ro).unwrap();
+        match mmu.write(VirtAddr(far_a.0 + 20), 9u8) {
+            Err(MmuError::InvalidPerms(_, at, _, _)) => assert_eq!(at, VirtAddr(far_a.0 + 20)),
+            other => panic!("unexpected result: {other:?}"),
+        }
+
+        // Code version changes when mapping, patching and modifying executable far memory
+        mmu.reach(far_b, PAGE_SIZE).unwrap();
+        let v0 = mmu.code_version;
+        mmu.map(far_b, PAGE_SIZE, &[0x13, 0x00, 0x00, 0x00], rx).unwrap();
+        let v1 = mmu.code_version;
+        assert_ne!(v1, v0);
+        mmu.patch(far_b, &[0x67, 0x80, 0x00, 0x00]).unwrap();
+        let v2 = mmu.code_version;
+        assert_ne!(v2, v1);
+
+        // Unmapping far memory must not hand it to reserve_pages
+        mmu.alloc_base = VirtAddr(mmu.alloc_end);
+        mmu.unmap(far_a, 2 * PAGE_SIZE).unwrap();
+        assert!(mmu.read::<u8>(far_a).is_err());
+        assert!(mmu.reserve_pages(PAGE_SIZE).is_err());
+    }
+
+    #[test]
+    fn far_memory_fork_reset_and_four_lanes() {
+        let rw = Perm(PermBit::Read as u8 | PermBit::Write as u8);
+        let mut base = Mmu::new(SIZE, UninitMode::Word);
+        let shared = VirtAddr(0x1_2000_0000);
+        base.reach(shared, PAGE_SIZE).unwrap();
+        base.map(shared, PAGE_SIZE, &[0xAA, 0xBB, 0xCC, 0xDD], rw).unwrap();
+
+        let mut group = base.fork_lanes(4);
+        let added = VirtAddr(0x2_0000_0000);
+        let another = VirtAddr(0x3_0000_0000);
+        for (i, lane) in group.iter_mut().enumerate() {
+            assert_eq!(lane.read::<u32>(shared).unwrap(), 0xDDCC_BBAA);
+            lane.write(shared, 0x1000u32 + i as u32).unwrap();
+            lane.reach(added, PAGE_SIZE).unwrap();
+            lane.map(added, PAGE_SIZE, &[i as u8 + 1; 16], rw).unwrap();
+        }
+        // Lanes remain isolated from one another
+        for (i, lane) in group.iter().enumerate() {
+            assert_eq!(lane.read::<u32>(shared).unwrap(), 0x1000 + i as u32);
+            assert_eq!(lane.read::<u8>(added).unwrap(), i as u8 + 1);
+        }
+        assert_eq!(group[0].first_difference(&group[1]), Some(shared.0));
+
+        // Reset restores pre-existing far memory and drops case-added far pieces
+        for lane in &mut group {
+            lane.reset(&base);
+            assert_eq!(lane.read::<u32>(shared).unwrap(), 0xDDCC_BBAA);
+            assert!(lane.read::<u8>(added).is_err());
+            // Mapping the same or a new far address sees fresh zeroed memory
+            lane.reach(another, PAGE_SIZE).unwrap();
+            lane.set_perms(another, PAGE_SIZE, rw).unwrap();
+            assert_eq!(lane.read::<u64>(another).unwrap(), 0);
+            lane.write(another, 0x5555_6666_7777_8888u64).unwrap();
+            lane.reset(&base);
+            lane.reach(added, PAGE_SIZE).unwrap();
+            lane.set_perms(added, PAGE_SIZE, rw).unwrap();
+            assert_eq!(lane.read::<u64>(added).unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn far_memory_seams_between_non_consecutive_pieces() {
+        let rw = Perm(PermBit::Read as u8 | PermBit::Write as u8);
+        let ro = Perm(PermBit::Read as u8);
+        let mut mmu = Mmu::new(SIZE, UninitMode::Word);
+        let piece1 = VirtAddr(0x1_2010_0000);
+        let piece0 = VirtAddr(0x1_2000_0000);
+        // Reach piece 1 before piece 0 so their storage offsets are reversed
+        mmu.reach(piece1, FAR_PIECE).unwrap();
+        mmu.reach(piece0, FAR_PIECE).unwrap();
+
+        let seam = VirtAddr(piece1.0 - 16);
+        // Contiguous `range` rejects a seam, while bulk methods split across it
+        assert!(mmu.range(seam, 32, rw).is_err());
+        let data: Vec<u8> = (0..32u8).collect();
+        mmu.map(seam, 32, &data, rw).unwrap();
+        assert_eq!(mmu.read_vec(seam, 32, ro).unwrap(), data);
+
+        // Write and copy across the seam
+        let updated: Vec<u8> = (100..132u8).collect();
+        mmu.write_from(seam, &updated).unwrap();
+        assert_eq!(mmu.read_vec(seam, 32, ro).unwrap(), updated);
+
+        let dest = mmu.alloc(32).unwrap();
+        mmu.copy_allocation(seam, dest, 32).unwrap();
+        assert_eq!(mmu.read_vec(dest, 32, ro).unwrap(), updated);
+
+        // Protect across the seam and verify error address on the second piece
+        mmu.protect(seam, 32, ro).unwrap();
+        match mmu.write_from(seam, &data) {
+            Err(MmuError::InvalidPerms(_, at, _, _)) => assert_eq!(at, seam),
+            other => panic!("unexpected result: {other:?}"),
+        }
+        mmu.set_perms(seam, 16, rw).unwrap();
+        match mmu.write_from(seam, &data) {
+            Err(MmuError::InvalidPerms(_, at, _, _)) => assert_eq!(at, piece1),
+            other => panic!("unexpected result: {other:?}"),
+        }
     }
 }

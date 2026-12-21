@@ -99,6 +99,10 @@ An access takes the first of these paths that fits:
 
 If an access fails in any lane, the block restores the state before the instruction and leaves. Scalar code then runs each lane, so the lane at fault reports the same error as a single run.
 
+**Window.** The bounds check compares an address with the end of the flat window. Behind a failed check, a table finds memory that a 64-bit guest mapped at a high address, so no ordinary access pays for that table. A software TLB would cost every access: in a test of the scalar loop, flat memory ran at 18.6 billion instructions per second, a TLB that always hits at 12.7, and a walk of five levels at 9.4. A guest of 32 bits owns a window of 4 GiB per lane and needs no bounds check.
+
+A group reserves its memory without using it: four lanes of a 32-bit guest take 32 GiB of host addresses, half of them for permissions. The host commits only the pages that a guest touches.
+
 **Reset.** Each lane keeps its own list of dirty blocks, and the group restores one lane after the other. The group starts its cases together and resets once all of them finish.
 
 ## Vector code

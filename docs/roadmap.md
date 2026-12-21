@@ -1,6 +1,6 @@
 # Roadmap
 
-**Status:** Step 4 works and misses its speed target. Step 5 stands finished in a worktree and waits for its commit on this branch. Next action: commit step 5 with its figures, then the measurements of step 6, then one profile of the whole system and work on whatever costs the most.
+**Status:** Steps 1 to 5 have commits on branch `vectorized`. Next action: record the measurements of step 6, then take one profile of the whole system and work on whatever costs the most.
 
 NightCrawler runs programs for RISC-V, ARM, x86 and MIPS, each with 32 and 64 bits, on an interpreter and a scalar JIT. The work ahead makes it faster. Six steps lead there, in this order, and each one ends with numbers that a command can check.
 
@@ -154,6 +154,26 @@ The first groups ran scalar code only. Vector code then took over 50% of the par
 - Flat memory stays the fast path, and a page table only serves addresses behind a failed bounds check. A software TLB costs too much: flat accesses ran at 18.6 billion instructions per second, a TLB that always hits at 12.7, and a walk of five levels at 9.4.
 - Guests of 32 bits get 4 GiB of reserved addresses per lane, which removes the bounds check.
 - One permission check serves every access that it dominates.
+
+**Outcome.** All three parts work, and all tests pass, including `--engine verify` and `--engine verify-vector`.
+
+- **Far addresses.** A guest of 64 bits may now map memory at any address below 2^47, up to 256 MiB outside its flat window. Programs with a high link address no longer enlarge the window. An access that fails the bounds check looks its address up in a table of 1 MiB pieces, and no other access pays for that.
+- **Windows of 4 GiB.** Guests with registers of 32 bits get the whole range of their addresses, so translated code checks no bounds. `--mem` still limits what the allocator hands out. MIPS programs for n32 use 64-bit registers and keep the ordinary window.
+- **Shared checks.** An access that lies inside an earlier access of the same block, with the same base register, runs without a check of its own. This removes 2.3% of the checks in the JSON parser's code and 2.2% in Lua's. The compiler already merges most accesses that would qualify, so the idea gains almost nothing here. Vector code still checks each access.
+
+| Session | Step 4 | Step 5 | Change |
+| --- | --- | --- | --- |
+| JSON parser, RISC-V, scalar JIT | 41,410 | 40,770 | -2% |
+| JSON parser, RISC-V, vector groups | 32,550 | 32,280 | -1% |
+| Lua, RISC-V, scalar JIT | 4,980 | 4,900 | -2% |
+| Lua, 32-bit ARM, scalar JIT | 4,730 | 4,960 | +5% |
+| Lua, i386, scalar JIT | 2,870 | 3,020 | +5% |
+| Lua, MIPS o32, scalar JIT | 5,460 | 5,690 | +4% |
+| Lua, 32-bit ARM, vector groups | 3,240 | 3,490 | +8% |
+
+The figures count cases per second and give the median of five to seven sessions in alternation. The losses on 64-bit guests lie within the spread of the sessions, which reaches 7%.
+
+The first version of the window made 32-bit guests up to 40% slower. Its permissions began exactly 4 GiB behind the contents, so the addresses of a word and of its permissions agreed in their low 32 bits, and the processor confused the two lines in its first cache. One more page between the arrays cured that. The distance no longer depends on the size of the program, which used to change the speed by accident.
 
 ## 6. Later
 

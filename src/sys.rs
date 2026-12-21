@@ -14,7 +14,7 @@ use crate::arch::{Arch, MipsAbi};
 use crate::emu::{EmuExit, Emulator};
 use crate::files::*;
 use crate::heap::heap_symbols;
-use crate::mmu::{page_align, MmuError, Perm, PermBit, VirtAddr, PAGE_SIZE};
+use crate::mmu::{page_align, MmuError, Perm, PermBit, VirtAddr, MAX_FAR_ADDR, PAGE_SIZE};
 use crate::state::{NEXT_PC, TLS, TLS2};
 use crate::syscalls::{self, Call};
 use crate::threads::{Action, Wait, EPOCH, NANOSECOND, PID};
@@ -631,7 +631,7 @@ fn dispatch(emu: &mut Emulator) -> SysResult {
         Call::Gettid => (emu.process.thread().tid as i64).into(),
         Call::Sysinfo => {
             let word = arch.word();
-            let total = emu.memory.len() as u64;
+            let total = emu.memory.alloc_end as u64;
             let mut info = vec![(word, 0); 14];
             info[0].1 = emu.now() / NANOSECOND; // uptime
             info[4].1 = total; // totalram
@@ -842,7 +842,7 @@ fn read(emu: &mut Emulator, fd: i32, buf: u64, count: u64, position: Option<usiz
         FileType::Null => return Ok(0.into()),
         FileType::Zero | FileType::Random => {
             let bytes = match file.r#type {
-                FileType::Zero => vec![0; count.min(emu.memory.len() as u64) as usize],
+                FileType::Zero => vec![0; count.min(emu.memory.alloc_end as u64) as usize],
                 _ => random_bytes(emu, count),
             };
             emu.memory.write_from(buf, &bytes)?;
@@ -1256,8 +1256,9 @@ fn mmap(emu: &mut Emulator, addr: usize, len: usize, prot: u64, flags: u64, fd: 
     const PROT_EXEC: u64 = 4;
 
     if len == 0 || offset % PAGE_SIZE != 0 { return Ok((-EINVAL).into()); }
-    if len > emu.memory.len() { return Ok((-ENOMEM).into()); }
+    if len > emu.memory.alloc_end { return Ok((-ENOMEM).into()); }
     let size = page_align(len);
+    if size > emu.memory.alloc_end { return Ok((-ENOMEM).into()); }
     let file = if flags & MAP_ANONYMOUS != 0 {
         None
     } else {
@@ -1274,10 +1275,18 @@ fn mmap(emu: &mut Emulator, addr: usize, len: usize, prot: u64, flags: u64, fd: 
 
     let fixed = flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0;
     let base = if fixed {
-        if addr % PAGE_SIZE != 0 || addr == 0 || addr.checked_add(size).map_or(true, |end| end > emu.memory.len()) {
+        if addr % PAGE_SIZE != 0 || addr == 0 {
             return Ok((-EINVAL).into());
         }
-        VirtAddr(addr)
+        let max_addr = if emu.arch.word() == 8 { MAX_FAR_ADDR } else { 1usize << 32 };
+        if addr.checked_add(size).is_none_or(|end| end > max_addr) {
+            return Ok((-ENOMEM).into());
+        }
+        match emu.memory.reach(VirtAddr(addr), size) {
+            Ok(()) => VirtAddr(addr),
+            Err(MmuError::OutOfMemory(_) | MmuError::AddressOverflow(..)) => return Ok((-ENOMEM).into()),
+            Err(e) => return Err(e.into()),
+        }
     } else {
         match emu.memory.reserve_pages(size) {
             Ok(base) => base,

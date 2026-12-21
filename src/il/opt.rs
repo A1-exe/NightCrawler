@@ -10,6 +10,21 @@ use crate::state::{FP, SLOTS};
 
 pub const NEVER: u32 = u32::MAX;
 
+// Flags marking accesses that prove a later unchecked access in the same block
+pub const PROVES_READ: u8 = 1;
+pub const PROVES_WRITE: u8 = 2;
+
+#[derive(Clone, Copy)]
+struct Proof {
+    base: Val,
+    offset: u64,
+    size: u8,
+    bits: u8,
+    read: bool,
+    write: bool,
+    op: u32,
+}
+
 // What to generate for an operation
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Plan {
@@ -39,22 +54,72 @@ pub struct Analysis {
     expiries: Vec<(u32, u8)>,
     // Whether the floating-point or packed unit wants a result
     pub for_vectors: Vec<bool>,
+    // Upper bound on the number of low bits that may be set in each value
+    pub widths: Vec<u8>,
+    // Whether each Load or Store needs a bounds and permission check
+    pub checked: Vec<bool>,
+    // Flags (PROVES_READ / PROVES_WRITE) for accesses that dominate unchecked ones
+    pub proves: Vec<u8>,
     // Scratch buffers reused across blocks
     exits: Vec<u32>,
     held: Vec<(u32, Val)>,
     users: Vec<u32>,
     user: Vec<u32>,
     for_numbers: Vec<bool>,
+    proofs: Vec<Proof>,
+}
+
+// Decompose an address into `(base, constant offset, sum width)` by looking
+// through constant `Add`/`Sub` operations that cannot wrap differently from
+// the guest's pointer arithmetic.
+fn address_key(ops: &[Op], widths: &[u8], mut val: Val, word: u8) -> (Val, u64, u8) {
+    let mut offset = 0u64;
+    if word == 64 {
+        loop {
+            let op = &ops[val as usize];
+            match op.code {
+                Code::Const => return (NO_OPERAND, offset.wrapping_add(op.imm), 64),
+                Code::Add if op.w == 64 && ops[op.b as usize].code == Code::Const => {
+                    offset = offset.wrapping_add(ops[op.b as usize].imm);
+                    val = op.a;
+                }
+                Code::Sub if op.w == 64 && ops[op.b as usize].code == Code::Const => {
+                    offset = offset.wrapping_sub(ops[op.b as usize].imm);
+                    val = op.a;
+                }
+                _ => return (val, offset, 64),
+            }
+        }
+    }
+    loop {
+        let op = &ops[val as usize];
+        match op.code {
+            Code::Const => return (NO_OPERAND, (offset as u32).wrapping_add(op.imm as u32) as u64, 32),
+            // Unwrap 32-bit sums only when the base already fits in 32 bits, so
+            // `base` and `Add(32, base, c)` agree modulo 2^32.
+            Code::Add if op.w == 32 && ops[op.b as usize].code == Code::Const && widths[op.a as usize] <= 32 => {
+                offset = (offset as u32).wrapping_add(ops[op.b as usize].imm as u32) as u64;
+                val = op.a;
+            }
+            Code::Sub if op.w == 32 && ops[op.b as usize].code == Code::Const && widths[op.a as usize] <= 32 => {
+                offset = (offset as u32).wrapping_sub(ops[op.b as usize].imm as u32) as u64;
+                val = op.a;
+            }
+            _ => return (val, offset, if widths[val as usize] <= 32 { 32 } else { 64 }),
+        }
+    }
 }
 
 impl Analysis {
     pub fn new(ops: &[Op]) -> Self {
         let mut info = Self::default();
-        info.analyze(ops);
+        info.analyze(ops, 64, true);
         info
     }
 
-    pub fn analyze(&mut self, ops: &[Op]) {
+    // `word` is the width of the guest's registers. With `share`, a check may
+    // serve later accesses; vector code checks each one, so it passes false.
+    pub fn analyze(&mut self, ops: &[Op], word: u8, share: bool) {
         let count = ops.len();
         self.plan.clear();
         self.plan.resize(count, Plan::Emit);
@@ -62,13 +127,89 @@ impl Analysis {
         self.waits.resize(count, false);
         self.expiries.clear();
 
+        // Compute value bit-widths in one forward pass
+        self.widths.clear();
+        self.widths.reserve(count);
+        for op in ops {
+            let w = match op.code {
+                Code::Const => 64 - op.imm.leading_zeros() as u8,
+                Code::Get => if op.imm < 32 { word } else { 64 },
+                Code::Sext => op.imm as u8,
+                Code::Eq | Code::Ne | Code::LtU | Code::LeU | Code::LtS | Code::LeS => 1,
+                Code::FEq | Code::FLt | Code::FLe | Code::FUnordered => 1,
+                Code::And => self.widths[op.a as usize].min(self.widths[op.b as usize]),
+                Code::Or | Code::Xor => self.widths[op.a as usize].max(self.widths[op.b as usize]),
+                Code::Select => self.widths[op.b as usize].max(self.widths[op.c as usize]),
+                Code::Clz | Code::Ctz | Code::Popcnt => 7,
+                Code::PMask => 64 / op.w,
+                Code::FConvert => 96 - op.w,
+                Code::FFromInt | Code::FToInt => op.imm as u8,
+                Code::Call => 64,
+                code if code.is_packed() => 64,
+                _ => op.w,
+            };
+            self.widths.push(w);
+        }
+
+        // Track accesses whose bounds and permissions an earlier access in the
+        // same block already proved. Because a passing flat-window access at
+        // `v1` of `s1` bytes guarantees `v1 + s1 <= window <= 2^bits`, any
+        // `delta + s2 <= s1` cannot wrap modulo 2^bits.
+        self.checked.clear();
+        self.checked.resize(count, true);
+        self.proves.clear();
+        self.proves.resize(count, 0);
+        self.proofs.clear();
+        for (i, op) in ops.iter().enumerate() {
+            match op.code {
+                Code::Load | Code::Store if share => {
+                    let size = op.w / 8;
+                    let (base, offset, bits) = address_key(ops, &self.widths, op.a, word);
+                    let covers = |p: &Proof| {
+                        if p.base != base || p.bits != bits || size > p.size { return false; }
+                        let delta = if bits == 32 {
+                            (offset as u32).wrapping_sub(p.offset as u32) as u64
+                        } else {
+                            offset.wrapping_sub(p.offset)
+                        };
+                        delta <= p.size as u64 && delta + size as u64 <= p.size as u64
+                    };
+                    if op.code == Code::Load {
+                        if let Some(p) = self.proofs.iter().find(|p| p.read && covers(p)) {
+                            self.checked[i] = false;
+                            self.proves[p.op as usize] |= PROVES_READ;
+                        } else if op.imm == 0 {
+                            self.proofs.push(Proof { base, offset, size, bits, read: true, write: false, op: i as u32 });
+                        }
+                    } else {
+                        if let Some(p) = self.proofs.iter().find(|p| p.write && covers(p)) {
+                            self.checked[i] = false;
+                            self.proves[p.op as usize] |= PROVES_WRITE;
+                        } else {
+                            // A store proves writable and noted-for-reset for later
+                            // stores, but proves nothing about reads because
+                            // `slow_store` may return on write-only memory without
+                            // setting `PermBit::Read`.
+                            self.proofs.push(Proof { base, offset, size, bits, read: false, write: true, op: i as u32 });
+                        }
+                    }
+                }
+                Code::Helper | Code::Forget | Code::Call => self.proofs.clear(),
+                _ => {}
+            }
+        }
+
         // Last operation before each position that may leave the block
         self.exits.clear();
         self.exits.reserve(count);
         let mut last = NEVER;
         for (i, op) in ops.iter().enumerate() {
             self.exits.push(last);
-            if op.code.may_exit() { last = i as u32; }
+            let may_exit = match op.code {
+                Code::Load | Code::Store => self.checked[i],
+                code => code.may_exit(),
+            };
+            if may_exit { last = i as u32; }
         }
 
         // Values that an exit still needs, by position

@@ -113,6 +113,12 @@ impl Blocks {
         self.others.insert(self.version, last);
         self.version = version;
     }
+
+    #[cfg(test)]
+    pub fn insert_block_for_test(&mut self, version: u64, key: (u64, u64), block: Arc<Block>) {
+        self.select(version);
+        self.current.insert(key, block);
+    }
 }
 
 // How to run translated blocks
@@ -221,7 +227,7 @@ impl Emulator {
         regs.set(RESERVED, !0);
         Self {
             arch,
-            memory: Mmu::new(size, uninit),
+            memory: Mmu::new_for(size, arch.register_bits(), uninit),
             coverage: Coverage::new(&bank, 0),
             regs,
             taint: Taint::new(),
