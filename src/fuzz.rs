@@ -14,11 +14,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::coverage::{Mode, Seen, EDGE_FACTOR};
-use crate::emu::{EmuExit, Emulator};
+use crate::emu::{EmuExit, EngineKind, Emulator};
+use crate::jit::group::{Group, LANES};
 use crate::mutate::{mutate, solve, tokens};
 use crate::profile::{self, Activity};
+use crate::state::SLOTS;
 use crate::sys::reads_fuzz_input;
-use crate::{run_guest, Options};
+use crate::{run_guest, settle, Options};
 use nightcrawler::{rdstc, set_thread_affinity, Rng};
 
 const STATS_INTERVAL: Duration = Duration::from_millis(100);
@@ -217,6 +219,13 @@ pub fn fuzz(mut base: Emulator, opts: &Options) {
 }
 
 impl Session {
+    // Reserve `count` cases if at least that many remain before `limit`
+    fn claim(&self, count: u64) -> bool {
+        self.started.try_update(Relaxed, Relaxed, |n| {
+            (self.limit.saturating_sub(n) >= count).then(|| n + count)
+        }).is_ok()
+    }
+
     fn print_stats(&self, elapsed: f64) {
         let stats = self.stats.lock().unwrap();
         let total_cycles = stats.cycles.max(1) as f64;
@@ -271,6 +280,7 @@ struct Finished;
 struct Worker<'a> {
     session: &'a Session,
     emu: Emulator,
+    group: Option<Group>,
     rng: Rng,
     stats: Stats,
     batch_start: u64,
@@ -287,9 +297,12 @@ struct Worker<'a> {
 
 impl<'a> Worker<'a> {
     fn new(session: &'a Session, seed: u64) -> Self {
+        let group = matches!(session.base.engine, EngineKind::Vector | EngineKind::VerifyVector)
+            .then(|| Group::new(&session.base));
         Self {
             session,
             emu: session.base.fork(),
+            group,
             // The generator cannot leave a state of zero
             rng: Rng::new_with_seed(if seed == 0 { 1 } else { seed }),
             stats: Stats::default(),
@@ -314,6 +327,7 @@ impl<'a> Worker<'a> {
             self.try_input(&seed)?;
         }
         let mut input = Vec::new();
+        let mut inputs: [Vec<u8>; LANES] = std::array::from_fn(|_| Vec::new());
         loop {
             // Examining an entry takes many runs, so it alternates with mutation
             if let Some(entry) = self.fresh.pop() { self.examine(&entry)?; }
@@ -325,13 +339,25 @@ impl<'a> Worker<'a> {
                 self.try_input(&input)?;
                 continue;
             };
-            for _ in 0..ROUNDS {
-                input.clone_from(&entry.data);
-                {
-                    let _scope = profile::scope(Activity::Mutate);
-                    mutate(&mut input, &mut self.rng, &other.data, &self.tokens, self.session.max_len);
+            if self.group.is_some() {
+                const { assert!(ROUNDS % LANES == 0) };
+                for _ in 0..ROUNDS / LANES {
+                    for slot in &mut inputs {
+                        slot.clone_from(&entry.data);
+                        let _scope = profile::scope(Activity::Mutate);
+                        mutate(slot, &mut self.rng, &other.data, &self.tokens, self.session.max_len);
+                    }
+                    self.try_group(&inputs)?;
                 }
-                self.try_input(&input)?;
+            } else {
+                for _ in 0..ROUNDS {
+                    input.clone_from(&entry.data);
+                    {
+                        let _scope = profile::scope(Activity::Mutate);
+                        mutate(&mut input, &mut self.rng, &other.data, &self.tokens, self.session.max_len);
+                    }
+                    self.try_input(&input)?;
+                }
             }
         }
     }
@@ -363,7 +389,7 @@ impl<'a> Worker<'a> {
     // run, for a look at its coverage.
     fn execute(&mut self, input: &[u8], mode: Mode) -> Result<Outcome, Finished> {
         let session = self.session;
-        if session.started.fetch_add(1, Relaxed) >= session.limit { return Err(Finished); }
+        if !session.claim(1) { return Err(Finished); }
 
         let reset_start = rdstc();
         self.emu.reset(&session.base);
@@ -412,15 +438,141 @@ impl<'a> Worker<'a> {
         let outcome = self.execute(input, Mode::Edges)?;
         if outcome.interesting && self.session.seen.add(&self.emu.coverage) {
             let _scope = profile::scope(Activity::Corpus);
-            self.add_entry(input)?;
+            let signature = self.emu.coverage.signature();
+            self.add_entry(input, signature)?;
         }
         for fault in outcome.faults { self.report(fault, input)?; }
         Ok(())
     }
 
+    // Run LANES mutated inputs as a group, then process the lanes in order so
+    // the result matches running them one after another
+    fn try_group(&mut self, inputs: &[Vec<u8>; LANES]) -> Result<(), Finished> {
+        let session = self.session;
+        if !session.claim(LANES as u64) {
+            for input in inputs { self.try_input(input)?; }
+            return Ok(());
+        }
+        let limit = session.base.instret.saturating_add(session.budget.load(Relaxed));
+        let mut lane_faults: [Vec<Fault>; LANES] = std::array::from_fn(|_| Vec::new());
+        let mut uninits = [false; LANES];
+
+        let group = self.group.as_mut().unwrap();
+        let reset_start = rdstc();
+        group.reset(&session.base);
+        let run_start = rdstc();
+        for (lane, input) in group.lanes.iter_mut().zip(inputs) {
+            lane.coverage.mode = Mode::Edges;
+            lane.instret_limit = limit;
+            let buffer = Arc::make_mut(&mut lane.files.input);
+            buffer.clear();
+            buffer.extend_from_slice(input);
+        }
+
+        let known = &self.known_faults;
+        let exits = group.run(|lane, emu, exit| {
+            settle(emu, exit, |_| false, |emu, fault| {
+                uninits[lane] = true;
+                let key = fault_key(emu, fault);
+                if !known.contains(&key) {
+                    lane_faults[lane].push(Fault::new(key, emu, fault));
+                }
+            })
+        });
+
+        let run_end = rdstc();
+        for lane in 0..LANES {
+            let crashed = !matches!(exits[lane], EmuExit::Exit(_) | EmuExit::Timeout);
+            if crashed {
+                let emu = &group.lanes[lane];
+                let key = fault_key(emu, &exits[lane]);
+                if !known.contains(&key) {
+                    lane_faults[lane].push(Fault::new(key, emu, &exits[lane]));
+                }
+            }
+            self.stats.cases += 1;
+            self.stats.crashes += crashed as u64;
+            self.stats.uninits += uninits[lane] as u64;
+            self.stats.timeouts += (exits[lane] == EmuExit::Timeout) as u64;
+            self.stats.instrs += group.lanes[lane].instret - session.base.instret;
+        }
+        self.stats.reset_cycles += run_start - reset_start;
+        self.stats.run_cycles += run_end - run_start;
+        {
+            let _scope = profile::scope(Activity::Corpus);
+            group.collect_coverage();
+        }
+        if self.last_report.elapsed() >= STATS_INTERVAL { self.flush_stats(); }
+        if session.base.engine == EngineKind::VerifyVector {
+            self.verify_group(inputs, &exits, limit);
+        }
+
+        for lane in 0..LANES {
+            let ended = matches!(exits[lane], EmuExit::Exit(_));
+            let found = {
+                let _scope = profile::scope(Activity::Corpus);
+                let cov = &self.group.as_ref().unwrap().lanes[lane].coverage;
+                (ended && session.seen.lacks(cov) && session.seen.add(cov)).then(|| cov.signature())
+            };
+            if let Some(signature) = found {
+                let _scope = profile::scope(Activity::Corpus);
+                self.add_entry(&inputs[lane], signature)?;
+            }
+            for fault in std::mem::take(&mut lane_faults[lane]) {
+                if self.known_faults.insert(fault.key) && session.faults.lock().unwrap().insert(fault.key) {
+                    self.report(fault, &inputs[lane])?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // Repeat every lane's input on the single emulator and stop on any mismatch
+    fn verify_group(&mut self, inputs: &[Vec<u8>; LANES], exits: &[EmuExit; LANES], limit: u64) {
+        let session = self.session;
+        for lane in 0..LANES {
+            self.emu.reset(&session.base);
+            self.emu.coverage.mode = Mode::Edges;
+            self.emu.instret_limit = limit;
+            let buffer = Arc::make_mut(&mut self.emu.files.input);
+            buffer.clear();
+            buffer.extend_from_slice(&inputs[lane]);
+            let expected_exit = run_guest(&mut self.emu, |_| false, |_, _| {});
+            self.emu.coverage.collect();
+
+            let got = &self.group.as_ref().unwrap().lanes[lane];
+            let expected = &self.emu;
+            let mut diff = None;
+            if exits[lane] != expected_exit {
+                diff = Some(format!("exit {:?} != {:?}", exits[lane], expected_exit));
+            } else if got.instret != expected.instret {
+                diff = Some(format!("instret {} != {}", got.instret, expected.instret));
+            } else {
+                let (got_regs, exp_regs) = (got.regs.save(), expected.regs.save());
+                if let Some(slot) = (0..got_regs.len()).find(|&s| got_regs[s] != exp_regs[s]) {
+                    diff = Some(format!("slot {slot} holds {:#x} != {:#x}", got_regs[slot], exp_regs[slot]));
+                } else if let Some(at) = got.memory.first_difference(&expected.memory) {
+                    diff = Some(format!("memory differs at {at:#x}"));
+                } else if let Some(slot) = (0..SLOTS).find(|&s| got.taint.get(s) != expected.taint.get(s)) {
+                    diff = Some(format!("taint of slot {slot} is {:#x} != {:#x}", got.taint.get(slot), expected.taint.get(slot)));
+                } else if got.taint.live().1 != expected.taint.live().1 {
+                    diff = Some(format!("vector taint is {:#x} != {:#x}", got.taint.live().1, expected.taint.live().1));
+                } else {
+                    let (got_sig, exp_sig) = (got.coverage.signature(), expected.coverage.signature());
+                    if got_sig != exp_sig {
+                        diff = Some(format!("coverage signature {got_sig:#x} != {exp_sig:#x}"));
+                    }
+                }
+            }
+            if let Some(what) = diff {
+                eprintln!("verify-vector mismatch on lane {lane}, input {:02x?}: {what}", &inputs[lane]);
+                std::process::exit(1);
+            }
+        }
+    }
+
     // Add an input to the corpus, right after it ran
-    fn add_entry(&mut self, input: &[u8]) -> Result<(), Finished> {
-        let signature = self.emu.coverage.signature();
+    fn add_entry(&mut self, input: &[u8], signature: u64) -> Result<(), Finished> {
         let data = self.shorten(input, CORPUS_TRIMS, |worker, _| worker.emu.coverage.signature() == signature)?;
         // Measure the final version
         self.execute(&data, Mode::Edges)?;
@@ -500,7 +652,13 @@ impl<'a> Worker<'a> {
         }
         self.session.token_count.store(corpus.tokens.len(), Relaxed);
         drop(corpus);
-        for input in inputs { self.try_input(&input)?; }
+        // These are small changes to one input as well, so they share groups
+        for inputs in inputs.chunks(LANES) {
+            match <&[Vec<u8>; LANES]>::try_from(inputs) {
+                Ok(inputs) if self.group.is_some() => self.try_group(inputs)?,
+                _ => for input in inputs { self.try_input(input)?; }
+            }
+        }
         Ok(())
     }
 

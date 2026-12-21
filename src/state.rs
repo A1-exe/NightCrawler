@@ -72,7 +72,8 @@ pub struct Bank {
 impl Bank {
     pub fn new(lanes: usize) -> Arc<Self> {
         assert!(lanes.is_power_of_two());
-        let len = ((SLOTS + HOST_SLOTS) * 8 + MAP_SIZE + size_of::<Touched>()) * lanes;
+        let lists = if lanes > 1 { lanes + 1 } else { lanes };
+        let len = ((SLOTS + HOST_SLOTS) * 8 + MAP_SIZE) * lanes + size_of::<Touched>() * lists;
         Arc::new(Self { pages: Pages::new(len), lanes })
     }
 
@@ -87,6 +88,12 @@ impl Bank {
 
     pub fn touched(&self, lane: usize) -> *mut Touched {
         unsafe { (self.counts(0).add(MAP_SIZE * self.lanes) as *mut Touched).add(lane) }
+    }
+
+    // Shared list of edge rows visited by any lane of a group
+    pub fn group_touched(&self) -> *mut Touched {
+        debug_assert!(self.lanes > 1);
+        self.touched(self.lanes)
     }
 }
 

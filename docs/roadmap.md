@@ -1,6 +1,6 @@
 # Roadmap
 
-**Status:** Step 4, the vector engine, is in progress. Next action: build the group scheduler, then the AVX2 code generator, and get both correct before any tuning.
+**Status:** Step 4, the vector engine, is in progress. Groups of four lanes run through shared scalar code and match single runs. Next action: the AVX2 code generator (`src/jit/vector.rs`). Step 5 and the measurements for step 6 run beside it in their own worktrees. Tuning waits for one profile of the whole system after step 6.
 
 NightCrawler runs programs for RISC-V, ARM, x86 and MIPS, each with 32 and 64 bits, on an interpreter and a scalar JIT. The work ahead makes it faster. Six steps lead there, in this order, and each one ends with numbers that a command can check.
 

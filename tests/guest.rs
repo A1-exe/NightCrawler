@@ -212,6 +212,16 @@ fn fuzzer_labels_each_crash() {
     assert!(field("timeouts") > 0, "{last}");
 }
 
+#[test]
+fn vector_fuzzer_matches_single_lane() {
+    if !tools_present() { return; }
+    let program = compile("crash.c", &[]);
+    let output = run(Command::new(NIGHTCRAWLER)
+        .args(["fuzz", "--engine", "verify-vector", "--jobs", "1", "--seed", "1", "--cases", "200", "--max-instrs", "1000000"])
+        .arg(&program), b"");
+    assert!(output.status.success(), "{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+}
+
 // Fuzz one program with a fixed seed, and return its output without the timings
 fn fuzz(program: &PathBuf, extra: &[&str]) -> String {
     let output = run(Command::new(NIGHTCRAWLER).args(["fuzz", "--jobs", "1", "--seed", "1"]).args(extra).arg(program), b"");

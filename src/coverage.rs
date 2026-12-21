@@ -121,40 +121,32 @@ impl Coverage {
         }
     }
 
-    // Find the edges of the run. A single lane listed its hashed edges as it
-    // went, and needs to look only at the numbered counters.
+    // Find the edges of a single lane's run. Hashed edges were listed on their
+    // first visit, so only the numbered counters need a scan.
     pub fn collect(&mut self) {
+        assert_eq!(self.bank.lanes, 1);
         if self.collected { return; }
         self.collected = true;
         let touched = unsafe { &mut *self.touched };
-        if self.bank.lanes == 1 {
-            let used = NUMBERS.load(Ordering::Acquire).div_ceil(32) * 4;
-            // SAFETY: the map holds MAP_SIZE counters, and the bank aligns it
-            let words = unsafe { std::slice::from_raw_parts(self.counts.add(HASHED) as *const u64, used) };
-            for (at, chunk) in words.chunks_exact(4).enumerate() {
-                if chunk.iter().fold(0, |acc, &word| acc | word) == 0 { continue; }
-                for (k, &word) in chunk.iter().enumerate() {
-                    let mut word = word;
-                    while word != 0 {
-                        let byte = word.trailing_zeros() / 8;
-                        touched.list[touched.len] = (HASHED + (at * 4 + k) * 8 + byte as usize) as u16;
-                        touched.len += 1;
-                        word &= !(0xFF << (byte * 8));
-                    }
+        let used = NUMBERS.load(Ordering::Acquire).div_ceil(32) * 4;
+        // SAFETY: the map holds MAP_SIZE counters, and the bank aligns it
+        let words = unsafe { std::slice::from_raw_parts(self.counts.add(HASHED) as *const u64, used) };
+        for (at, chunk) in words.chunks_exact(4).enumerate() {
+            if chunk.iter().fold(0, |acc, &word| acc | word) == 0 { continue; }
+            for (k, &word) in chunk.iter().enumerate() {
+                let mut word = word;
+                while word != 0 {
+                    let byte = word.trailing_zeros() / 8;
+                    touched.list[touched.len] = (HASHED + (at * 4 + k) * 8 + byte as usize) as u16;
+                    touched.len += 1;
+                    word &= !(0xFF << (byte * 8));
                 }
-            }
-            return;
-        }
-        touched.len = 0;
-        for index in 0..MAP_SIZE {
-            if self.count(index) != 0 {
-                touched.list[touched.len] = index as u16;
-                touched.len += 1;
             }
         }
     }
 
     pub fn clear(&mut self) {
+        assert_eq!(self.bank.lanes, 1);
         self.collect();
         let touched = unsafe { &mut *self.touched };
         for i in 0..touched.len {
@@ -167,6 +159,77 @@ impl Coverage {
             self.comparisons.clear();
             self.known.clear();
             self.per_instruction.clear();
+        }
+    }
+
+    // Find the edges of every lane in a group. Hashed rows sit in the shared
+    // list already; numbered rows join them here so `clear_group` can zero all
+    // active rows in one pass.
+    pub fn collect_group(lanes: &mut [&mut Coverage]) {
+        assert_eq!(lanes.len(), 4);
+        assert_eq!(lanes[0].bank.lanes, 4);
+        if lanes[0].collected {
+            debug_assert!(lanes.iter().all(|lane| lane.collected));
+            return;
+        }
+        for lane in lanes.iter_mut() {
+            lane.collected = true;
+            unsafe { (*lane.touched).len = 0; }
+        }
+        let bank = lanes[0].bank.clone();
+        let rows = bank.counts(0) as *const u32;
+        let shared = unsafe { &mut *bank.group_touched() };
+        let distribute = |lanes: &mut [&mut Coverage], index: u16, row: u32| {
+            for (n, lane) in lanes.iter_mut().enumerate() {
+                if (row >> (n * 8)) & 0xFF != 0 {
+                    let touched = unsafe { &mut *lane.touched };
+                    touched.list[touched.len] = index;
+                    touched.len += 1;
+                }
+            }
+        };
+        for i in 0..shared.len {
+            let index = shared.list[i];
+            let row = unsafe { *rows.add(index as usize) };
+            distribute(lanes, index, row);
+        }
+        let used = NUMBERS.load(Ordering::Acquire).div_ceil(8) * 4;
+        // SAFETY: the map holds MAP_SIZE 4-byte rows, and the bank aligns it
+        let words = unsafe { std::slice::from_raw_parts(bank.counts(0).add(HASHED * 4) as *const u64, used) };
+        for (at, chunk) in words.chunks_exact(4).enumerate() {
+            if chunk.iter().fold(0, |acc, &word| acc | word) == 0 { continue; }
+            for (k, &word) in chunk.iter().enumerate() {
+                if word == 0 { continue; }
+                let base = HASHED + (at * 4 + k) * 2;
+                for half in 0..2 {
+                    let row = (word >> (half * 32)) as u32;
+                    if row == 0 { continue; }
+                    let index = (base + half) as u16;
+                    shared.list[shared.len] = index;
+                    shared.len += 1;
+                    distribute(lanes, index, row);
+                }
+            }
+        }
+    }
+
+    pub fn clear_group(lanes: &mut [&mut Coverage]) {
+        Self::collect_group(lanes);
+        let bank = lanes[0].bank.clone();
+        let rows = bank.counts(0) as *mut u32;
+        let shared = unsafe { &mut *bank.group_touched() };
+        for i in 0..shared.len {
+            unsafe { *rows.add(shared.list[i] as usize) = 0; }
+        }
+        shared.len = 0;
+        for lane in lanes.iter_mut() {
+            unsafe { (*lane.touched).len = 0; }
+            lane.collected = false;
+            if !lane.comparisons.is_empty() {
+                lane.comparisons.clear();
+                lane.known.clear();
+                lane.per_instruction.clear();
+            }
         }
     }
 
@@ -198,12 +261,26 @@ impl Coverage {
     // The same steps as the generated code
     #[inline(always)]
     pub fn hit(&mut self, index: usize) {
-        let single = self.bank.lanes == 1;
+        let lanes = self.bank.lanes;
+        if lanes == 1 {
+            let counter = self.counter(index);
+            let (count, first) = counter.overflowing_sub(1);
+            *counter = if count == 0 { SATURATED } else { count };
+            if first && index < HASHED {
+                let touched = unsafe { &mut *self.touched };
+                touched.list[touched.len] = index as u16;
+                touched.len += 1;
+            }
+            return;
+        }
+        assert_eq!(lanes, 4);
+        assert!(index < MAP_SIZE);
+        let row_zero = index < HASHED && unsafe { *(self.bank.counts(0).add(index * lanes) as *const u32) == 0 };
         let counter = self.counter(index);
-        let (count, first) = counter.overflowing_sub(1);
+        let (count, _) = counter.overflowing_sub(1);
         *counter = if count == 0 { SATURATED } else { count };
-        if first && single && index < HASHED {
-            let touched = unsafe { &mut *self.touched };
+        if row_zero {
+            let touched = unsafe { &mut *self.bank.group_touched() };
             touched.list[touched.len] = index as u16;
             touched.len += 1;
         }
@@ -276,60 +353,108 @@ mod tests {
 
     #[test]
     fn counts_saturate_and_clear() {
-        for lanes in [1, 4] {
-            let bank = Bank::new(lanes);
-            let lane = lanes / 2;
-            let mut coverage = Coverage::new(&bank, lane);
-            coverage.edge(0x1000, 0x1004);
-            coverage.collect();
-            assert_eq!(coverage.edges().count(), 0);
-            coverage.clear();
-            coverage.mode = Mode::Edges;
-            let mut other = Coverage::new(&bank, (lane + 1) % lanes);
-            other.mode = Mode::Edges;
-            other.edge(0x1000, 0x1004);
-            for _ in 0..1000 { coverage.edge(0x1000, 0x1004); }
-            coverage.edge(0x1000, 0x1010);
-            coverage.collect();
-            let mut edges: Vec<_> = coverage.edges().collect();
-            edges.sort();
-            let mut expected = [(edge_index(0x1000, 0x1004), 128), (edge_index(0x1000, 0x1010), 1)];
-            expected.sort();
-            assert_eq!(edges, expected);
-            coverage.clear();
-            assert!((0..MAP_SIZE).all(|index| coverage.count(index) == 0));
-            if lanes > 1 {
-                other.collect();
-                assert_eq!(other.edges().collect::<Vec<_>>(), [(edge_index(0x1000, 0x1004), 1)]);
-            }
-            other.clear();
-            assert_eq!(unsafe { (*bank.touched(lane)).len }, 0);
+        let bank = Bank::new(1);
+        let mut coverage = Coverage::new(&bank, 0);
+        coverage.edge(0x1000, 0x1004);
+        coverage.collect();
+        assert_eq!(coverage.edges().count(), 0);
+        coverage.clear();
+        coverage.mode = Mode::Edges;
+        for _ in 0..1000 { coverage.edge(0x1000, 0x1004); }
+        coverage.edge(0x1000, 0x1010);
+        coverage.collect();
+        let mut edges: Vec<_> = coverage.edges().collect();
+        edges.sort();
+        let mut expected = [(edge_index(0x1000, 0x1004), 128), (edge_index(0x1000, 0x1010), 1)];
+        expected.sort();
+        assert_eq!(edges, expected);
+        coverage.clear();
+        assert!((0..MAP_SIZE).all(|index| coverage.count(index) == 0));
+        assert_eq!(unsafe { (*bank.touched(0)).len }, 0);
+
+        // Group of four lanes sharing one bank
+        let bank = Bank::new(4);
+        let mut lanes: Vec<_> = (0..4).map(|i| Coverage::new(&bank, i)).collect();
+        lanes[2].edge(0x1000, 0x1004);
+        {
+            let mut refs: Vec<_> = lanes.iter_mut().collect();
+            Coverage::collect_group(&mut refs);
         }
+        assert_eq!(lanes[2].edges().count(), 0);
+        {
+            let mut refs: Vec<_> = lanes.iter_mut().collect();
+            Coverage::clear_group(&mut refs);
+        }
+        for lane in &mut lanes { lane.mode = Mode::Edges; }
+        lanes[3].edge(0x1000, 0x1004);
+        for _ in 0..1000 { lanes[2].edge(0x1000, 0x1004); }
+        lanes[2].edge(0x1000, 0x1010);
+        {
+            let mut refs: Vec<_> = lanes.iter_mut().collect();
+            Coverage::collect_group(&mut refs);
+        }
+        let mut edges: Vec<_> = lanes[2].edges().collect();
+        edges.sort();
+        assert_eq!(edges, expected);
+        assert_eq!(lanes[3].edges().collect::<Vec<_>>(), [(edge_index(0x1000, 0x1004), 1)]);
+        assert_eq!(lanes[0].edges().count(), 0);
+        assert_eq!(lanes[1].edges().count(), 0);
+        {
+            let mut refs: Vec<_> = lanes.iter_mut().collect();
+            Coverage::clear_group(&mut refs);
+        }
+        assert!(lanes.iter().all(|l| (0..MAP_SIZE).all(|index| l.count(index) == 0)));
+        assert_eq!(unsafe { (*bank.group_touched()).len }, 0);
+        assert!((0..4).all(|i| unsafe { (*bank.touched(i)).len } == 0));
     }
 
     #[test]
     fn branches_and_jumps_find_their_edges() {
-        for lanes in [1, 4] {
-            let bank = Bank::new(lanes);
-            let mut coverage = Coverage::new(&bank, lanes - 1);
-            coverage.mode = Mode::Edges;
-            for _ in 0..300 { coverage.branch(0x2000, 0x2008); }
-            coverage.branch(0x2000, 0x2004);
-            coverage.edge(0x3000, 0x2000);
-            coverage.edge(0x3000, 0x2000);
-            coverage.collect();
-            let mut edges: Vec<_> = coverage.edges().collect();
-            edges.sort();
-            let (taken, passed) = (branch_index(0x2000, 0x2008), branch_index(0x2000, 0x2004));
-            assert!(taken >= HASHED && passed >= HASHED && taken != passed);
-            let mut expected = [(taken, 128), (passed, 1), (edge_index(0x3000, 0x2000), 2)];
-            expected.sort();
-            assert_eq!(edges, expected);
-            coverage.clear();
-            coverage.collect();
-            assert_eq!(coverage.edges().count(), 0);
-            assert!((0..MAP_SIZE).all(|index| coverage.count(index) == 0));
+        let (taken, passed) = (branch_index(0x2000, 0x2008), branch_index(0x2000, 0x2004));
+        assert!(taken >= HASHED && passed >= HASHED && taken != passed);
+        let mut expected = [(taken, 128), (passed, 1), (edge_index(0x3000, 0x2000), 2)];
+        expected.sort();
+
+        let bank = Bank::new(1);
+        let mut coverage = Coverage::new(&bank, 0);
+        coverage.mode = Mode::Edges;
+        for _ in 0..300 { coverage.branch(0x2000, 0x2008); }
+        coverage.branch(0x2000, 0x2004);
+        coverage.edge(0x3000, 0x2000);
+        coverage.edge(0x3000, 0x2000);
+        coverage.collect();
+        let mut edges: Vec<_> = coverage.edges().collect();
+        edges.sort();
+        assert_eq!(edges, expected);
+        coverage.clear();
+        coverage.collect();
+        assert_eq!(coverage.edges().count(), 0);
+        assert!((0..MAP_SIZE).all(|index| coverage.count(index) == 0));
+
+        let bank = Bank::new(4);
+        let mut lanes: Vec<_> = (0..4).map(|i| Coverage::new(&bank, i)).collect();
+        for lane in &mut lanes { lane.mode = Mode::Edges; }
+        for _ in 0..300 { lanes[3].branch(0x2000, 0x2008); }
+        lanes[3].branch(0x2000, 0x2004);
+        lanes[3].edge(0x3000, 0x2000);
+        lanes[3].edge(0x3000, 0x2000);
+        lanes[0].branch(0x2000, 0x2004);
+        {
+            let mut refs: Vec<_> = lanes.iter_mut().collect();
+            Coverage::collect_group(&mut refs);
         }
+        let mut edges: Vec<_> = lanes[3].edges().collect();
+        edges.sort();
+        assert_eq!(edges, expected);
+        assert_eq!(lanes[0].edges().collect::<Vec<_>>(), [(passed, 1)]);
+        assert_eq!(lanes[1].edges().count(), 0);
+        {
+            let mut refs: Vec<_> = lanes.iter_mut().collect();
+            Coverage::clear_group(&mut refs);
+            Coverage::collect_group(&mut refs);
+        }
+        assert!(lanes.iter().all(|l| l.edges().count() == 0));
+        assert!(lanes.iter().all(|l| (0..MAP_SIZE).all(|index| l.count(index) == 0)));
     }
 
     #[test]

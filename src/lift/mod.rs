@@ -14,9 +14,11 @@ pub mod riscv;
 pub mod sse;
 pub mod x86;
 
+use std::collections::HashSet;
+
 use crate::arch::Arch;
 use crate::emu::{EmuExit, Emulator};
-use crate::il::{Block, Builder, Stop, MAX_INSNS, MAX_OPS};
+use crate::il::{Block, Builder, Code, Stop, MAX_INSNS, MAX_OPS};
 use crate::mmu::{MmuError, Perm, PermBit, VirtAddr};
 
 pub trait FrontEnd {
@@ -37,13 +39,15 @@ fn lift_with<F: FrontEnd>(
     front: &mut F,
     b: &mut Builder,
     seen: &mut Vec<(u64, u64)>,
+    mut joins: Option<&mut HashSet<u64>>,
     pc: u64,
     mode: u64,
 ) -> Result<Block, EmuExit> {
     let mut at = pc;
     while !b.done {
-        // Stop at a loop, so that its body becomes a block of its own
-        if b.insns >= MAX_INSNS || b.ops.len() >= MAX_OPS || seen.contains(&(at, front.mode())) {
+        // Stop at a loop or a join point so lanes can meet at block boundaries
+        let join = b.insns > 0 && joins.as_deref().is_some_and(|joins| joins.contains(&at));
+        if b.insns >= MAX_INSNS || b.ops.len() >= MAX_OPS || seen.contains(&(at, front.mode())) || join {
             front.finish(b);
             b.jump(at, front.mode());
             break;
@@ -56,8 +60,24 @@ fn lift_with<F: FrontEnd>(
             b.stop(Stop::HeapCall, emu.heap_calls[&(at as usize)] as u64);
             break;
         }
+        let before = b.ops.len();
+        let mut insn_pc = b.pc;
         match front.lift(emu, b, at) {
-            Ok(next) => at = next,
+            Ok(next) => {
+                if let Some(joins) = joins.as_deref_mut() {
+                    for op in &b.ops[before..] {
+                        match op.code {
+                            Code::Insn => insn_pc = op.imm,
+                            Code::Branch => {
+                                let fall = insn_pc.wrapping_add(op.c as i32 as u64);
+                                joins.insert(op.imm.max(fall));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                at = next;
+            }
             Err(exit) if b.insns == 0 => return Err(exit),
             // Only an instruction that runs may fault
             Err(_) => {
@@ -75,15 +95,16 @@ pub fn lift(
     mode: u64,
     b: &mut Builder,
     seen: &mut Vec<(u64, u64)>,
+    joins: Option<&mut HashSet<u64>>,
 ) -> Result<Block, EmuExit> {
     b.reset(emu.arch.register_bits());
     seen.clear();
     match emu.arch {
-        Arch::Riscv64 | Arch::Riscv32 => lift_with(emu, &mut riscv::Riscv::new(emu.arch, mode), b, seen, pc, mode),
-        Arch::Aarch64 => lift_with(emu, &mut aarch64::Aarch64::new(mode), b, seen, pc, mode),
-        Arch::X86_64 | Arch::I386 => lift_with(emu, &mut x86::X86::new(emu.arch), b, seen, pc, mode),
-        Arch::Mips { .. } => lift_with(emu, &mut mips::Mips::new(emu.arch, mode), b, seen, pc, mode),
-        Arch::Arm => lift_with(emu, &mut arm::Arm::new(mode), b, seen, pc, mode),
+        Arch::Riscv64 | Arch::Riscv32 => lift_with(emu, &mut riscv::Riscv::new(emu.arch, mode), b, seen, joins, pc, mode),
+        Arch::Aarch64 => lift_with(emu, &mut aarch64::Aarch64::new(mode), b, seen, joins, pc, mode),
+        Arch::X86_64 | Arch::I386 => lift_with(emu, &mut x86::X86::new(emu.arch), b, seen, joins, pc, mode),
+        Arch::Mips { .. } => lift_with(emu, &mut mips::Mips::new(emu.arch, mode), b, seen, joins, pc, mode),
+        Arch::Arm => lift_with(emu, &mut arm::Arm::new(mode), b, seen, joins, pc, mode),
     }
 }
 

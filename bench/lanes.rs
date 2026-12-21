@@ -16,6 +16,12 @@ const PASSES: usize = 20_000;
 const LANES: usize = 4;
 const SIZE: usize = 2 * WORDS * 8; // Guest memory
 
+// Where the code of four lanes uses a mask of the active lanes: nowhere, at
+// stores, checks and branches, or at every instruction
+const NONE: u8 = 0;
+const NEEDED: u8 = 1;
+const EVERYWHERE: u8 = 2;
+
 const READ: u8 = 4;
 const READ_WRITE: u8 = 6;
 
@@ -45,8 +51,9 @@ fn main() {
     let dirty = vec![!0u64; SIZE / 128 / 64 + 1];
     unsafe {
         let speed = scalar(&dirty);
-        lanes::<false>(&dirty, speed);
-        lanes::<true>(&dirty, speed);
+        lanes::<NONE>(&dirty, speed);
+        lanes::<NEEDED>(&dirty, speed);
+        lanes::<EVERYWHERE>(&dirty, speed);
         divergent(speed);
     }
 }
@@ -80,22 +87,25 @@ unsafe fn scalar(dirty: &[u64]) -> f64 {
     report("scalar", WORDS * PASSES * 10, start, None, t1)
 }
 
-// Four lanes that agree on every address. MASKED code also works with fewer
-// active lanes.
+// Four lanes that agree on every address. Code with masks also works with fewer
+// active lanes. The address then comes from the first active lane.
 #[target_feature(enable = "avx2")]
-unsafe fn lanes<const MASKED: bool>(dirty: &[u64], scalar: f64) {
+unsafe fn lanes<const MASKS: u8>(dirty: &[u64], scalar: f64) {
     let (memory, perms) = (filled(SIZE * LANES, 3), filled(SIZE * LANES, READ_WRITE));
     let (read, read_write) = (_mm256_set1_epi8(READ as i8), _mm256_set1_epi8(READ_WRITE as i8));
     let eight = _mm256_set1_epi64x(8);
     let mut mask = _mm256_set1_epi64x(-1);
     // Hide the value of the mask from the compiler
     asm!("/* {0} */", inout(ymm_reg) mask);
-    let update = |old, new| if MASKED { _mm256_blendv_epi8(old, new, mask) } else { new };
-    let clear = |v| if MASKED { _mm256_testz_si256(v, mask) == 1 } else { _mm256_testz_si256(v, v) == 1 };
+    let mut lead = _mm256_setr_epi32(0, 1, 0, 1, 0, 1, 0, 1);
+    asm!("/* {0} */", inout(ymm_reg) lead);
+    let update = |old, new| if MASKS == EVERYWHERE { _mm256_blendv_epi8(old, new, mask) } else { new };
+    let clear = |v| if MASKS != NONE { _mm256_testz_si256(v, mask) == 1 } else { _mm256_testz_si256(v, v) == 1 };
     // Check that all lanes use one address inside memory, and return it
     let address = |v| {
-        let first = _mm_cvtsi128_si64(_mm256_castsi256_si128(v)) as usize;
-        if !clear(_mm256_xor_si256(v, _mm256_permute4x64_epi64(v, 0))) || first > SIZE - 8 { fail(); }
+        let all = if MASKS != NONE { _mm256_permutevar8x32_epi32(v, lead) } else { _mm256_permute4x64_epi64(v, 0) };
+        let first = _mm_cvtsi128_si64(_mm256_castsi256_si128(all)) as usize;
+        if !clear(_mm256_xor_si256(v, all)) || first > SIZE - 8 { fail(); }
         first
     };
 
@@ -114,8 +124,9 @@ unsafe fn lanes<const MASKED: bool>(dirty: &[u64], scalar: f64) {
             t1 = update(t1, _mm256_xor_si256(t1, _mm256_srli_epi64(t1, 7)));
             let at = address(a1);
             if !clear(_mm256_xor_si256(_mm256_load_si256(perms.add(at * LANES) as _), read_write)) { fail(); }
-            if MASKED {
-                _mm256_maskstore_epi64(memory.add(at * LANES) as _, mask, t1);
+            if MASKS != NONE {
+                let row = memory.add(at * LANES) as *mut __m256i;
+                _mm256_store_si256(row, _mm256_blendv_epi8(_mm256_load_si256(row), t1, mask));
             } else {
                 _mm256_store_si256(memory.add(at * LANES) as _, t1);
             }
@@ -127,7 +138,7 @@ unsafe fn lanes<const MASKED: bool>(dirty: &[u64], scalar: f64) {
             asm!("/* {0} {1} */", inout(ymm_reg) a0, inout(ymm_reg) a1);
             // The addresses are small, so a signed comparison suffices here
             let less = _mm256_cmpgt_epi64(a2, a0);
-            let taken = if MASKED { _mm256_and_si256(less, mask) } else { less };
+            let taken = if MASKS != NONE { _mm256_and_si256(less, mask) } else { less };
             match _mm256_movemask_pd(_mm256_castsi256_pd(taken)) {
                 0b1111 => {}
                 0 => break,
@@ -135,7 +146,7 @@ unsafe fn lanes<const MASKED: bool>(dirty: &[u64], scalar: f64) {
             }
         }
     }
-    let name = if MASKED { "4 lanes, masked" } else { "4 lanes" };
+    let name = ["4 lanes", "4 lanes, few masks", "4 lanes, masked"][MASKS as usize];
     report(name, WORDS * PASSES * 10 * LANES, start, Some(scalar), _mm256_extract_epi64(t1, 0) as u64);
 }
 

@@ -8,6 +8,7 @@
 
 pub mod asm;
 mod graph;
+pub mod group;
 pub mod runtime;
 pub mod scalar;
 pub mod verify;
@@ -219,11 +220,18 @@ impl Engine {
         let enter: Enter = unsafe { std::mem::transmute(self.pages.exec.add(self.opts.thunks.enter)) };
         let layout = emu().memory.layout();
         let slots = emu().regs.base;
+        let start = emu().instret;
         // Jump that waits for the translation at the program counter
         let mut waiting: Option<((u64, u64), u64, usize)> = None;
         loop {
             let left = emu().next_event.saturating_sub(emu().instret).min(MAX_BUDGET);
             if left == 0 { return Ok(()); }
+            if self.opts.lanes > 1 && emu().instret > start {
+                let emu = emu();
+                if (emu.sp(), emu.pc()) >= (emu.regs.get(WAIT_SP), emu.regs.get(WAIT_PC)) {
+                    return Err(EmuExit::Meeting);
+                }
+            }
             let version = self.version(emu());
             let entry = self.translate(emu())?;
             if entry.code == 0 {
@@ -252,6 +260,10 @@ impl Engine {
                 emu().interpret_as(Activity::Undefined, block, left)?;
                 continue;
             }
+            if self.opts.lanes > 1 && left < block.insns as u64 {
+                emu().interpret_as(Activity::Budget, block, left)?;
+                continue;
+            }
             emu().publish_taint();
             emu().regs.set(RUN_TABLE, 0);
             emu().regs.set(TABLE, table);
@@ -259,18 +271,22 @@ impl Engine {
             emu().regs.set(JUMP_SOURCE, source);
 
             // With undefined bits around, the code must return after one block.
-            // A negative budget makes the next check fail.
-            let (code, budget) = match single {
-                true => (entry.code + entry.body, -(MAX_BUDGET as i64)),
-                false => (entry.code, left as i64),
+            // A negative budget makes the next check fail. Groups always enter
+            // behind the entry checks so that every call makes progress.
+            let skip_entry = single || self.opts.lanes > 1;
+            let (code, budget, skipped) = if single {
+                (entry.code + entry.body, -(MAX_BUDGET as i64), block.insns as u64)
+            } else if self.opts.lanes > 1 {
+                (entry.code + entry.body, (left - block.insns as u64) as i64, block.insns as u64)
+            } else {
+                (entry.code, left as i64, 0)
             };
             let base = emu().instret;
             if tainted && !watched {
                 emu().tainted_run = Some(TaintedRun { block: Arc::as_ptr(block) as usize, next: 0, start: base });
             }
-            // Helpers derive the instruction count from this. A single block skips
-            // the subtraction of its own length.
-            let skipped = if single { block.insns as u64 } else { 0 };
+            // Helpers derive the instruction count from this. Entering behind
+            // the budget check skips the subtraction of the block's own length.
             emu().budget_end = base.wrapping_add(budget as u64).wrapping_add(skipped);
             let Pair { first, second } = {
                 let _scope = profile::scope(Activity::Translated);
@@ -279,12 +295,7 @@ impl Engine {
             let emu = emu();
             let spent = budget.wrapping_sub(emu.regs.get(BUDGET) as i64) as u64;
             emu.jump_source = emu.regs.get(JUMP_SOURCE);
-            if single {
-                // The check that the code skipped would have subtracted these
-                emu.instret = base + spent.wrapping_add(block.insns as u64);
-            } else {
-                emu.instret = base + spent;
-            }
+            emu.instret = base + spent.wrapping_add(skipped);
             if self.opts.watch_taint { emu.sync_taint(); }
             emu.finish_tainted(emu.instret);
             profile::instructions(Activity::Translated, emu.instret - base);
@@ -296,6 +307,7 @@ impl Engine {
                     waiting = Some((version, self.generation, link.at));
                 }
                 Reason::Miss | Reason::Continue => {}
+                Reason::Meet => return Err(EmuExit::Meeting),
                 Reason::Hot => {
                     self.build_graph(emu);
                     // Either way, this back edge needs no counter anymore
@@ -306,7 +318,7 @@ impl Engine {
                         self.patch(link.detour, (code - self.pages.exec as u64) as usize);
                     }
                 }
-                Reason::Budget if single => {}
+                Reason::Budget if skip_entry => {}
                 Reason::Budget => {
                     let block = emu.translation()?;
                     emu.interpret_as(Activity::Budget, &block, emu.next_event - emu.instret)?;

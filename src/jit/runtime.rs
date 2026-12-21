@@ -26,6 +26,8 @@ pub const COUNTS: usize = MXCSR + 5;
 pub const RUN_TABLE: usize = MXCSR + 6;
 // Budget register R15 plus the block's instruction count when that block started
 pub const RUN_START: usize = MXCSR + 7;
+// Stack pointer of the meeting point where a lane of a group stops
+pub const WAIT_SP: usize = MXCSR + 8;
 pub const BUDGET: usize = MXCSR + 9;
 pub const HOST_MXCSR: usize = MXCSR + 10;
 // Last address where every access stays inside of memory
@@ -36,8 +38,13 @@ pub const TAINTED: usize = MXCSR + 12;
 // Low and high 64 bits of a copy of `taint.live` that generated code reads and
 // clears (occupies LIVE and LIVE + 1)
 pub const LIVE: usize = MXCSR + 13;
+// Program counter of the meeting point
+pub const WAIT_PC: usize = MXCSR + 15;
 // Operands for thunks
 pub const ARGS: usize = MXCSR + 16;
+// Base of the interleaved edge counter rows and the group's shared edge list
+pub const ROW_COUNTS: usize = MXCSR + 20;
+pub const GROUP_TOUCHED: usize = MXCSR + 21;
 
 // Distance of the edge counters from the slots, without lanes
 pub const COUNTS_OFFSET: i32 = ((SLOTS + HOST_SLOTS) * 8) as i32;
@@ -74,12 +81,14 @@ pub enum Reason {
     Continue,
     // The back edge of link number `arg` became hot enough to build a graph
     Hot,
+    // The lane reached or passed its meeting key
+    Meet,
 }
 
 impl Reason {
     pub fn from(number: u64) -> Self {
         use Reason::*;
-        [Link, Miss, Budget, Interpret, Stop, Error, Continue, Hot][number as usize]
+        [Link, Miss, Budget, Interpret, Stop, Error, Continue, Hot, Meet][number as usize]
     }
 }
 
@@ -96,6 +105,8 @@ pub struct Link {
 
 pub struct Options {
     pub lanes: usize,
+    // Slot of the stack pointer
+    pub sp: usize,
     // Size of guest memory
     pub size: usize,
     pub edges: bool,
@@ -144,10 +155,11 @@ impl Options {
     pub fn new(emu: &Emulator) -> Self {
         Self {
             lanes: emu.regs.bank().lanes,
+            sp: emu.arch.abi().stack_pointer,
             size: emu.memory.len(),
             edges: emu.coverage.mode == Mode::Edges,
             forgets: emu.memory.uninit() != UninitMode::Off,
-            watch_taint: emu.memory.uninit() != UninitMode::Off && emu.regs.bank().lanes == 1,
+            watch_taint: emu.memory.uninit() != UninitMode::Off,
             uninit: emu.memory.uninit(),
             has_modes: emu.arch.is_riscv() || emu.arch == Arch::Arm,
             shift: match emu.arch {
@@ -588,12 +600,17 @@ pub fn write_thunks(opts: &mut Options, origin: usize) -> Vec<u8> {
 
 // Fill in the host slots of a lane
 pub fn prepare_slots(emu: &mut Emulator) {
-    let counts = emu.regs.bank().counts(emu.memory.lane) as u64;
+    let bank = emu.regs.bank().clone();
+    let counts = bank.counts(emu.memory.lane) as u64;
     let emulator = emu as *mut Emulator as u64;
     for (slot, val) in [
         (EMU, emulator), (COUNTS, counts), (HOST_MXCSR, MXCSR_DEFAULT), (LIMIT, emu.memory.len() as u64 - 8),
     ] {
         emu.regs.set(slot, val);
+    }
+    if bank.lanes > 1 {
+        emu.regs.set(ROW_COUNTS, bank.counts(0) as u64);
+        emu.regs.set(GROUP_TOUCHED, bank.group_touched() as u64);
     }
     const { assert!(MAP_SIZE <= 1 << 16) };
 }

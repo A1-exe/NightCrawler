@@ -1,4 +1,5 @@
 use core::fmt;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::arch::Arch;
@@ -63,6 +64,8 @@ pub enum EmuExit {
     InvalidFree(VirtAddr),
     // Write to unmapped or non-writable memory
     WriteFault(VirtAddr),
+    // A lane of a group reached the place where others wait
+    Meeting,
 }
 
 impl From<MmuError> for EmuExit {
@@ -120,6 +123,8 @@ pub enum EngineKind {
     Vector,
     // Run generated code and the interpreter, and compare them
     Verify,
+    // Run groups of lanes and compare every lane with a single emulator
+    VerifyVector,
 }
 
 // State of one guest process on one lane
@@ -189,6 +194,8 @@ pub struct Emulator {
     pub engine: EngineKind,
     pub jit: Option<Box<Engine>>,
     pub blocks: Blocks,
+    // Addresses where lanes of a group may meet, so blocks end before them
+    pub joins: Option<HashSet<u64>>,
     pub scratch: Scratch,
 }
 
@@ -245,6 +252,7 @@ impl Emulator {
             engine: EngineKind::Interpreter,
             jit: None,
             blocks: Blocks::default(),
+            joins: None,
             scratch: Scratch::default(),
         }
     }
@@ -293,6 +301,7 @@ impl Emulator {
                 engine: self.engine,
                 jit: None,
                 blocks: Blocks::default(),
+                joins: (count > 1).then(HashSet::new),
                 scratch: Scratch::default(),
             }
         }).collect()
@@ -308,7 +317,7 @@ impl Emulator {
         self.fflags = other.fflags;
         if self.arch.is_riscv() { self.vector.clone_from(&other.vector); }
         if self.arch.is_x86() { self.x87.clone_from(&other.x87); }
-        self.coverage.clear();
+        if self.regs.bank().lanes == 1 { self.coverage.clear(); }
         self.jump_source = other.jump_source;
         self.instret = other.instret;
         self.process.reset(&other.process);
@@ -411,7 +420,9 @@ impl Emulator {
         let _scope = profile::scope(Activity::Lift);
         let mut builder = std::mem::take(&mut self.blocks.builder);
         let mut seen = std::mem::take(&mut self.blocks.seen);
-        let result = lift::lift(self, key.0, key.1, &mut builder, &mut seen);
+        let mut joins = self.joins.take();
+        let result = lift::lift(self, key.0, key.1, &mut builder, &mut seen, joins.as_mut());
+        self.joins = joins;
         self.blocks.builder = builder;
         self.blocks.seen = seen;
         let block = Arc::new(result?);

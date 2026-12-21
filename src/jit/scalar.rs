@@ -68,8 +68,9 @@ enum Cold {
     // Leave the instruction at `from` for another block, with the edge to report
     Go { at: Label, from: u64, target: u64, mode: Option<u64>, changes: bool, edge: Option<usize>, exit: Exit },
     Trap { at: Label, stop: u64, operand: Src, exit: Exit },
-    // The count of an edge went past 255
-    Edge { at: Label, back: Label, counter: Rm },
+    // The count of an edge went past 255, or (for groups) a hashed edge saw its
+    // first visit on this lane
+    Edge { at: Label, back: Label, counter: Rm, first: Option<(Label, Option<usize>)> },
     FixNan { at: Label, back: Label, rule: u64, operands: [Src; 3], x: u8 },
     // Evaluate an operation once more, in Rust
     Again { at: Label, back: Label, op: u64, operands: [Src; 3], x: u8 },
@@ -223,6 +224,15 @@ fn emit_block(
     let bail = gen.a.label();
     gen.a.alu_imm(Alu::Sub, 64, Rm::R(R15), block.insns as i32);
     gen.a.jump_if(Cond::Sign, bail);
+    // Groups stop at the meeting key so slower lanes can catch up
+    let meet = (opts.lanes > 1).then(|| {
+        let (at, back) = (gen.a.label(), gen.a.label());
+        gen.a.load(64, RAX, gen.slot(WAIT_SP));
+        gen.a.alu_store(Alu::Cmp, 64, gen.slot(opts.sp), RAX);
+        gen.a.jump_if(Cond::AboveEqual, at);
+        gen.a.bind(back);
+        (at, back)
+    });
     let body = gen.a.here() - origin;
     // While registers hold undefined bits, check inline whether the block may run
     let taint = opts.watch_taint.then(|| {
@@ -284,6 +294,20 @@ fn emit_block(
         gen.a.alu_imm(Alu::Add, 64, Rm::R(R15), insns);
         gen.set_slot(PC, block.pc);
         gen.leave(Reason::Continue);
+    }
+
+    if let Some((at, back)) = meet {
+        gen.mark_rare("meeting point");
+        let stop = gen.a.label();
+        gen.a.bind(at);
+        gen.a.jump_if(Cond::Above, stop);
+        gen.a.constant(RAX, block.pc);
+        gen.a.alu(Alu::Cmp, 64, RAX, gen.slot(WAIT_PC));
+        gen.a.jump_if(Cond::Below, back);
+        gen.a.bind(stop);
+        gen.a.alu_imm(Alu::Add, 64, Rm::R(R15), block.insns as i32);
+        gen.set_slot(PC, block.pc);
+        gen.leave(Reason::Meet);
     }
 
     gen.mark_rare("end of the budget");
@@ -1052,7 +1076,7 @@ impl Gen<'_> {
                 }
             }
             JumpTo => self.jump_to(op),
-            Exit if op.imm == Stop::HeapCall as u64 && self.opts.lanes == 1 => self.heap_call(op),
+            Exit if op.imm == Stop::HeapCall as u64 => self.heap_call(op),
             Exit => {
                 let operand = self.source(op.b);
                 self.put(self.slot(EXIT_ARG), operand);
@@ -1397,7 +1421,7 @@ impl Gen<'_> {
         let (data, perms) = self.locate(addr, w, slow);
         // Stores to words that no store touched since a new stack frame opened
         // happen all the time. The rare path handles aligned ones without a call.
-        let fresh = (w == 64 && self.opts.lanes == 1 && self.opts.forgets).then(|| self.a.label());
+        let fresh = (w == 64 && self.opts.forgets).then(|| self.a.label());
         // Writable, initialized, not executable, and already on the reset list
         match w {
             64 => {
@@ -1600,14 +1624,21 @@ impl Gen<'_> {
 
     // Counters count down from zero (see coverage.rs). A single lane lists a
     // hashed edge on its first visit, which the borrow shows, and does so
-    // without a branch. `None` stands for an index in RCX.
+    // without a branch. Groups check out of line whether the whole row was zero
+    // before appending to the shared list. `None` stands for an index in RCX.
     fn count_at(&mut self, counter: Rm, index: Option<usize>) {
         let (at, back) = (self.a.label(), self.a.label());
         self.a.alu_imm(Alu::Sub, 8, counter, 1);
         self.a.jump_if(Cond::Equal, at);
+        let hashed = index.is_none_or(|index| index < HASHED);
+        let first = (self.opts.lanes > 1 && hashed).then(|| {
+            let label = self.a.label();
+            self.a.jump_if(Cond::Below, label);
+            (label, index)
+        });
         self.a.bind(back);
-        self.cold.push(Cold::Edge { at, back, counter });
-        if self.opts.lanes > 1 || index.is_some_and(|index| index >= HASHED) { return; }
+        self.cold.push(Cold::Edge { at, back, counter, first });
+        if self.opts.lanes > 1 || !hashed { return; }
         self.a.load(64, RAX, mem(RBP, TOUCHED_OFFSET));
         let entry = indexed(RBP, RAX, 2, TOUCHED_OFFSET + 8);
         match index {
@@ -1808,15 +1839,19 @@ impl Gen<'_> {
                 }
                 Cold::Store { slow, back, fresh, addr, val, w, exit } => {
                     if let Some(fresh) = fresh {
-                        // RDX still holds the permissions of the word
+                        // RDX still holds the permissions of the word. For groups
+                        // `locate` already verified 8-byte alignment.
+                        let scale = self.opts.lanes as u8;
                         self.a.bind(fresh);
-                        self.a.test_imm(8, Rm::R(addr), 7);
-                        self.a.jump_if(Cond::NotEqual, slow);
+                        if scale == 1 {
+                            self.a.test_imm(8, Rm::R(addr), 7);
+                            self.a.jump_if(Cond::NotEqual, slow);
+                        }
                         self.a.alu(Alu::Cmp, 64, RDX, Rm::At(self.opts.thunks.fresh));
                         self.a.jump_if(Cond::NotEqual, slow);
                         self.a.load(64, RDX, Rm::At(self.opts.thunks.writable));
-                        self.a.store(64, indexed(R13, addr, 1, 0), RDX);
-                        self.put_store(w, indexed(R12, addr, 1, 0), val);
+                        self.a.store(64, indexed(R13, addr, scale, 0), RDX);
+                        self.put_store(w, indexed(R12, addr, scale, 0), val);
                         self.a.jump(back);
                     }
                     self.a.bind(slow);
@@ -1905,11 +1940,35 @@ impl Gen<'_> {
         }
         self.mark_rare("edge");
         for at in count..self.cold.len() {
-            let Cold::Edge { at, back, counter } = self.cold[at] else { unreachable!() };
+            let Cold::Edge { at, back, counter, first } = self.cold[at] else { unreachable!() };
             self.a.bind(at);
             // Moves leave the carry clear for the list
             self.a.store_imm(8, counter, SATURATED as i32);
             self.a.jump(back);
+            if let Some((first, index)) = first {
+                self.a.bind(first);
+                // Temporarily undo this lane's borrow to check whether the row
+                // was all zeros before the update
+                self.a.store_imm(8, counter, 0);
+                self.a.load(64, RAX, self.slot(ROW_COUNTS));
+                let row = match index {
+                    Some(index) => mem(RAX, (index * self.opts.lanes) as i32),
+                    None => indexed(RAX, RCX, self.opts.lanes as u8, 0),
+                };
+                self.a.alu_imm(Alu::Cmp, 32, row, 0);
+                self.a.store_imm(8, counter, -1);
+                self.a.jump_if(Cond::NotEqual, back);
+                self.a.load(64, RAX, self.slot(GROUP_TOUCHED));
+                self.a.load(64, RDX, mem(RAX, 0));
+                let entry = indexed(RAX, RDX, 2, 8);
+                match index {
+                    Some(index) => self.a.store_imm(16, entry, index as i32),
+                    None => self.a.store(16, entry, RCX),
+                }
+                self.a.alu_imm(Alu::Add, 64, Rm::R(RDX), 1);
+                self.a.store(64, mem(RAX, 0), RDX);
+                self.a.jump(back);
+            }
         }
         // Links that have no target yet ask the engine for it
         self.mark_rare("link");

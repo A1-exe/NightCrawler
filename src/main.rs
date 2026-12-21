@@ -159,6 +159,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Options, String>
                 "jit" => EngineKind::Jit,
                 "vector" => EngineKind::Vector,
                 "verify" => EngineKind::Verify,
+                "verify-vector" => EngineKind::VerifyVector,
                 _ => return Err(format!("unknown engine '{val}'")),
             }),
             "--mem" => opts.memory = number(&arg, val)? as usize,
@@ -217,6 +218,31 @@ fn main() {
     }
 }
 
+// Handle one exit from `emu.run()`. Returns `None` if the guest can continue,
+// or the final exit if the run is over.
+pub fn settle(
+    emu: &mut Emulator,
+    exit: EmuExit,
+    stop: impl Fn(&Emulator) -> bool,
+    mut on_uninit: impl FnMut(&mut Emulator, &EmuExit),
+) -> Option<EmuExit> {
+    let exit = match exit {
+        EmuExit::Syscall if stop(emu) => return Some(EmuExit::Syscall),
+        EmuExit::Syscall => {
+            let _scope = profile::scope_at(Activity::Syscall, emu.pc());
+            match handle_sys(emu) {
+                Ok(()) => return None,
+                Err(exit) => exit,
+            }
+        }
+        exit => exit,
+    };
+    if !matches!(exit, EmuExit::UninitFault(_) | EmuExit::UninitUse(_)) { return Some(exit); }
+    on_uninit(emu, &exit);
+    emu.accept_uninit(&exit);
+    None
+}
+
 // Run until the guest exits or fails. `stop` sees every system call first, and
 // ends the run early by returning true.
 //
@@ -229,20 +255,8 @@ pub fn run_guest(
     mut on_uninit: impl FnMut(&mut Emulator, &EmuExit),
 ) -> EmuExit {
     loop {
-        let exit = match emu.run() {
-            EmuExit::Syscall if stop(emu) => return EmuExit::Syscall,
-            EmuExit::Syscall => {
-                let _scope = profile::scope_at(Activity::Syscall, emu.pc());
-                match handle_sys(emu) {
-                    Ok(()) => continue,
-                    Err(exit) => exit,
-                }
-            }
-            exit => exit,
-        };
-        if !matches!(exit, EmuExit::UninitFault(_) | EmuExit::UninitUse(_)) { return exit; }
-        on_uninit(emu, &exit);
-        emu.accept_uninit(&exit);
+        let exit = emu.run();
+        if let Some(done) = settle(emu, exit, &stop, &mut on_uninit) { return done; }
     }
 }
 
