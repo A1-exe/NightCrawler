@@ -10,8 +10,10 @@
 // the pair selects the counter of an indirect jump in the lower half, and the
 // code lists such an edge on its first visit.
 //
-// While tracing, the emulator also records the operands of comparisons. They
-// show the fuzzer which values the program looks for.
+// While tracing, the emulator also records the operands of comparisons, and the
+// buffers that functions such as memcmp compare. They show the fuzzer which
+// values the program looks for. It also notes the comparisons that held, which
+// tells whether a change to the input satisfied the comparison it aimed at.
 
 use std::arch::x86_64::*;
 use std::collections::{HashMap, HashSet};
@@ -28,6 +30,11 @@ pub const HASHED: usize = MAP_SIZE / 2;
 // Comparisons that one instruction, and one run, may record
 const MAX_PER_INSTRUCTION: u32 = 16;
 const MAX_COMPARISONS: usize = 8192;
+// Pairs of buffers that one run may record, and the bytes kept of each
+const MAX_STRINGS: usize = 256;
+pub const MAX_STRING: usize = 256;
+// Values of comparisons that held, which one run may note
+const MAX_HELD: usize = 1 << 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -52,6 +59,12 @@ pub struct Coverage {
     pub comparisons: Vec<(u64, u64)>,
     known: HashSet<(u64, u64)>,
     per_instruction: HashMap<u64, u32>,
+    // Buffers that differed, as functions such as memcmp received them
+    pub strings: Vec<(Vec<u8>, Vec<u8>)>,
+    // How often each value took part in a comparison that held. For a buffer
+    // the key is its hash, and the count is the bytes it had in common with the
+    // other one.
+    pub held: HashMap<u64, u64>,
 }
 
 // SAFETY: `counts` leads into `bank`. A lane touches only its own counters.
@@ -67,6 +80,11 @@ pub const EDGE_SHIFT: u8 = 64 - HASHED.trailing_zeros() as u8;
 pub fn edge_index(from: u64, to: u64) -> usize {
     ((from.rotate_left(32) ^ to).wrapping_mul(EDGE_FACTOR) >> EDGE_SHIFT) as usize
 }
+
+// Site of the equality test at `pc`, whose operands count as hashed edges (see
+// `Code::Cover`). It flips the top bit of the key in `edge_index`, which an
+// indirect jump from `pc` to any real address leaves alone.
+pub fn value_site(pc: u64) -> u64 { pc ^ 1 << 31 }
 
 // Numbers of the edges of branches, shared by all threads, so that every lane
 // counts an edge in the same place
@@ -127,6 +145,8 @@ impl Coverage {
             comparisons: Vec::new(),
             known: HashSet::new(),
             per_instruction: HashMap::new(),
+            strings: Vec::new(),
+            held: HashMap::new(),
         }
     }
 
@@ -155,6 +175,8 @@ impl Coverage {
                 lane.known.clear();
                 lane.per_instruction.clear();
             }
+            lane.strings.clear();
+            lane.held.clear();
         }
     }
 
@@ -217,12 +239,28 @@ impl Coverage {
     #[cold]
     fn record(&mut self, pc: u64, a: u64, b: u64) {
         // Zero and one mostly stand for the result of an earlier comparison
+        if a == b && a > 1 && self.held.len() < MAX_HELD { *self.held.entry(a).or_default() += 1; }
         if a == b || (a <= 1 && b <= 1) || self.comparisons.len() >= MAX_COMPARISONS { return; }
         let seen = self.per_instruction.entry(pc).or_insert(0);
         if *seen < MAX_PER_INSTRUCTION && self.known.insert((a, b)) {
             *seen += 1;
             self.comparisons.push((a, b));
         }
+    }
+
+    // Record two buffers that a function such as memcmp compares, each up to the
+    // first byte that differs or as far as `MAX_STRING` bytes
+    pub fn compare_bytes(&mut self, a: &[u8], b: &[u8]) {
+        if self.mode != Mode::Trace { return; }
+        let common = a.iter().zip(b).take_while(|(x, y)| x == y).count() as u64;
+        for side in [a, b] {
+            if self.held.len() >= MAX_HELD { break; }
+            let most = self.held.entry(buffer_key(side)).or_default();
+            *most = (*most).max(common);
+        }
+        if a == b || self.strings.len() >= MAX_STRINGS { return; }
+        let pair = (a[..a.len().min(MAX_STRING)].to_vec(), b[..b.len().min(MAX_STRING)].to_vec());
+        if !self.strings.contains(&pair) { self.strings.push(pair); }
     }
 
     // Hashed edges that this lane, or another lane of its group, visited
@@ -261,6 +299,12 @@ impl Coverage {
             acc.wrapping_add((mixed ^ mixed >> 29).wrapping_mul(0xBF58_476D_1CE4_E5B9))
         })
     }
+}
+
+// Key of a buffer among the values of comparisons that held
+pub fn buffer_key(bytes: &[u8]) -> u64 {
+    let bytes = &bytes[..bytes.len().min(MAX_STRING)];
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |acc, &b| (acc ^ b as u64).wrapping_mul(0x0100_0000_01b3)) | 1 << 63
 }
 
 // Number of counters in use in the upper half, rounded up to whole vectors

@@ -4,7 +4,7 @@
 use crate::arm::{fp, neon};
 use crate::emu::{EmuExit, Emulator};
 use crate::il::fp::INT_ARM;
-use crate::il::{mask, sext, slots, Builder, Code, Helper, Stop, Val, KEEP_MODE};
+use crate::il::{mask, sext, slots, Builder, Code, Equality, Helper, Stop, Val, KEEP_MODE};
 use crate::lift::nzcv::Flags;
 use crate::lift::{fetch, FrontEnd};
 use crate::mmu::VirtAddr;
@@ -142,6 +142,7 @@ extern "C" fn crc32(a: u64, b: u64, kind: u64) -> u64 {
 
 // ARM divides by zero without a fault
 pub fn divide(b: &mut Builder, code: Code, w: u8, x: Val, y: Val) -> Val {
+    super::check_divisor(b, w, y);
     let result = b.alu(code, w, x, y);
     let (zero, none) = (b.alu_c(Code::Eq, w, y, 0), b.c(0));
     b.select(zero, none, result)
@@ -487,7 +488,8 @@ impl Aarch64 {
                 let w = if instr >> 31 != 0 { 64 } else { 32 };
                 let x = self.xw(b, w, rt);
                 let taken = b.alu_c(if field(instr, 24, 1) == 0 { Code::Eq } else { Code::Ne }, w, x, 0);
-                b.branch(taken, pc.wrapping_add(signed(instr, 5, 19) << 2), next);
+                let test = b.value_profile.then(|| Equality { w, x, y: b.c(0), gate: None });
+                b.branch_on(taken, pc.wrapping_add(signed(instr, 5, 19) << 2), next, test);
             }
             0b011011 => {
                 // TBZ, TBNZ
@@ -500,7 +502,9 @@ impl Aarch64 {
                 let target = pc.wrapping_add(signed(instr, 5, 19) << 2);
                 if instr & 15 >= 14 { return Some(target); }
                 let holds = self.flags.holds(b, instr & 15);
-                b.branch(holds, target, next);
+                // B.EQ and B.NE
+                let test = (instr & 14 == 0 && b.value_profile).then(|| self.flags.equality(b));
+                b.branch_on(holds, target, next, test);
             }
             0b101011 if instr >> 31 != 0 && instr & 0x1F_FC1F == 0x1F_0000 => {
                 let kind = field(instr, 21, 4);

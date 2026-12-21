@@ -5,7 +5,7 @@
 // turns into a plain comparison of these operands. The slots CC_OP, CC_A and
 // CC_B carry the note to the next block, where `packed` works out all flags.
 
-use crate::il::{mask, Builder, Code, Val};
+use crate::il::{mask, Builder, Code, Equality, Val};
 use crate::state::{CC_A, CC_B, CC_OP};
 
 // Values of CC_OP. For `RAW`, CC_A holds N, Z, C and V in bits 31 to 28.
@@ -244,6 +244,25 @@ impl Flags {
             Note::Float(_, equal, _) => equal,
             _ => self.bit(b, 30),
         }
+    }
+
+    // The values that Z compares, for the value profile. They come from the
+    // slots, so that a block that does not know the note finds the same ones.
+    pub fn equality(&self, b: &mut Builder) -> Equality {
+        let (op, x, y) = (b.get(CC_OP), b.get(CC_A), b.get(CC_B));
+        let (kind, wide) = (b.and_c(op, 7), b.and_c(op, WIDE));
+        let (all, half) = (b.c(!0), b.c(mask(32)));
+        let low = b.select(wide, all, half);
+        // Z tests the sum of an addition, or a result, against zero
+        let (is_add, is_sub) = (b.alu_c(Code::Eq, 64, kind, ADD), b.alu_c(Code::Eq, 64, kind, SUB));
+        let sum = b.add(64, x, y);
+        let first = b.select(is_add, sum, x);
+        let zero = b.c(0);
+        let second = b.select(is_sub, y, zero);
+        let (x, y) = (b.and(first, low), b.and(second, low));
+        // RAW holds the flags themselves
+        let gate = b.alu_c(Code::Ne, 64, kind, RAW);
+        Equality { w: 64, x, y, gate: Some(gate) }
     }
 
     // Whether a condition holds, as 0 or 1

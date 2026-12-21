@@ -1,6 +1,6 @@
 # Demo: published test programs
 
-Fuzzer authors test their tools on small programs that each hide one difficulty: a string to guess, a checksum, a use after free. This folder holds 27 such programs from three public sources, without changes. [`demo/targets.sh`](../targets.sh) fuzzes each of them for a million cases, replays every input that it saves, and prints a table. On RISC-V, all of that takes about 40 seconds.
+Fuzzer authors test their tools on small programs that each hide one difficulty: a string to guess, a checksum, a use after free. This folder holds 27 such programs from three public sources, without changes. [`demo/targets.sh`](../targets.sh) fuzzes each of them for a million cases, replays every input that it saves, and prints a table. On RISC-V, all of that takes about 45 seconds.
 
 ![The table of demo/targets.sh on RISC-V](../screenshots/targets.png)
 
@@ -14,7 +14,7 @@ demo/targets.sh riscv64 qasan SimpleTest
 
 The compilers come from [`tests/toolchains.sh`](../../tests/toolchains.sh). RISC-V uses `tests/toolchains.sh riscv64-lp64d`, whose C library runs faster in NightCrawler than Ubuntu's. The inputs land in `demo/output/targets/<architecture>/<program>/faults`. `CASES` changes the number of cases, and `CORE` the core of the session.
 
-Every program defines `LLVMFuzzerTestOneInput(data, size)`, so one harness fits all of them: each case starts at that function with a heap block of exactly the input's size (see [harness.md](../../docs/harness.md)). The script builds without optimization, so that the compiler keeps every check. Many tests announce success with `exit`, and the script renames that call to `abort` in the object file, so that it counts as a crash. LLVM's [`StandaloneFuzzTargetMain.c`](llvm/StandaloneFuzzTargetMain.c) provides `main`.
+Every program defines `LLVMFuzzerTestOneInput(data, size)`, so one harness fits all of them: each case starts at that function with a heap block of exactly the input's size (see [harness.md](../../docs/harness.md)). The script builds without optimization, so that the compiler keeps every check. It builds `SignedIntOverflowTest` with the trap mode of UndefinedBehaviorSanitizer (`-fsanitize=signed-integer-overflow -fsanitize-undefined-trap-on-error`), because a signed overflow looks like any other addition in machine code. libFuzzer runs this test with UBSan as well. Many tests announce success with `exit`, and the script renames that call to `abort` in the object file, so that it counts as a crash. LLVM's [`StandaloneFuzzTargetMain.c`](llvm/StandaloneFuzzTargetMain.c) provides `main`.
 
 ## The programs
 
@@ -52,18 +52,21 @@ Every program defines `LLVMFuzzerTestOneInput(data, size)`, so one harness fits 
 
 ## Results
 
-On RISC-V, NightCrawler reports a find for 20 of the 27 programs. Two architectures lack a C++ compiler in `tests/toolchains.sh` and run only the four C programs.
+NightCrawler reports a find for 26 of the 27 programs on each of the twelve architectures:
 
 | | riscv64 | riscv32 | aarch64 | arm | x86_64 | i386 | mips | mipsel | mips64 | mips64el | mipsn32 | mipsn32el |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Found | 20 | 20 | 17 | 19 | 20 | 19 | 21 | 22 | 3 | 3 | 23 | 22 |
-| Programs | 27 | 27 | 27 | 27 | 27 | 27 | 27 | 27 | 4 | 4 | 27 | 27 |
+| Found | 26 | 26 | 26 | 26 | 26 | 26 | 26 | 26 | 26 | 26 | 26 | 26 |
+| Programs | 27 | 27 | 27 | 27 | 27 | 27 | 27 | 27 | 27 | 27 | 27 | 27 |
 
-Every input that a session saves causes the same report again when `nightcrawler run` replays it. "Found" also counts `TimeoutTest`, whose cases end at the instruction limit.
+Every input that a session saves causes the same report again when `nightcrawler run` replays it. "Found" also counts `TimeoutTest`, whose cases end at the instruction limit. The script replays such an input with `--max-instrs 100000000` and accepts a timeout at any address, because the limit can fall anywhere in the loop.
 
-**What NightCrawler does not detect.** It has no rule for leaks or for signed overflow. Both need instrumentation from the compiler, as AddressSanitizer and UndefinedBehaviorSanitizer provide. A division by zero stops the program only where the processor or the compiler's code raises a signal for it: on x86, 32-bit ARM and MIPS. RISC-V and AArch64 return a value instead, and so does NightCrawler.
+The reports differ between guests where the machine code differs:
 
-**Comparisons that stay open.** In `MemcmpTest` and `cmplog`, the sessions keep inputs that match the first four bytes of a long `memcmp`, and then stall. `FourIndependentBranchesTest` rewards each correct letter on its own, so the corpus keeps one input with `F`, one with `U` and two with a `Z`, and an input that combines two letters reaches nothing new. The same sources give different machine code on each architecture, so the results differ as well.
+- `SignedIntOverflowTest` stops at the trap that the compiler inserted: `Breakpoint` on nine guests, and `IllegalInstruction` on x86-64, i386 and 32-bit ARM, whose compilers use an undefined instruction for it.
+- `DivTest` reports `DivideError` on eleven guests. RISC-V, AArch64 and MIPS processors return a value for a division by zero, and NightCrawler stops there anyway, unless `--divide-by-zero value` says otherwise. On 32-bit ARM, the program divides with the routine `__aeabi_idiv`, which raises `SIGFPE` before any division happens, so the report names that signal.
+
+**What NightCrawler does not detect.** `LeakTest` loses memory that it never frees. A leak does not cross a security boundary, so NightCrawler has no rule for it. [The roadmap](../../docs/roadmap.md#left-for-later) lists leak reports as an optional feature for later.
 
 ## Sources
 

@@ -1807,6 +1807,7 @@ impl Gen<'_> {
             Store => self.store(op),
             Forget => self.forget(op),
             Helper => self.helper(op),
+            Cover => self.cover(op),
             Branch | Leave => self.branch(op),
             Trap => self.trap(op),
             Jump => self.jump(op),
@@ -2492,7 +2493,7 @@ impl Gen<'_> {
             self.a.constant(RAX, EDGE_FACTOR);
             self.a.imul(64, RCX, Rm::R(RAX));
             self.a.shift_imm(Shift::Shr, 64, Rm::R(RCX), EDGE_SHIFT);
-            self.count_row(indexed(RBP, RCX, 4, ROW_COUNTS_OFFSET), None);
+            self.count_row(indexed(RBP, RCX, 4, ROW_COUNTS_OFFSET), None, Rm::At(self.vt.minus_one));
         }
         let plain_split = (self.sp_may_diverge || (self.mode_may_diverge && self.opts.has_modes)).then(|| self.a.label());
         if self.sp_may_diverge { self.check_agreement(self.opts.sp, plain_split.unwrap()); }
@@ -2885,14 +2886,41 @@ impl Gen<'_> {
 
     fn count_edge(&mut self, index: usize) {
         let row = mem(RBP, ROW_COUNTS_OFFSET + (index * LANES) as i32);
-        self.count_row(row, Some(index));
+        self.count_row(row, Some(index), Rm::At(self.vt.minus_one));
     }
 
-    fn count_row(&mut self, row: Rm, index: Option<usize>) {
+    // Count an equality test for each lane whose gate is open. The lanes may
+    // count in different rows, so each one finds its own from its value in ARGS.
+    fn cover(&mut self, op: &Op) {
+        if !self.opts.edges { return; }
+        let gated = self.known(op.b).is_none();
+        self.write_args([op.a, if gated { op.b } else { NO_OPERAND }, NO_OPERAND]);
+        for lane in 0..LANES {
+            let skip = self.a.label();
+            if gated {
+                self.a.alu_imm(Alu::Cmp, 64, self.lane_slot(ARGS + 1, lane), 0);
+                self.a.jump_if(Cond::Equal, skip);
+            }
+            // Minus one in the counter of this lane alone
+            let step = self.const_u64(0xFF << (8 * lane));
+            self.a.load(64, RCX, self.lane_slot(ARGS, lane));
+            self.a.constant(RAX, op.imm.rotate_left(32));
+            self.a.alu(Alu::Xor, 64, RCX, Rm::R(RAX));
+            self.a.constant(RAX, EDGE_FACTOR);
+            self.a.imul(64, RCX, Rm::R(RAX));
+            self.a.shift_imm(Shift::Shr, 64, Rm::R(RCX), EDGE_SHIFT);
+            self.count_row(indexed(RBP, RCX, 4, ROW_COUNTS_OFFSET), None, step);
+            self.a.bind(skip);
+        }
+    }
+
+    // Add `step` to a row of counters, with saturation. A row that was all zero
+    // before goes to the list of hashed edges.
+    fn count_row(&mut self, row: Rm, index: Option<usize>, step: Rm) {
         let hashed = index.is_none_or(|i| i < HASHED);
         self.a.vmov_from(32, Y_TEMP, row);
         if hashed { self.a.vptest(false, Y_TEMP, Rm::R(Y_TEMP)); }
-        self.a.vop(false, 0xEC, Y_TEMP, Y_TEMP, Rm::At(self.vt.minus_one));
+        self.a.vop(false, 0xEC, Y_TEMP, Y_TEMP, step);
         self.a.vmov_to(32, row, Y_TEMP);
         if hashed {
             let (at, back) = (self.a.label(), self.a.label());

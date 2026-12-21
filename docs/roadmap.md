@@ -1,6 +1,6 @@
 # Roadmap
 
-**Status:** Branch `main` holds all six steps, the [profile of the whole system](#profile-of-the-whole-system) and two later rounds: [most instructions in vector code](#most-instructions-in-vector-code) and [groups in everyday use](#groups-in-everyday-use). The last one also added [snapshots at any place](harness.md). Steps 3 and 4 miss their speed targets on real programs, and the measurements of step 6 speak against all three of its ideas. No step is open.
+**Status:** Branch `main` holds all six steps, the [profile of the whole system](#profile-of-the-whole-system) and three later rounds: [most instructions in vector code](#most-instructions-in-vector-code), [groups in everyday use](#groups-in-everyday-use) and [fewer misses on test programs](#fewer-misses-on-test-programs). The second of them also added [snapshots at any place](harness.md). Steps 3 and 4 miss their speed targets on real programs, and the measurements of step 6 speak against all three of its ideas. No step is open.
 
 NightCrawler runs programs for RISC-V, ARM, x86 and MIPS, each with 32 and 64 bits, on an interpreter and a scalar JIT. The work ahead makes it faster. Six steps lead there, in this order, and each one ends with numbers that a command can check.
 
@@ -355,6 +355,54 @@ Three faults came to light:
 The same round added `--snapshot`, `--input` and `--until`. A case can start at any function or address, receive its input in stdin, a file, a buffer or global memory, and end when the function returns. [harness.md](harness.md) explains the options, and [targets.md](targets.md) shows what else makes a target fast. On the JSON parser, a snapshot at `parse_value` doubles the speed.
 
 The tests run nine harnesses on `tests/guest/harness.c` with every engine and replay each crash. Eight of them also ran on all twelve guests, where every engine gave the same results and every crash replayed.
+
+## Fewer misses on test programs
+
+[`demo/targets.sh`](../demo/targets/README.md) fuzzes 27 test programs from LLVM, LibAFL and Google on each guest. Before this round, NightCrawler missed 4 to 10 of them on each guest that built all 27. The two MIPS guests with 64-bit pointers built only the 4 programs in C, and missed one of those. Each miss pointed at something that the emulator or the fuzzer lacked:
+
+| Cause | Change |
+| --- | --- |
+| The string functions of glibc compare words or vectors, so their operands rarely match bytes of the input | [`src/routines.rs`](../src/routines.rs) hooks `memcmp`, `strcmp` and nine related functions, also their IFUNC versions behind the GOT, and records the buffers that they compare |
+| A byte loop reaches the same coverage bucket after five matching bytes as after four, and four separate checks that each set one bit only count together | The solver follows a chain of solved inputs that satisfy more comparisons, up to 64 steps |
+| The halves of a 64-bit comparison on a 32-bit guest decide one branch together, and so do the pieces of a vector comparison | The solver writes two operands that lie side by side in the input at once |
+| A big-endian guest loads the bytes of a string in reverse order, and solved operands left out their short forms | The solver also writes text in big-endian order and in the fewest bytes that hold the value |
+| Library functions read whole words, so `word` mode accepted unwritten bytes behind a string | The hooks check the bytes that decide the result of each call |
+| A function that calls no other keeps its variables below the stack pointer on x86-64, where earlier calls left data that counted as written | Each `call` forgets the 128 bytes below the new stack pointer |
+| RISC-V, AArch64, 32-bit ARM and MIPS processors return a value for a division by zero | `--divide-by-zero fault`, the default, stops there with `DivideError` |
+| A loop without end gave no saved input | Timeouts count as faults, up to eight per session |
+| A signed overflow looks like any other addition | The demo builds that test with the trap mode of UBSan, as libFuzzer's tests use UBSan |
+| [`tests/toolchains.sh`](../tests/toolchains.sh) installed only the C compiler for mips64 and mips64el | It also installs Debian's `g++-14` and `libstdc++` for both |
+
+The mutator also follows the havoc stage of AFL and LibAFL more closely now. It inverts and negates bytes, writes AFL's interesting values in 1, 2, 4 and 8 bytes, fills and swaps blocks, takes a block from the same place in another input, and splices two inputs. `--dictionary` reads tokens in the format of AFL and libFuzzer. I ported these mutations instead of linking LibAFL, because its mutators expect LibAFL's own types for inputs and state. On the JSON parser, the new mutator made no measurable difference: 1,574 edges against 1,585 for the old one, over three seeds of 80,000 cases.
+
+`--value-profile on` adds the signal that the trial of [step 6](#coverage-from-comparisons-and-registers) measured, now in every engine. Each branch on equality counts how many bytes its two operands share, in the hashed half of the coverage map. The lifters name the operands from the instruction or from the flag slots, not from the IL of the block. A group cuts blocks at other places than a single lane does, and both must count the same values. A test program compares `value ^ key` with a magic number, where the key lies in a volatile variable, so the solver cannot copy the answer into the input. With the option off, no session found the crash in 5,000,000 cases on arm, aarch64 and i386, or in 20,000,000 on riscv64 and x86_64. With it on, seed 1 found it after this many cases, built with `-O2`:
+
+| riscv64 | arm | aarch64 | i386 | x86_64 | mips64 | mipsel |
+| --- | --- | --- | --- | --- | --- | --- |
+| 17,890 | 37,465 | 77,023 | 83,779 | 162,023 | 21,050 | 340,377 |
+
+With the option off, the IL stays as it was, and the JSON parser reaches the same edges as before. With it on, the parser's sessions take about 30% longer with `jit` and 40% longer with groups. `--engine verify` and `--engine verify-vector` agree with the interpreter on seven guests with the option on. Some branches do not count yet: the branch-likely instructions of MIPS, a MIPS branch whose delay slot needs a helper, `tbz` and `tbnz` on AArch64, `loop` and `jrcxz` on x86, and instructions that test a condition without a branch.
+
+**What it reached.** Each guest now reports 26 of the 27 programs, and every saved input causes the same report again on replay. The one miss, `LeakTest`, needs a rule for leaks.
+
+**What it cost.** The first version of the chain halved the speed of the JSON parser. Each step ran every solution of the input again, and the probes that look for progress run in the interpreter, which took about 200 cycles per instruction against 5 for translated code. In `StrncmpTest`, two comparisons also kept a chain alive by taking turns: one input satisfied `strncmp(S, "123", 8)`, the next one `strncmp(S, "01234567", 8)`. Now only the entry tries all of its solutions, a later step tries its probes, progress must beat the best count of the whole chain, and probes may use a 2,048th of a worker's instructions plus 100,000. Every guest still finds all 26 programs with half the allowance and half the share.
+
+The string hooks cost time as well. The JSON parser calls `strlen` about 259,000 times in 80,000 cases, and each check of the string took 222 cycles. The check now compares both buffers side by side, starts with small pieces, and finds the end of a heap block in one pass over the permissions, which brought it to 178 cycles, measured with a read of the time-stamp counter on either side.
+
+Single sessions of the parser vary by up to 10% in speed, so the comparison pairs the builds: for each seed, both run on the same core, one after the other, in alternating order. On the JSON parser, 80,000 cases, the mean of seeds 1 to 8 against commit `8a9a26c`:
+
+| Engine | Cases per second before | After | Edges before | After |
+| --- | --- | --- | --- | --- |
+| `jit` | 61,677 | 61,796 | 1,571 | 1,585 |
+| `auto` | 59,717 | 60,278 | 1,571 | 1,585 |
+
+Four such pairs ran at a time on separate cores. After the value profile joined the build, a second paired run with the option off gave 30,529 against 30,960 cases per second with `jit`, and 30,031 against 29,888 with `auto`. Another program kept the machine busy during that run, so only the ratios count.
+
+### Left for later
+
+- **Leak reports.** The heap layer knows every live block, so the end of a case could report blocks that no register and no word of memory points to. A leak does not cross a security boundary, so this belongs behind an option, off by default.
+- **Grammars.** LibAFL offers Nautilus, which mutates derivation trees of a context-free grammar, and Gramatron, which walks an automaton built from one. Both need a grammar for each target and inputs that are trees or paths instead of bytes. The corpus, the trimming and the solver would all have to learn that form. A dictionary covers keywords today.
+- **Value profile by default.** The trial of [step 6](#coverage-from-comparisons-and-registers) measured fewer edges on the JSON parser and Lua with such a signal, so `--value-profile` stays off. A default would need a way to keep its corpus entries from crowding out the others, for example a smaller share of the cases for them.
 
 ## Measurements
 

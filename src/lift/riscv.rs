@@ -7,7 +7,7 @@
 use crate::arch::Arch;
 use crate::emu::{EmuExit, Emulator};
 use crate::il::fp::{INT_RISCV, NAN_CANONICAL};
-use crate::il::{slots, Builder, Code, Helper, Stop, Val, KEEP_MODE};
+use crate::il::{slots, Builder, Code, Equality, Helper, Stop, Val, KEEP_MODE};
 use crate::lift::{fetch, FrontEnd};
 use crate::riscv::rvc;
 use crate::state::{FP, RESERVED, RESERVED_SIZE};
@@ -79,6 +79,8 @@ impl Riscv {
     fn alu(&self, b: &mut Builder, funct7: u32, funct3: u32, x: Val, y: Val) -> Option<Val> {
         let w = self.xlen;
         let wide = w == 64;
+        // DIV, DIVU, REM and REMU
+        if funct7 == 0x01 && funct3 >= 4 { super::check_divisor(b, w, y); }
         Some(match (funct7, funct3) {
             /* ADD */ (0x00, 0) => b.add(w, x, y),
             /* SUB */ (0x20, 0) => b.sub(w, x, y),
@@ -188,6 +190,7 @@ impl Riscv {
     // Instructions of RV64 that work on 32 bits
     fn alu_32(&self, b: &mut Builder, funct7: u32, funct3: u32, x: Val, y: Val) -> Option<Val> {
         let (low, other) = (b.zext(32, x), b.zext(32, y));
+        if funct7 == 0x01 && funct3 >= 4 { super::check_divisor(b, 32, other); }
         let val = match (funct7, funct3) {
             /* ADDW */ (0x00, 0) => b.add(32, x, y),
             /* SUBW */ (0x20, 0) => b.sub(32, x, y),
@@ -427,7 +430,9 @@ impl FrontEnd for Riscv {
                 let (x, y) = (self.x(b, rs1), self.x(b, rs2));
                 // BGE and BGEU compare the other way around
                 let taken = if funct3 & 5 == 5 { b.alu(code, w, y, x) } else { b.alu(code, w, x, y) };
-                b.branch(taken, relative((offset as i32) << 19 >> 19), next);
+                // BEQ and BNE
+                let test = (funct3 < 2 && rs1 != rs2).then_some(Equality { w, x, y, gate: None });
+                b.branch_on(taken, relative((offset as i32) << 19 >> 19), next, test);
             }
             /* Loads */ 0x03 if funct3 < 7 && (w == 64 || !matches!(funct3, 3 | 6)) => {
                 let base = self.x(b, rs1);

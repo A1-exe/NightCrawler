@@ -9,7 +9,7 @@
 use crate::arch::{Arch, MipsAbi};
 use crate::emu::{EmuExit, Emulator};
 use crate::il::fp::{INT_ARM, INT_MIPS, INT_ROUND, NAN_ARM, NAN_MIPS};
-use crate::il::{mask, sext, slots, Builder, Code, Helper, Stop, Val};
+use crate::il::{mask, sext, slots, Builder, Code, Equality, Helper, Stop, Val};
 use crate::lift::{fetch, FrontEnd};
 use crate::mips::{self, call_to_int};
 use crate::mmu::PARTIAL;
@@ -38,6 +38,8 @@ struct Branch {
     target: Target,
     // The delay slot runs only if the branch is taken
     likely: bool,
+    // Operands of BEQ and BNE, from before the delay slot
+    test: Option<Equality>,
 }
 
 #[derive(Clone, Copy)]
@@ -265,7 +267,7 @@ impl Mips {
             self.set_r(b, reg, next);
         };
         let w = self.bits();
-        let always = |target| Some(Branch { cond: None, target, likely: false });
+        let always = |target| Some(Branch { cond: None, target, likely: false, test: None });
         match instr >> 26 {
             0 if matches!(instr & 0x3F, 8 | 9) => {
                 // JR and JALR
@@ -280,7 +282,7 @@ impl Mips {
                 let cond = if rt & 1 != 0 { b.flip(negative) } else { negative };
                 if rt & 0x10 != 0 { link(b, 31); }
                 let cond = if rs == 0 && rt & 1 != 0 { None } else { Some(cond) };
-                Some(Branch { cond, target: Target::Fixed(near), likely: rt & 2 != 0 })
+                Some(Branch { cond, target: Target::Fixed(near), likely: rt & 2 != 0, test: None })
             }
             2 | 3 => {
                 let target = pc.wrapping_add(4) & !0xFFF_FFFF | ((instr & 0x3FF_FFFF) << 2) as u64;
@@ -299,13 +301,14 @@ impl Mips {
                     _ => b.alu(Code::LtS, w, y, x),
                 };
                 let cond = if op & 3 == 0 && rs == rt || op & 3 == 2 && rs == 0 { None } else { Some(cond) };
-                Some(Branch { cond, target: Target::Fixed(near), likely: op & 0x10 != 0 })
+                let test = (op & 2 == 0 && rs != rt).then_some(Equality { w, x, y, gate: None });
+                Some(Branch { cond, target: Target::Fixed(near), likely: op & 0x10 != 0, test })
             }
             17 if rs == 8 => {
                 // BC1F and BC1T
                 let code = self.condition(b, field(instr, 18, 3));
                 let cond = if instr >> 16 & 1 != 0 { b.alu_c(Code::Ne, 64, code, 0) } else { b.alu_c(Code::Eq, 64, code, 0) };
-                Some(Branch { cond: Some(cond), target: Target::Fixed(near), likely: instr >> 17 & 1 != 0 })
+                Some(Branch { cond: Some(cond), target: Target::Fixed(near), likely: instr >> 17 & 1 != 0, test: None })
             }
             _ => None,
         }
@@ -325,6 +328,8 @@ impl Mips {
     // where the translation continues.
     fn take(&self, b: &mut Builder, branch: Branch, slot: u32, pc: u64) -> u64 {
         let next = pc.wrapping_add(8);
+        // A likely branch counts no test: lanes of a group that disagree there
+        // run the whole instruction again, and would count it twice
         if let (true, Some(cond), Target::Fixed(target)) = (branch.likely, branch.cond, branch.target) {
             let skip = b.flip(cond);
             b.branch(skip, next, target);
@@ -348,7 +353,7 @@ impl Mips {
                 let chosen = b.select(cond, target, next);
                 b.jump_to(chosen);
             }
-            (Some(cond), Target::Fixed(target)) => b.branch(cond, target, next),
+            (Some(cond), Target::Fixed(target)) => b.branch_on(cond, target, next, branch.test),
             (Some(_), Target::Register(_)) => unreachable!("such a branch does not exist"),
         }
         next
@@ -525,6 +530,7 @@ impl Mips {
             }
             26 | 27 | 30 | 31 => {
                 let (x, y) = (self.rw(b, w, rs), self.rw(b, w, rt));
+                super::check_divisor(b, w, y);
                 let codes = if function & 1 == 0 { [Code::DivS, Code::RemS] } else { [Code::DivU, Code::RemU] };
                 let [quotient, rest] = codes.map(|code| b.alu(code, w, x, y));
                 self.set_product(b, w, rest, quotient);

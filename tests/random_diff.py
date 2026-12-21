@@ -1014,7 +1014,7 @@ def main():
         unsupported = []
         while True:
             program = build(arch, cases, args.seed, work)
-            actual = subprocess.run([args.binary, "run", "--engine", args.engine, "--uninit", "off", "--sysroot", sysroot,
+            actual = subprocess.run([args.binary, "run", "--engine", args.engine, "--uninit", "off", "--divide-by-zero", "value", "--sysroot", sysroot,
                                      program], capture_output=True, timeout=1200)
             if actual.returncode == 0: break
             message = actual.stderr.decode()

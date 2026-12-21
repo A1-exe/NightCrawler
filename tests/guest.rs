@@ -218,7 +218,7 @@ fn fuzzer_labels_each_crash() {
     let output = run(Command::new(NIGHTCRAWLER)
         .args(["fuzz", "--cases", "400", "--max-instrs", "1000000"]).arg(&program), b"");
     let text = String::from_utf8_lossy(&output.stdout);
-    for label in ["WriteFault(VirtAddr(4141414141414141))", "WriteFault(VirtAddr(0))", "Signal(6)", "ExecFault"] {
+    for label in ["WriteFault(VirtAddr(4141414141414141))", "WriteFault(VirtAddr(0))", "SIGABRT (signal 6)", "ExecFault"] {
         assert!(text.contains(label), "missing {label} in:\n{text}");
     }
     let last = text.lines().last().unwrap();
@@ -288,8 +288,23 @@ fn feedback_solves_comparisons() {
         let program = compile("magic.c", flags);
         let arguments = ["--cases", "200000", "--uninit", "off"];
         let text = fuzz(&program, &arguments);
-        assert!(text.contains("New fault: Signal(6)"), "{flags:?}:\n{text}");
+        assert!(text.contains("New fault: SIGABRT (signal 6)"), "{flags:?}:\n{text}");
         // One core with one seed repeats the whole session
+        assert_eq!(text, fuzz(&program, &arguments), "{flags:?}");
+    }
+}
+
+// The input meets the magic number only through an exclusive or, so no operand
+// of the comparison shows up in it. The bytes that the operands share lead the
+// way instead.
+#[test]
+fn value_profile_finds_a_magic_number_behind_a_xor() {
+    if !tools_present() { return; }
+    for flags in [&[][..], &["-O2"]] {
+        let program = compile("value_profile.c", flags);
+        let arguments = ["--cases", "400000", "--max-len", "64", "--value-profile", "on"];
+        let text = fuzz(&program, &arguments);
+        assert!(text.contains("New fault: SIGABRT (signal 6)"), "{flags:?}:\n{text}");
         assert_eq!(text, fuzz(&program, &arguments), "{flags:?}");
     }
 }
@@ -306,7 +321,7 @@ fn sessions_continue_from_their_output() {
     assert!(found >= 5, "{found} inputs");
     // The saved input reproduces the crash
     let fault = std::fs::read_dir(root.join("faults")).unwrap().next().unwrap().unwrap().path();
-    assert!(fault.file_name().unwrap().to_str().unwrap().starts_with("Signal-"));
+    assert!(fault.file_name().unwrap().to_str().unwrap().starts_with("SIGABRT-"));
     let replay = nightcrawler("off", &program, &std::fs::read(&fault).unwrap());
     assert_eq!(replay.status.code(), Some(128 + 6));
     // A few cases suffice to load the corpus again
@@ -398,16 +413,16 @@ fn harnesses_place_inputs_at_any_snapshot() {
     let path = "/tmp/an input that no file of the host holds";
     let file = format!("file:{path}");
     let harnesses: [(&[&str], &[&str], &[u8], &str); 9] = [
-        (&["--until", "exit"], &[], b"?", "Signal(6)"),
+        (&["--until", "exit"], &[], b"?", "SIGABRT (signal 6)"),
         (&["--snapshot", "parse", "--input", "pointer=arg0,length=arg1"], &[], b"PK", "ReadFault"),
         (&["--snapshot", "parse@3", "--input", "pointer=a0,length=a1", "--until", "return"], &[], b"PK", "ReadFault"),
-        (&["--snapshot", "parse_line", "--input", "pointer=arg0,zero"], &[], b"<", "Signal(6)"),
+        (&["--snapshot", "parse_line", "--input", "pointer=arg0,zero"], &[], b"<", "SIGABRT (signal 6)"),
         (&["--snapshot", "parse_price", "--input", "pointer=arg0,end=arg1"], &[], b"$", "ReadFault"),
         (&["--snapshot", "serve", "--input", "pointer=[[arg0]+8],length=[[arg0]+4]:4"], &[], b"PK", "ReadFault"),
         (&["--input", &file, "--until", "parse"], &[path], b"#", "ReadFault"),
-        (&["--snapshot", "handle_packet", "--input", "at=packet,length=[packet_size]:4"], &[], b"N", "Signal(6)"),
+        (&["--snapshot", "handle_packet", "--input", "at=packet,length=[packet_size]:4"], &[], b"N", "SIGABRT (signal 6)"),
         // Every round of a loop is one case
-        (&["--snapshot", "handle_packet@9", "--input", "at=packet,length=[packet_size]:4", "--until", "handle_packet"], &[], b"N", "Signal(6)"),
+        (&["--snapshot", "handle_packet@9", "--input", "at=packet,length=[packet_size]:4", "--until", "handle_packet"], &[], b"N", "SIGABRT (signal 6)"),
     ];
     for (options, arguments, start, fault) in harnesses {
         let text = session("jit", "4000", options, arguments);
@@ -418,7 +433,7 @@ fn harnesses_place_inputs_at_any_snapshot() {
         assert_eq!(text, session("vector", "4000", options, arguments), "{options:?}");
 
         // The same options replay a crash
-        let kind = fault.split('(').next().unwrap();
+        let kind = fault.split([' ', '(']).next().unwrap();
         let crash = std::fs::read_dir(root.join("faults")).unwrap().map(|entry| entry.unwrap().path())
             .find(|path| path.file_name().unwrap().to_str().unwrap().starts_with(kind)).unwrap();
         let input = std::fs::read(crash).unwrap();

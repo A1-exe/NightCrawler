@@ -33,6 +33,7 @@ The host must run Linux on an x86-64 processor with AVX2, FMA, BMI, LZCNT and PO
 | --- | --- | --- |
 | `--uninit <off\|word\|precise\|strict>` | `word` | Sets the policy for reads of uninitialized memory |
 | `--heap <on\|off>` | `on` | Intercepts `malloc`, `free`, and related calls to check heap bounds and lifetimes |
+| `--divide-by-zero <fault\|value>` | `fault` | Stops the guest with `DivideError` at an integer division by zero. RISC-V, AArch64, 32-bit ARM and MIPS processors return a value instead, which `value` keeps |
 | `--sysroot <dir>` | First existing candidate | Sets the root directory for guest shared libraries and shadowed system paths |
 | `--mem <MiB>` | `64` | Sets guest memory beyond the program, or caps allocations inside a 32-bit guest's 4 GiB window |
 | `--engine <auto\|vector\|jit\|interpreter\|verify\|verify-vector>` | `auto` | Chooses the execution engine for both `fuzz` and `run` |
@@ -45,6 +46,8 @@ The host must run Linux on an x86-64 processor with AVX2, FMA, BMI, LZCNT and PO
 | `--corpus <dir>` | None | (`fuzz`) Loads initial seed files from `<dir>` in sorted name order |
 | `--output <dir>` | None | (`fuzz`) Saves corpus entries to `<dir>/corpus` and fault inputs to `<dir>/faults`; later runs resume from `<dir>/corpus` |
 | `--max-len <n>` | `4096` | (`fuzz`) Caps fuzz input length in bytes |
+| `--value-profile <on\|off>` | `off` | (`fuzz`) Counts how many bytes the two operands of a branch on equality share, as extra coverage (see [Fuzzing](#fuzzing)) |
+| `--dictionary <file>` | None | (`fuzz`) Adds tokens to insert into inputs. The file uses the format of AFL and libFuzzer: one `"value"` or `name="value"` per line, with `\xNN` for any byte |
 | `--cores <all\|list>` | First two cores | (`fuzz`) Starts one worker for each core and pins it there. `all` takes every core that the process may use, and a list such as `0,2,4-7` names single cores and ranges |
 | `--cases <n>` | Unlimited | (`fuzz`) Stops the session after `<n>` cases |
 | `--seed <n>` | Host `rdtsc` | (`fuzz`) Seeds the RNG; equal seeds with a single core repeat a session exactly |
@@ -73,14 +76,22 @@ nightcrawler fuzz --snapshot parse --input pointer=arg0,length=arg1 --output ses
 
 [docs/harness.md](docs/harness.md) explains how to pick a snapshot and pair it with an input in stdin, a file, or memory. [docs/targets.md](docs/targets.md) shows which compiler flags and which parts of a program cost the most speed.
 
-Conditional branches and indirect jumps report edge coverage. When an input hits new edges, the worker trims unused bytes, adds it to the shared corpus, and replays it under tracing to solve recorded comparisons and harvest tokens. Magic numbers, strings, and length checks therefore seldom block progress.
+Conditional branches and indirect jumps report edge coverage. When an input hits new edges, the worker trims unused bytes and adds it to the shared corpus. It then replays the input under tracing, which records the operands of comparisons and the buffers that reach `memcmp`, `bcmp`, `__memcmpeq`, `strcmp`, `strncmp`, `strcasecmp`, `strncasecmp`, `strlen`, `strnlen`, `strstr` and `memmem`. The solver writes each operand into the input in place of the other: in either byte order, as decimal text, and for two neighbouring operands at once, which covers both halves of a 64-bit comparison on a 32-bit guest. Magic numbers, strings, and length checks therefore seldom block progress.
+
+Some checks pay off only together: four letters that each set one bit, or a byte loop in which the fifth matching byte reaches no new edge. For these, a solved input counts as progress if the value that it aims at holds in more comparisons than in any earlier input of the chain. The worker follows such a chain for up to 64 steps. Tracing runs in the interpreter, so the chains of a worker may take only a 2,048th of its instructions, plus 100,000 at the start.
+
+Between these steps, the mutator changes inputs as the havoc stage of AFL and LibAFL does. It flips, sets and adjusts bytes and integers, uses their lists of interesting values, inserts, deletes, fills and swaps blocks, takes pieces of other inputs, and inserts the tokens that the solver collected. `--dictionary` adds tokens of your own.
+
+The solver cannot undo a calculation, so a magic number behind an exclusive or with a key in memory stays out of its reach. `--value-profile on` helps there: every branch on equality also counts how many bytes its two operands share, so an input that gets one more byte right reaches new coverage. The option costs about 30% of the speed on the JSON parser, and an earlier trial measured fewer edges with such a signal on real programs, so it stays off by default.
 
 ```sh
 nightcrawler fuzz --corpus seeds --output session ./program
 nightcrawler run ./program < session/faults/WriteFault-11f48
 ```
 
-With `--output`, the fuzzer stores corpus files in `session/corpus` (using each input's 64-bit FNV-1a hash as the file name) and saves one trimmed reproducer per unique fault kind and address in `session/faults`. File names carry the fault kind and hexadecimal address (using the jump source for `ExecFault`). Starting another session with the same directory reloads its corpus. Without `--output`, NightCrawler writes no files.
+With `--output`, the fuzzer stores corpus files in `session/corpus` (using each input's 64-bit FNV-1a hash as the file name) and saves one trimmed reproducer per unique fault kind and address in `session/faults`. File names carry the fault kind and hexadecimal address (using the jump source for `ExecFault`). A signal goes by its name, as in `SIGABRT-11f48`, and the reports add its number: `SIGABRT (signal 6)`. Starting another session with the same directory reloads its corpus. Without `--output`, NightCrawler writes no files.
+
+A case that uses up its instructions counts as a timeout. A session saves the first eight places where that happens as `Timeout-<address>` faults, without trimming them. Replay such an input with `--max-instrs`, because the guest does not end on its own, and expect it to stop at another address in the same loop.
 
 ## Guests
 | Architecture | Supported | Lacks |
@@ -116,6 +127,8 @@ NightCrawler also tracks which bytes the guest wrote. Compilers copy padding ins
 | `strict` | Reports every load of an unwritten byte, harmless or not |
 
 A report never stops the guest, and the fuzzer counts these cases apart from crashes.
+
+The string functions listed under [Fuzzing](#fuzzing) read whole words or vectors, so `word` mode would accept the unwritten bytes behind a string. NightCrawler therefore checks their buffers when they start. Under `word` and `precise`, a call whose result depends on an unwritten byte reports `UninitUse` at that byte. On x86-64, every `call` also forgets the 128 bytes below the new stack pointer, where a function that calls no other may keep its variables without moving the stack pointer. Data that an earlier call left there no longer counts as written.
 
 Some functions of glibc cause false reports, because they decide branches with bytes behind the end of a string and correct the result later. I know of `strchr` and `strcmp` on i386 and of `strspn` and `strcspn` on AArch64.
 

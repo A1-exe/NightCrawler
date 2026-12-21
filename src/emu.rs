@@ -7,6 +7,7 @@ use crate::coverage::Coverage;
 use crate::files::{FileType, Files};
 use crate::hash::FastMap;
 use crate::heap::HeapCall;
+use crate::routines::Routine;
 use crate::il::interp::Scratch;
 use crate::il::{Block, Builder, Stop};
 use crate::jit::Engine;
@@ -27,7 +28,8 @@ pub enum EmuExit {
     SyscallError(String),
     // Clean exit with a status code
     Exit(i32),
-    // The program received a signal without a handler, as abort() sends it
+    // The program received a signal without a handler, as abort() sends it.
+    // The number is that of the guest's architecture.
     Signal(i32),
     // Every thread waits for another one
     Deadlock,
@@ -68,6 +70,25 @@ pub enum EmuExit {
     Arrived,
     // A lane of a group reached the place where others wait
     Meeting,
+}
+
+impl EmuExit {
+    // How reports name this exit: a signal by its name and number, anything
+    // else as it is
+    pub fn describe(&self, arch: Arch) -> String {
+        match self {
+            EmuExit::Signal(signal) => format!("{} (signal {signal})", arch.signal_name(*signal)),
+            exit => format!("{exit:x?}"),
+        }
+    }
+
+    // The kind of the exit, which starts the names of fault files
+    pub fn kind(&self, arch: Arch) -> String {
+        match self {
+            EmuExit::Signal(signal) => arch.signal_name(*signal),
+            exit => format!("{exit:?}").split('(').next().unwrap_or_default().to_string(),
+        }
+    }
 }
 
 impl From<MmuError> for EmuExit {
@@ -180,6 +201,15 @@ pub struct Emulator {
     // Whether to serve malloc and free, and the functions that this replaces
     pub check_heap: bool,
     pub heap_calls: FastMap<usize, HeapCall>,
+    // String functions whose arguments the emulator looks at (see routines.rs)
+    pub routine_calls: FastMap<usize, Routine>,
+    // Whether an integer division by zero stops the guest on processors that do
+    // not trap
+    pub divide_faults: bool,
+    // Whether branches on equality also count the bytes that their operands
+    // share. It stays the same for the life of the process, so translations
+    // never mix.
+    pub value_profile: bool,
     // Addresses that stop the guest, each with the lowest stack pointer at which
     // it does so
     pub marks: Vec<(u64, u64)>,
@@ -260,6 +290,9 @@ impl Emulator {
             process: Process::new(),
             check_heap: true,
             heap_calls: FastMap::default(),
+            routine_calls: FastMap::default(),
+            divide_faults: true,
+            value_profile: false,
             marks: Vec::new(),
             marks_from: u64::MAX,
             passed: None,
@@ -313,6 +346,9 @@ impl Emulator {
                 process: self.process.clone(),
                 check_heap: self.check_heap,
                 heap_calls: self.heap_calls.clone(),
+                routine_calls: self.routine_calls.clone(),
+                divide_faults: self.divide_faults,
+                value_profile: self.value_profile,
                 marks: self.marks.clone(),
                 marks_from: self.marks_from,
                 passed: None,

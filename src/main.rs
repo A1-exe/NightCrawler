@@ -18,6 +18,7 @@ pub mod mutate;
 pub mod pace;
 pub mod profile;
 pub mod riscv;
+pub mod routines;
 pub mod softfloat;
 pub mod state;
 pub mod sys;
@@ -54,6 +55,14 @@ Options:
                               (default: word)
   --heap <on|off>             Check malloc, free and accesses to the heap
                               (default: on)
+  --divide-by-zero <fault|value>
+                              What an integer division by zero does where the
+                              processor does not trap, as on RISC-V, AArch64,
+                              ARM and MIPS: stop with a fault (default), or give
+                              the result that the processor defines
+  --value-profile <on|off>    Count how many bytes the operands of a branch on
+                              equality have in common, as coverage that guides
+                              the fuzzer towards magic values (default: off)
   --sysroot <dir>             Root directory for the guest's shared libraries
                               (default: the first that exists of the host's
                               cross-compiler directories for the architecture)
@@ -97,6 +106,10 @@ Options for fuzz:
                               and inputs that cause faults to <dir>/faults.
                               A later session continues from that corpus.
   --max-len <n>               Longest input in bytes (default: 4096)
+  --dictionary <file>         Also insert these values into inputs. The file
+                              uses the format of AFL and libFuzzer: one
+                              \"value\" or name=\"value\" on each line, with
+                              \\xNN for any byte.
   --cores <all|list>          Run one worker on each of these cores and pin it
                               there. A list such as 0,2,4-7 names single cores
                               and ranges (default: the first two cores)
@@ -110,6 +123,8 @@ pub struct Options {
     fuzz: bool,
     uninit: UninitMode,
     check_heap: bool,
+    divide_faults: bool,
+    value_profile: bool,
     strace: bool,
     sysroot: Option<String>,
     engine: Option<EngineKind>,
@@ -120,6 +135,7 @@ pub struct Options {
     cases: u64,
     corpus: Option<PathBuf>,
     output: Option<PathBuf>,
+    dictionary: Option<PathBuf>,
     max_len: usize,
     seed: Option<u64>,
     snapshot: Option<String>,
@@ -154,6 +170,8 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Options, String>
         fuzz: true,
         uninit: UninitMode::Word,
         check_heap: true,
+        divide_faults: true,
+        value_profile: false,
         strace: false,
         sysroot: None,
         engine: None,
@@ -163,6 +181,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Options, String>
         cases: u64::MAX,
         corpus: None,
         output: None,
+        dictionary: None,
         max_len: 4096,
         seed: None,
         snapshot: None,
@@ -204,6 +223,12 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Options, String>
                 _ => return Err(format!("unknown uninit mode '{val}'")),
             },
             "--heap" => opts.check_heap = switch(&arg, val)?,
+            "--divide-by-zero" => opts.divide_faults = match val.as_str() {
+                "fault" => true,
+                "value" => false,
+                _ => return Err(format!("{arg} needs 'fault' or 'value', got '{val}'")),
+            },
+            "--value-profile" => opts.value_profile = switch(&arg, val)?,
             "--strace" => opts.strace = switch(&arg, val)?,
             "--profile" => match val.as_str() {
                 "off" => {}
@@ -230,6 +255,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Options, String>
             "--cases" => opts.cases = number(&arg, val)?,
             "--corpus" => opts.corpus = Some(val.into()),
             "--output" => opts.output = Some(val.into()),
+            "--dictionary" => opts.dictionary = Some(val.into()),
             "--max-len" => opts.max_len = number(&arg, val)?.max(1) as usize,
             "--seed" => opts.seed = Some(number(&arg, val)?),
             _ => return Err(format!("unknown option '{arg}'")),
@@ -268,6 +294,8 @@ fn main() {
         emu.sysroot = std::fs::canonicalize(&sysroot).map_or(sysroot, |dir| dir.to_string_lossy().into_owned());
         emu.echo = !opts.fuzz;
         emu.check_heap = opts.check_heap;
+        emu.divide_faults = opts.divide_faults;
+        emu.value_profile = opts.value_profile;
         emu.strace = opts.strace;
         emu.engine = opts.engine.unwrap_or(EngineKind::Auto);
         // Resolve library functions at the start, not at their first call. That
@@ -398,7 +426,7 @@ fn run_once(emu: &mut Emulator) -> i32 {
         EmuExit::Timeout | EmuExit::Deadlock => SIGKILL,
         _ => SIGSEGV,
     };
-    eprintln!("nightcrawler: {exit:x?} at pc {}", emu.location());
+    eprintln!("nightcrawler: {} at pc {}", exit.describe(emu.arch), emu.location());
     128 + signal
 }
 

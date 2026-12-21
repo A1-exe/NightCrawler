@@ -10,7 +10,7 @@
 use crate::arm::{fp, media};
 use crate::emu::{EmuExit, Emulator};
 use crate::il::fp::{INT_ARM, INT_ROUND};
-use crate::il::{mask, sext, Builder, Code, Helper, Stop, Val, KEEP_MODE};
+use crate::il::{mask, sext, Builder, Code, Equality, Helper, Stop, Val, KEEP_MODE};
 use crate::lift::cpsr::Flags;
 use crate::lift::{fetch, nzcv, FrontEnd};
 use crate::state::{CC_D, EFLAGS, FP, FPCR, FPSR, GE, MODE, NEXT_PC, RESERVED, RESERVED_SIZE, TLS, TLS2};
@@ -371,6 +371,7 @@ impl Arm {
     fn divide(&self, b: &mut Builder, signed: bool, rd: u32, rn: u32, rm: u32) -> Outcome {
         if [rd, rn, rm].contains(&PC) { return Unknown; }
         let (x, y) = (self.r(b, rn), self.r(b, rm));
+        super::check_divisor(b, 32, y);
         let quotient = b.alu(if signed { Code::DivS } else { Code::DivU }, 32, x, y);
         // ARM defines the quotient of a division by zero as zero
         let result = b.select(y, quotient, y);
@@ -1750,7 +1751,8 @@ impl FrontEnd for Arm {
             let x = self.r(b, instr & 7);
             let cond = b.alu_c(if bit(instr, 11) { Code::Ne } else { Code::Eq }, 32, x, 0);
             let distance = (field(instr, 9, 1) << 6 | field(instr, 3, 5) << 1) as u64;
-            b.branch(cond, pc.wrapping_add(4 + distance) & mask(32), next);
+            let test = b.value_profile.then(|| Equality { w: 32, x, y: b.c(0), gate: None });
+            b.branch_on(cond, pc.wrapping_add(4 + distance) & mask(32), next, test);
             return Ok(next);
         }
 
@@ -1759,8 +1761,10 @@ impl FrontEnd for Arm {
         let cond = if !self.thumb { instr >> 28 } else if inside { (self.it >> 4) as u32 } else { 14 };
         if let Some((cond, target)) = self.branch(instr, size, cond) {
             let holds = self.state.flags.holds(b, cond);
+            // BEQ and BNE
+            let test = (cond >> 1 == 0 && b.value_profile).then(|| self.state.flags.equality(b));
             if inside { b.set_c(MODE, self.mode_with(after)); }
-            b.branch(holds, target, next);
+            b.branch_on(holds, target, next, test);
             self.it = after;
             return Ok(next);
         }

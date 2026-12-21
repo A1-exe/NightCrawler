@@ -1293,6 +1293,49 @@ impl Mmu {
         Ok(())
     }
 
+    // Copy bytes that the guest may read, whether they hold defined values or
+    // not, up to the first byte that it may not read. Returns the number of bytes
+    // copied, and the address of the first byte with undefined bits among them.
+    pub fn peek(&self, addr: VirtAddr, buf: &mut [u8]) -> (usize, Option<usize>) {
+        // Most buffers are defined up to the end of their block, so one pass over
+        // the permissions finds where the slow part starts
+        let read = PermBit::Read as u8;
+        let mut done = 0;
+        if let Ok(range) = self.range(addr, buf.len(), Perm(read)) {
+            let lacking = self.perm_words(&range).fold(0, |acc, (perms, mask)| acc | !perms & mask) & every(read);
+            done = match lacking {
+                0 => buf.len(),
+                _ => range.clone().position(|at| self.perm(at).0 & read == 0).unwrap_or(buf.len()),
+            };
+            self.copy_out(range.start..range.start + done, &mut buf[..done]);
+            if done == buf.len() { return (done, None); }
+        }
+        let (got, undefined) = self.peek_bytes(VirtAddr(addr.0 + done), &mut buf[done..]);
+        (done + got, undefined)
+    }
+
+    // The same, one byte at a time
+    fn peek_bytes(&self, addr: VirtAddr, buf: &mut [u8]) -> (usize, Option<usize>) {
+        let mut undefined = None;
+        for (i, byte) in buf.iter_mut().enumerate() {
+            let Some(guest) = addr.0.checked_add(i) else { return (i, undefined) };
+            let Ok(range) = self.range(VirtAddr(guest), 1, Perm(0)) else { return (i, undefined) };
+            let perm = self.perm(range.start).0;
+            if perm & PermBit::Read as u8 == 0 {
+                if perm & PermBit::ReadAfterWrite as u8 == 0 { return (i, undefined); }
+                let bits = match self.shadows.get(&(range.start / UNINIT_WORD)) {
+                    Some(shadow) if perm & PermBit::Shadowed as u8 != 0 => shadow.bits[range.start % UNINIT_WORD],
+                    _ => 0xFF,
+                };
+                if bits != 0 { undefined.get_or_insert(guest); }
+            }
+            let mut one = [0];
+            self.copy_out(range, &mut one);
+            *byte = one[0];
+        }
+        (buf.len(), undefined)
+    }
+
     // Make the uninitialized bytes of the word at `addr` readable without
     // writing them. This lets the guest continue after an uninitialized read.
     pub fn accept_uninit(&mut self, addr: VirtAddr) {

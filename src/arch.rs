@@ -227,6 +227,28 @@ impl Arch {
         PAIRS.iter().find(|p| p.0 == signal).map_or(signal + 1000, |p| p.1)
     }
 
+    // The name of a signal number of this architecture, such as SIGABRT
+    pub fn signal_name(self, signal: i32) -> String {
+        const OTHERS: [&str; 31] = [
+            "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "BUS", "FPE", "KILL", "USR1", "SEGV", "USR2", "PIPE", "ALRM", "TERM",
+            "STKFLT", "CHLD", "CONT", "STOP", "TSTP", "TTIN", "TTOU", "URG", "XCPU", "XFSZ", "VTALRM", "PROF", "WINCH", "IO",
+            "PWR", "SYS",
+        ];
+        // MIPS numbers many of them differently
+        const MIPS: [&str; 31] = [
+            "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "EMT", "FPE", "KILL", "BUS", "SEGV", "SYS", "PIPE", "ALRM", "TERM",
+            "USR1", "USR2", "CHLD", "PWR", "WINCH", "URG", "IO", "STOP", "TSTP", "CONT", "TTIN", "TTOU", "VTALRM", "PROF",
+            "XCPU", "XFSZ",
+        ];
+        let names = if self.is_mips() { &MIPS } else { &OTHERS };
+        match signal {
+            1..=31 => format!("SIG{}", names[signal as usize - 1]),
+            // Real-time signals count from the first one, which is 32 everywhere
+            32..=127 => format!("SIGRTMIN+{}", signal - 32),
+            _ => format!("signal {signal}"),
+        }
+    }
+
     pub fn guest_signal(self, signal: i32) -> i32 {
         if !self.is_mips() { return signal; }
         (1..32).find(|&s| self.signal(s) == signal).unwrap_or(signal)
@@ -319,6 +341,26 @@ impl Arch {
                 let start = (5 * word).next_multiple_of(8);
                 frame(start + 600, 8, [run(start + 8, 8, &all[1..]), run(start + 576, 8, &[PC])].concat(), start + 728)
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signals_have_the_names_of_their_architecture() {
+        let mips = Arch::Mips { abi: MipsAbi::O32, big: true };
+        assert_eq!(Arch::X86_64.signal_name(6), "SIGABRT");
+        assert_eq!(Arch::Arm.signal_name(8), "SIGFPE");
+        assert_eq!(Arch::Riscv64.signal_name(7), "SIGBUS");
+        assert_eq!(mips.signal_name(10), "SIGBUS");
+        assert_eq!(Arch::Aarch64.signal_name(34), "SIGRTMIN+2");
+        // The signals that `signal` translates keep their names
+        for number in 1..32 {
+            let other = mips.signal(number);
+            if other < 1000 { assert_eq!(mips.signal_name(number), Arch::X86_64.signal_name(other), "{number}"); }
         }
     }
 }

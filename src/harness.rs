@@ -303,8 +303,9 @@ impl Harness {
                 Some((_, 1)) => "stopped before it reached the snapshot".to_string(),
                 Some((_, wanted)) => format!("stopped after {} of the {wanted} visits that the snapshot waits for", wanted - visits),
             };
-            return Err(format!("the program {what}: {exit:x?} at pc {}", emu.location()));
+            return Err(format!("the program {what}: {} at pc {}", exit.describe(emu.arch), emu.location()));
         }
+        emu.hook_routines();
         self.settle_places(emu)
     }
 

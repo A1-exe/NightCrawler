@@ -31,15 +31,18 @@ build=demo/build/targets/$arch
 mkdir -p "$build"
 "${tools}gcc" -O0 -g -w -c -o "$build/main.o" demo/targets/llvm/StandaloneFuzzTargetMain.c
 
-# Build one program. The sources stay as published, so two things happen here:
+# Build one program. The sources stay as published, so three things happen here:
 # - Many tests announce success with `exit`. As `abort`, it counts as a crash.
 # - Some bring a `main` of their own, which nothing calls.
+# - A signed overflow looks like any other addition in machine code, so the
+#   compiler adds a check that traps, as libFuzzer's tests use UBSan for it.
 # Without optimization, the compiler cannot remove the checks.
 compile() {
-    local source=$1 program=$2 compiler=${tools}g++ standard=-std=gnu++11
+    local source=$1 program=$2 compiler=${tools}g++ standard=-std=gnu++11 checks=
     case $source in *.c) compiler=${tools}gcc standard=-std=gnu11 ;; esac
+    case $source in */SignedIntOverflowTest.cpp) checks="-fsanitize=signed-integer-overflow -fsanitize-undefined-trap-on-error" ;; esac
     [ -x "$compiler" ] || return 1
-    "$compiler" $standard -O0 -g -w -Dmain=unused_main -c -o "$program.o" "$source"
+    "$compiler" $standard -O0 -g -w $checks -Dmain=unused_main -c -o "$program.o" "$source"
     "${tools}objcopy" --redefine-sym exit=abort "$program.o"
     "$compiler" -o "$program" "$program.o" "$build/main.o"
 }
@@ -70,10 +73,13 @@ for source in demo/targets/*/*.c*; do
         continue
     fi
     for fault in "${faults[@]}"; do
-        # The file name holds the kind of the fault and its address
-        kind=$(basename "$fault") replay=no
-        found=$(nightcrawler run "${harness[@]}" "$program" /dev/null < "$fault" 2>&1 | tr -d '\0' |
-            grep -aE "at pc 0x${kind##*-} " | head -1 || true)
+        # The file name holds the kind of the fault and its address. A case
+        # that never ends needs a limit, and it stops wherever the limit falls
+        # in the loop, so only the kind has to match.
+        kind=$(basename "$fault") replay=no limit=() place="at pc 0x${kind##*-} "
+        case $kind in Timeout-*) limit=(--max-instrs 100000000) place="Timeout at pc " ;; esac
+        found=$(nightcrawler run "${limit[@]}" "${harness[@]}" "$program" /dev/null < "$fault" 2>&1 | tr -d '\0' |
+            grep -aE "$place" | head -1 || true)
         [ -z "$found" ] || replay=yes
         [ -s "$fault" ] && input=$(head -c 12 "$fault" | tr -c '[:print:]' .) || input="(empty)"
         printf '%-28s %-46s %-13s %s\n' "$name" "${kind%-*} at $(sed -E 's/.*\((.*)\)$/\1/' <<< "$found")" "$input" "$replay"

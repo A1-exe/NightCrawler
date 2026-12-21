@@ -96,6 +96,10 @@ pub enum Code {
     // This comes before the register writes of the instruction, because the guest
     // repeats the instruction after the report. Generated code ignores it.
     Require,
+    // Count a visit in the hashed half of the coverage map if `b` is not zero, at
+    // the counter that the site `imm` and the value `a` select. Undefined bits
+    // only choose another counter or none, so they need no report.
+    Cover,
     // Conditional branch of the guest: continue at `imm` if `a` is not zero. The
     // other way leads `c` bytes past the branch.
     Branch,
@@ -397,6 +401,16 @@ pub struct Mark {
     pending: usize,
 }
 
+// Operands of a test for equality of their low `w` bits, for `branch_on`. The
+// test counts only where `gate` is not zero, if there is a gate.
+#[derive(Clone, Copy)]
+pub struct Equality {
+    pub w: u8,
+    pub x: Val,
+    pub y: Val,
+    pub gate: Option<Val>,
+}
+
 // Size of the direct-mapped constant cache in `Builder`
 const CONST_CACHE: usize = 128;
 
@@ -415,13 +429,20 @@ pub struct Builder {
     // Address of the current instruction
     pub pc: u64,
     pub done: bool,
+    // Whether an integer division by zero stops the guest on processors that
+    // define a result for it
+    pub divide_faults: bool,
+    // Whether branches on equality also count the bytes that their operands
+    // share (see `branch_on`)
+    pub value_profile: bool,
 }
 
 impl Default for Builder {
     fn default() -> Self {
         Self {
             ops: Vec::new(), helpers: Vec::new(), known: [None; SLOTS], pending: Vec::new(),
-            constants: [NO_OPERAND; CONST_CACHE], insns: 0, word: 64, pc: 0, done: false,
+            constants: [NO_OPERAND; CONST_CACHE], insns: 0, word: 64, pc: 0, done: false, divide_faults: true,
+            value_profile: false,
         }
     }
 }
@@ -793,9 +814,38 @@ impl Builder {
         self.flush();
     }
 
-    pub fn branch(&mut self, cond: Val, target: u64, next: u64) {
+    pub fn branch(&mut self, cond: Val, target: u64, next: u64) { self.branch_on(cond, target, next, None); }
+
+    // A branch on a test for equality. With the value profile on, it also counts
+    // how many bytes the operands of the test have in common. A case that gets
+    // one more byte right then reaches new coverage, long before the test holds.
+    // The front end names the operands from the instruction or the flag slots
+    // alone, because a translation that starts elsewhere must count the same.
+    pub fn branch_on(&mut self, cond: Val, target: u64, next: u64, test: Option<Equality>) {
         self.commit(cond);
+        if let Some(test) = test { self.cover(test); }
         self.push(Code::Branch, 64, cond, 0, next.wrapping_sub(self.pc) as u32, target);
+    }
+
+    fn cover(&mut self, test: Equality) {
+        if !self.value_profile { return; }
+        let gate = match test.gate {
+            Some(gate) => gate,
+            None => self.c(1),
+        };
+        if self.constant(gate) == Some(0) { return; }
+        // The top bit of each byte that takes part
+        let tops = 0x8080_8080_8080_8080 & mask(test.w);
+        let diff = self.xor(test.x, test.y);
+        // The low seven bits of a byte carry into its top bit if any of them is
+        // set, and never into the next byte
+        let low = self.and_c(diff, 0x7F7F_7F7F_7F7F_7F7F);
+        let carried = self.add_c(64, low, 0x7F7F_7F7F_7F7F_7F7F);
+        let nonzero = self.or(carried, diff);
+        let differ = self.and_c(nonzero, tops);
+        let same = self.alu_c(Code::Xor, 64, differ, tops);
+        let count = self.un(Code::Popcnt, 64, same);
+        self.push(Code::Cover, 64, count, gate, 0, crate::coverage::value_site(self.pc));
     }
 
     pub fn leave(&mut self, cond: Val, target: u64) {

@@ -1066,6 +1066,18 @@ impl Gen<'_> {
                 self.cold.push(Cold::Forget { at, back });
             }
             Helper => self.helper(op),
+            Cover => {
+                if !self.opts.edges { return; }
+                let value = self.use_g(op.a);
+                let skip = self.a.label();
+                if self.known(op.b).is_none() {
+                    let gate = self.use_g(op.b);
+                    self.a.test(64, Rm::R(gate), gate);
+                    self.a.jump_if(Cond::Equal, skip);
+                }
+                self.count_hashed(op.imm, value);
+                self.a.bind(skip);
+            }
             Branch | Leave => {
                 let next = self.pc.wrapping_add(op.c as i32 as u64);
                 let reports = op.code == Branch && self.opts.edges;
@@ -1734,21 +1746,25 @@ impl Gen<'_> {
         mem(RDX, (index * self.opts.lanes) as i32)
     }
 
+    // Count the hashed edge from `from` to the value in `to`, as `edge_index`
+    // finds it
+    fn count_hashed(&mut self, from: u64, to: u8) {
+        self.a.constant(RCX, from.rotate_left(32));
+        self.a.alu(Alu::Xor, 64, RCX, Rm::R(to));
+        self.a.constant(RAX, EDGE_FACTOR);
+        self.a.imul(64, RCX, Rm::R(RAX));
+        self.a.shift_imm(Shift::Shr, 64, Rm::R(RCX), EDGE_SHIFT);
+        let counter = if self.opts.lanes == 1 { indexed(RBP, RCX, 1, COUNTS_OFFSET) } else {
+            self.a.load(64, RDX, self.slot(COUNTS));
+            indexed(RDX, RCX, self.opts.lanes as u8, 0)
+        };
+        self.count_at(counter, None);
+    }
+
     fn jump_to(&mut self, op: &Op) {
         let target = self.use_g(op.a);
         self.a.store(64, self.slot(PC), target);
-        if self.opts.edges {
-            self.a.constant(RCX, self.pc.rotate_left(32));
-            self.a.alu(Alu::Xor, 64, RCX, Rm::R(target));
-            self.a.constant(RAX, EDGE_FACTOR);
-            self.a.imul(64, RCX, Rm::R(RAX));
-            self.a.shift_imm(Shift::Shr, 64, Rm::R(RCX), EDGE_SHIFT);
-            let counter = if self.opts.lanes == 1 { indexed(RBP, RCX, 1, COUNTS_OFFSET) } else {
-                self.a.load(64, RDX, self.slot(COUNTS));
-                indexed(RDX, RCX, self.opts.lanes as u8, 0)
-            };
-            self.count_at(counter, None);
-        }
+        if self.opts.edges { self.count_hashed(self.pc, target); }
         self.set_slot(JUMP_SOURCE, self.pc);
         self.spill_pinned();
         if self.opts.has_modes {

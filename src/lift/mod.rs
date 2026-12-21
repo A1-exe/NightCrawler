@@ -66,6 +66,11 @@ fn lift_with<F: FrontEnd>(
             b.stop(Stop::HeapCall, emu.heap_calls[&(at as usize)] as u64);
             break;
         }
+        if let Some(&routine) = emu.routine_calls.get(&(at as usize)) {
+            // Look at the arguments, then run the function itself
+            b.begin(at);
+            b.helper(crate::routines::helper(emu.arch, routine));
+        }
         let before = b.ops.len();
         let mut insn_pc = b.pc;
         match front.lift(emu, b, at) {
@@ -104,6 +109,8 @@ pub fn lift(
     joins: Option<&mut HashSet<u64>>,
 ) -> Result<Block, EmuExit> {
     b.reset(emu.arch.register_bits());
+    b.divide_faults = emu.divide_faults;
+    b.value_profile = emu.value_profile;
     seen.clear();
     match emu.arch {
         Arch::Riscv64 | Arch::Riscv32 => lift_with(emu, &mut riscv::Riscv::new(emu.arch, mode), b, seen, joins, pc, mode),
@@ -112,6 +119,15 @@ pub fn lift(
         Arch::Mips { .. } => lift_with(emu, &mut mips::Mips::new(emu.arch, mode), b, seen, joins, pc, mode),
         Arch::Arm => lift_with(emu, &mut arm::Arm::new(mode), b, seen, joins, pc, mode),
     }
+}
+
+// Stop at an integer division by zero. RISC-V, AArch64, ARM and MIPS processors
+// answer one with a value instead of a trap, but in C it is a bug, and the value
+// hides it.
+pub fn check_divisor(b: &mut Builder, w: u8, divisor: crate::il::Val) {
+    if !b.divide_faults { return; }
+    let zero = b.alu_c(Code::Eq, w, divisor, 0);
+    b.trap(zero, Stop::Divide, divisor);
 }
 
 // Read `size` bytes of code as a little-endian integer

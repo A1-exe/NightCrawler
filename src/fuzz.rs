@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use crate::coverage::{Coverage, Mode, Seen, EDGE_FACTOR};
 use crate::emu::{EmuExit, EngineKind, Emulator};
 use crate::jit::group::{Group, LANES};
-use crate::mutate::{mutate, solve, tokens};
+use crate::mutate::{dictionary, mutate, solve, tokens, Source};
 use crate::pace::{Cost, Pace};
 use crate::profile::{self, Activity};
 use crate::state::SLOTS;
@@ -34,6 +34,20 @@ const CORPUS_TRIMS: usize = 32;
 const FAULT_TRIMS: usize = 256;
 // Tokens that the workers collect
 const MAX_TOKENS: usize = 1024;
+// Steps of a chain of solved inputs that each satisfy one more comparison, the
+// solved inputs that a worker traces at each step to find the next one, and
+// those of them that may aim at one comparison
+const MAX_CHAIN: usize = 64;
+const MAX_PROBES: usize = 24;
+const PROBES_PER_PAIR: usize = 8;
+// Probes run in the interpreter, which takes many times longer per instruction
+// than translated code. Their instructions stay below this share of all the
+// instructions of a worker, beyond an allowance for the start.
+const PROBE_SHARE: u64 = 2048;
+const PROBE_ALLOWANCE: u64 = 100_000;
+// Cases that ran out of instructions and that a session reports. A slow program
+// may run out in many places, so only the first few count.
+const MAX_TIMEOUTS: usize = 8;
 
 // Instructions that a case may run for, as a multiple of the slowest input in
 // the corpus, and the bounds of that limit
@@ -92,12 +106,17 @@ struct Corpus {
     best: HashMap<usize, Arc<Entry>>,
     tokens: Vec<Arc<Vec<u8>>>,
     known_tokens: HashSet<Vec<u8>>,
+    // Tokens from the user's dictionary, which come first in `tokens` and do
+    // not count against the limit
+    given_tokens: usize,
     // Hashes of inputs that came from disk or went there
     saved: HashSet<u64>,
 }
 
 // Kind and code address of a fault
-type FaultKey = (Discriminant<EmuExit>, u64);
+// Kind, signal number and code address of a fault. Different signals at one
+// place count as different faults.
+type FaultKey = (Discriminant<EmuExit>, i32, u64);
 
 struct Session {
     base: Emulator,
@@ -114,6 +133,8 @@ struct Session {
     // Inputs to try first
     seeds: Mutex<VecDeque<Vec<u8>>>,
     faults: Mutex<HashSet<FaultKey>>,
+    // Timeouts among them
+    timeouts: AtomicUsize,
     // Instructions that a case may use, and whether the user chose the number
     budget: AtomicU64,
     fixed_budget: bool,
@@ -144,7 +165,7 @@ pub fn fuzz(mut base: Emulator, harness: &Harness, opts: &Options) {
     // No instruction before the snapshot depends on the input, so every case can
     // start from there
     let placement = harness.reach(&mut base, |emu, fault| {
-        println!("Before the snapshot: {fault:x?} at pc {}", emu.location());
+        println!("Before the snapshot: {} at pc {}", fault.describe(emu.arch), emu.location());
     }).unwrap_or_else(|e| fail(e));
     println!("Snapshot taken after {} instructions at pc {}", base.instret, base.location());
     if let Err(exit) = placement.place(&mut base.fork(), &vec![b'A'; opts.max_len]) {
@@ -164,6 +185,15 @@ pub fn fuzz(mut base: Emulator, harness: &Harness, opts: &Options) {
     if let Some(dir) = &opts.corpus {
         seeds.extend(read_inputs(dir, opts.max_len).unwrap_or_else(|e| fail(format!("Cannot read {}: {e}", dir.display()))));
     }
+    let mut corpus = Corpus { saved, ..Corpus::default() };
+    if let Some(path) = &opts.dictionary {
+        let text = std::fs::read(path).unwrap_or_else(|e| fail(format!("Cannot read {}: {e}", path.display())));
+        for token in dictionary(&text).unwrap_or_else(|e| fail(format!("{}: {e}", path.display()))) {
+            if !token.is_empty() && corpus.known_tokens.insert(token.clone()) { corpus.tokens.push(Arc::new(token)); }
+        }
+        corpus.given_tokens = corpus.tokens.len();
+        println!("Loaded {} tokens", corpus.given_tokens);
+    }
     let seed = opts.seed.unwrap_or_else(rdstc);
     if seeds.is_empty() {
         let mut rng = Rng::new_with_seed(seed | 1);
@@ -180,11 +210,12 @@ pub fn fuzz(mut base: Emulator, harness: &Harness, opts: &Options) {
         started: AtomicU64::new(0),
         limit: opts.cases,
         seen: Seen::new(),
-        corpus: Mutex::new(Corpus { saved, ..Corpus::default() }),
+        token_count: AtomicUsize::new(corpus.tokens.len()),
+        corpus: Mutex::new(corpus),
         corpus_size: AtomicUsize::new(0),
-        token_count: AtomicUsize::new(0),
         seeds: Mutex::new(seeds.into()),
         faults: Mutex::default(),
+        timeouts: AtomicUsize::new(0),
         budget: AtomicU64::new(opts.max_instrs.unwrap_or(MAX_BUDGET)),
         fixed_budget: opts.max_instrs.is_some(),
         max_len: opts.max_len,
@@ -377,6 +408,8 @@ struct Worker<'a> {
     paces: Option<[Pace; 2]>,
     // Instructions of all cases so far
     executed: u64,
+    // Instructions that probes took
+    probed: u64,
     rng: Rng,
     stats: Stats,
     batch_start: u64,
@@ -403,6 +436,7 @@ impl<'a> Worker<'a> {
             group: None,
             paces: (engine == EngineKind::Auto).then(|| [Pace::new(), Pace::new()]),
             executed: 0,
+            probed: 0,
             // The generator cannot leave a state of zero
             rng: Rng::new_with_seed(if seed == 0 { 1 } else { seed }),
             stats: Stats::default(),
@@ -558,6 +592,7 @@ impl<'a> Worker<'a> {
     fn new_faults(&mut self, run: &mut Run) -> Vec<Fault> {
         let mut faults = std::mem::take(&mut run.faults);
         faults.retain(|fault| self.known_faults.insert(fault.key) && self.session.faults.lock().unwrap().insert(fault.key));
+        faults.retain(|fault| fault.key.0 != timeout() || self.session.timeouts.fetch_add(1, Relaxed) < MAX_TIMEOUTS);
         faults
     }
 
@@ -729,33 +764,89 @@ impl<'a> Worker<'a> {
         Ok((cut.data, instrs))
     }
 
-    // Repeat an entry with tracing, and try to satisfy its comparisons
+    // Repeat an entry with tracing, and try to satisfy its comparisons.
+    //
+    // A solved input counts as progress, even without new coverage, if the value
+    // that it aims at holds in more comparisons than in any input of the chain
+    // so far. A byte loop such as memcmp lands in the same bucket after five
+    // matching bytes as after four, and four checks that each set one bit may
+    // only count together. The worker then examines that input in turn, up to
+    // MAX_CHAIN times, while the probes stay within their share of the work.
     fn examine(&mut self, entry: &Entry) -> Result<(), Finished> {
         // Expensive inputs get fewer attempts
         const INSTRUCTIONS: u64 = 50_000_000;
-        self.execute(&entry.data, Mode::Trace)?;
-        let instrs = (self.emu.instret - self.session.base.instret).max(1);
-        let limit = (INSTRUCTIONS / instrs).clamp(64, 1024) as usize;
-        let comparisons = std::mem::take(&mut self.emu.coverage.comparisons);
-        let scope = profile::scope(Activity::Solve);
-        let inputs = solve(&entry.data, &comparisons, self.session.max_len, limit);
-        let found = tokens(&comparisons);
-        // The next reset clears the tables that belong to this list
-        self.emu.coverage.comparisons = comparisons;
-
-        drop(scope);
-
-        let mut corpus = self.session.corpus.lock().unwrap();
-        for token in found {
-            if corpus.tokens.len() < MAX_TOKENS && corpus.known_tokens.insert(token.clone()) {
-                corpus.tokens.push(Arc::new(token));
+        let mut data = entry.data.clone();
+        self.execute(&data, Mode::Trace)?;
+        // How often each value held in a comparison, at most, along the chain.
+        // Progress must beat that, or two comparisons that want different values
+        // in one place would take turns until the chain ends.
+        let mut record: HashMap<u64, u64> = HashMap::new();
+        for step in 0..MAX_CHAIN {
+            let instrs = (self.emu.instret - self.session.base.instret).max(1);
+            let limit = (INSTRUCTIONS / instrs).clamp(64, 1024) as usize;
+            let comparisons = std::mem::take(&mut self.emu.coverage.comparisons);
+            let strings = std::mem::take(&mut self.emu.coverage.strings);
+            for (value, count) in std::mem::take(&mut self.emu.coverage.held) {
+                let most = record.entry(value).or_default();
+                *most = (*most).max(count);
             }
-        }
-        self.session.token_count.store(corpus.tokens.len(), Relaxed);
-        drop(corpus);
-        // These are small changes to one input as well, so they share groups
-        for some in inputs.chunks(ROUNDS) {
-            self.paced(Work::Solve, |worker| some.chunks(LANES).try_for_each(|inputs| worker.try_group(inputs)))?;
+            let scope = profile::scope(Activity::Solve);
+            let solutions = solve(&data, &comparisons, &strings, self.session.max_len, limit);
+            let found = tokens(&comparisons, &strings);
+            // The next reset clears the tables that belong to this list
+            self.emu.coverage.comparisons = comparisons;
+            drop(scope);
+
+            let mut corpus = self.session.corpus.lock().unwrap();
+            for token in found {
+                if corpus.tokens.len() < MAX_TOKENS + corpus.given_tokens && corpus.known_tokens.insert(token.clone()) {
+                    corpus.tokens.push(Arc::new(token));
+                }
+            }
+            self.session.token_count.store(corpus.tokens.len(), Relaxed);
+            drop(corpus);
+
+            // Probes look for progress, first among the inputs that satisfy
+            // several comparisons or whole buffers. The comparison that stopped
+            // the program comes late in its run, so single operands go from the
+            // last comparison to the first.
+            let mut order: Vec<usize> =
+                (0..solutions.len()).filter(|&i| matches!(solutions[i].source, Source::Joint | Source::Buffers)).collect();
+            let mut operands: Vec<usize> = (0..solutions.len()).filter(|&i| solutions[i].source == Source::Operands).collect();
+            operands.sort_by_key(|&i| std::cmp::Reverse(solutions[i].pair));
+            for pair in operands.chunk_by(|&a, &b| solutions[a].pair == solutions[b].pair) {
+                order.extend(pair.iter().take(PROBES_PER_PAIR));
+            }
+            let probes: Vec<usize> =
+                order.into_iter().filter(|&i| solutions[i].targets.iter().all(|&t| t > 1)).take(MAX_PROBES).collect();
+
+            // The entry tries all of its solutions. A later step tries only its
+            // probes, which keeps the cost of a step at a few cases. These are
+            // small changes to one input, so they share groups.
+            let inputs: Vec<Vec<u8>> = match step {
+                0 => solutions.iter().map(|solution| solution.input.clone()).collect(),
+                _ => probes.iter().map(|&i| solutions[i].input.clone()).collect(),
+            };
+            for some in inputs.chunks(ROUNDS) {
+                self.paced(Work::Solve, |worker| some.chunks(LANES).try_for_each(|inputs| worker.try_group(inputs)))?;
+            }
+
+            let score = |held: &HashMap<u64, u64>, targets: &[u64]| -> u64 {
+                targets.iter().map(|target| held.get(target).copied().unwrap_or(0)).sum()
+            };
+            let mut next = None;
+            for &i in &probes {
+                if self.probed > PROBE_ALLOWANCE + self.executed / PROBE_SHARE { return Ok(()); }
+                let solution = &solutions[i];
+                self.probed += self.execute(&solution.input, Mode::Trace)?.instrs;
+                if score(&self.emu.coverage.held, &solution.targets) > score(&record, &solution.targets) {
+                    next = Some(solution.input.clone());
+                    break;
+                }
+            }
+            // The emulator keeps the comparisons of the last trace for the next step
+            let Some(input) = next else { break };
+            data = input;
         }
         Ok(())
     }
@@ -763,6 +854,11 @@ impl<'a> Worker<'a> {
     // Shorten the input behind a new fault, then report it
     fn report(&mut self, fault: Fault, input: &[u8]) -> Result<(), Finished> {
         let key = fault.key;
+        // Every attempt to shorten a timeout would use up the whole limit
+        if key.0 == timeout() {
+            self.announce(fault, input);
+            return Ok(());
+        }
         let shortened = self.shorten(input, 0, FAULT_TRIMS, |_, keys| keys.contains(&key));
         // Report the fault even if the case limit cut this short
         self.announce(fault, shortened.as_ref().map_or(input, |(data, _)| data));
@@ -771,7 +867,7 @@ impl<'a> Worker<'a> {
 
     fn announce(&self, fault: Fault, input: &[u8]) {
         const SHOWN: usize = 64;
-        let name = format!("faults/{}-{:x}", fault.kind, fault.key.1);
+        let name = format!("faults/{}-{:x}", fault.kind, fault.key.2);
         let place = self.session.save(&name, input).map_or(String::new(), |path| format!(", saved to {}", path.display()));
         let more = if input.len() > SHOWN { format!(" and {} more bytes", input.len() - SHOWN) } else { String::new() };
         println!("New fault: {}, input {:02x?}{more}{place}", fault.description, &input[..input.len().min(SHOWN)]);
@@ -814,22 +910,24 @@ impl<'a> Watch<'a> {
     }
 
     fn finish(mut self, emu: &Emulator, exit: EmuExit, base: &Emulator) -> Run {
-        if !is_normal(&exit) && exit != EmuExit::Timeout { self.record(emu, &exit); }
+        if !is_normal(&exit) { self.record(emu, &exit); }
         Run { uninit: self.uninit, keys: self.keys, faults: self.faults, instrs: emu.instret - base.instret, exit }
     }
 }
 
+fn timeout() -> Discriminant<EmuExit> { std::mem::discriminant(&EmuExit::Timeout) }
+
 fn fault_key(emu: &Emulator, exit: &EmuExit) -> FaultKey {
     // A jump through a corrupt pointer may lead anywhere, so its origin counts
     let place = if matches!(exit, EmuExit::ExecFault(_)) { emu.jump_source } else { emu.pc() };
-    (std::mem::discriminant(exit), place)
+    let signal = if let EmuExit::Signal(signal) = exit { *signal } else { 0 };
+    (std::mem::discriminant(exit), signal, place)
 }
 
 impl Fault {
     fn new(key: FaultKey, emu: &Emulator, exit: &EmuExit) -> Self {
-        let debug = format!("{exit:x?}");
-        let kind = debug.split('(').next().unwrap_or_default().to_string();
-        Self { key, kind, description: format!("{debug} at pc {}", emu.location()) }
+        let description = format!("{} at pc {}", exit.describe(emu.arch), emu.location());
+        Self { key, kind: exit.kind(emu.arch), description }
     }
 }
 

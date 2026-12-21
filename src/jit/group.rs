@@ -290,6 +290,72 @@ mod tests {
         }
     }
 
+    // With the value profile, each lane counts the bytes that the operands of a
+    // branch share, mostly in a row of its own. Groups, single lanes and the
+    // interpreter must count alike.
+    #[test]
+    fn value_profile_counts_alike_in_every_engine() {
+        use crate::coverage::{edge_index, value_site, HASHED};
+        let (zero, t0, t1) = (0, 5, 6);
+        let (a0, a1, a2, a3, a4) = (10, 11, 12, 13, 14);
+        let program = [
+            branch(0, a0, a1, 8),     // 0x00: beq a0, a1, +8 (0x08)
+            addi(t0, zero, 1),        // 0x04
+            branch(1, a2, a3, 8),     // 0x08: bne a2, a3, +8 (0x10)
+            addi(t1, zero, 2),        // 0x0c
+            addi(a4, a4, -1),         // 0x10: loop
+            branch(1, a4, zero, -4),  // 0x14: bne a4, zero, -4 (0x10)
+        ];
+        let magic = 0x1122_3344_5566_7788u64;
+        // Differences that leave 0, 1, 2 and 3 bytes alike
+        let masks = [!0u64, !0xFF, !0xFFFF, 0xFF00_FF00_FFFF_FF00];
+        let rounds = [
+            [(masks[0], 0, 1000), (masks[1], 5, 3), (masks[2], 0, 256), (masks[3], 1 << 40, 1)],
+            [(masks[2], 7, 300); 4],
+            [(masks[3], 0xFF, 2), (masks[0], 0, 2), (masks[1], 1, 70_000), (masks[2], 0, 9)],
+        ];
+        let set = |emu: &mut Emulator, (mask, diff, count): (u64, u64, u64)| {
+            emu.coverage.mode = Mode::Edges;
+            emu.set_reg(Register::A0, magic ^ mask);
+            emu.set_reg(Register::A1, magic);
+            emu.set_reg(Register::A2, magic ^ diff);
+            emu.set_reg(Register::A3, magic);
+            emu.set_reg(Register::A4, count);
+        };
+        for profile in [true, false] {
+            let mut base = emulator(&program, UninitMode::Word);
+            base.value_profile = profile;
+            base.engine = EngineKind::Jit;
+            let start = base.pc();
+            let mut group = Group::new(&base);
+            let mut single = base.fork();
+            let mut alone = base.fork();
+            alone.engine = EngineKind::Interpreter;
+            for round in rounds {
+                group.reset(&base);
+                for (lane, &values) in group.lanes.iter_mut().zip(&round) { set(lane, values); }
+                let exits = group.run(|_, _, exit| Some(exit));
+                for (i, &values) in round.iter().enumerate() {
+                    let lane = &group.lanes[i];
+                    for emu in [&mut single, &mut alone] {
+                        emu.reset(&base);
+                        set(emu, values);
+                        let exit = emu.run();
+                        let context = format!("profile {profile}, lane {i}, {:?}", emu.engine);
+                        assert_eq!(exits[i], exit, "{context}");
+                        assert_eq!(lane.regs.save(), emu.regs.save(), "{context}");
+                        assert_eq!(lane.coverage.signature(), emu.coverage.signature(), "{context}");
+                    }
+                    // The first branch counts where the number of equal bytes says
+                    let same = masks.iter().position(|&mask| mask == values.0).unwrap() as u64;
+                    let hashed: Vec<usize> = lane.coverage.edges().map(|(index, _)| index).filter(|&index| index < HASHED).collect();
+                    assert_eq!(hashed.contains(&edge_index(value_site(start), same)), profile, "lane {i}");
+                    if !profile { assert!(hashed.is_empty(), "lane {i}"); }
+                }
+            }
+        }
+    }
+
     // Undefined bits keep the innermost function out of vector code. The lanes
     // must meet again right behind that block, and not only after the return from
     // all functions.

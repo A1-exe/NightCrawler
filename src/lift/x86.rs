@@ -3,7 +3,7 @@
 
 use crate::arch::Arch;
 use crate::emu::{EmuExit, Emulator};
-use crate::il::{mask, sext, slots, Builder, Code, Helper, HelperFn, Stop, Val};
+use crate::il::{mask, sext, slots, Builder, Code, Equality, Helper, HelperFn, Stop, Val};
 use crate::lift::eflags::{Flags, AF, CF, DF, OF, PF, SF, ZF};
 use crate::lift::FrontEnd;
 use crate::mmu::{Perm, PermBit, VirtAddr};
@@ -218,6 +218,19 @@ impl X86 {
         // Without a red zone, the push has just defined all it uncovers
         if self.long { self.forget(b, new, sp); }
         b.set(RSP, new);
+    }
+
+    // Push the return address of a call. The red zone of the caller ends with
+    // the call: the function it starts finds nothing there, and its own frame
+    // starts uninitialized even when it lies within those 128 bytes.
+    fn push_return(&mut self, b: &mut Builder, back: u64) {
+        let back = b.c(back);
+        self.push(b, self.word(), back);
+        if self.long {
+            let sp = b.get(RSP);
+            let low = b.add_c(self.word(), sp, self.red_zone().wrapping_neg());
+            b.push(Code::Forget, 64, low, sp, 0, 0);
+        }
     }
 
     fn pop(&mut self, b: &mut Builder, w: u8) -> Val {
@@ -685,10 +698,18 @@ impl X86 {
         b.helper(Helper { run, args, reads, writes, addresses: reads & 1 << SCRATCH, exact: false });
     }
 
-    fn branch_to(&mut self, b: &mut Builder, cond: Val, offset: u64) -> u64 {
+    fn branch_to(&mut self, b: &mut Builder, cond: Val, offset: u64, test: Option<Equality>) -> u64 {
         let next = self.next();
-        b.branch(cond, self.wrap(next.wrapping_add(offset)), next);
+        b.branch_on(cond, self.wrap(next.wrapping_add(offset)), next, test);
         next
+    }
+
+    // A conditional jump. JE and JNE also count the bytes that the values behind
+    // ZF have in common.
+    fn jcc(&mut self, b: &mut Builder, cond: u32, offset: u64) -> u64 {
+        let holds = self.flags.holds(b, cond);
+        let test = (cond & 14 == 4 && b.value_profile).then(|| self.flags.equality(b));
+        self.branch_to(b, holds, offset, test)
     }
 
     fn flags_image(&mut self, b: &mut Builder) -> Val {
@@ -780,8 +801,7 @@ impl X86 {
             }
             0x70..=0x7F => {
                 let offset = self.signed_imm(1);
-                let cond = self.flags.holds(b, opcode & 15);
-                return Some(self.branch_to(b, cond, offset));
+                return Some(self.jcc(b, opcode & 15, offset));
             }
             0x80..=0x83 => {
                 if opcode == 0x82 && self.long { return None; }
@@ -1002,15 +1022,12 @@ impl X86 {
                     let zero = self.flags.holds(b, if opcode == 0xE1 { 4 } else { 5 });
                     cond = b.and(cond, zero);
                 }
-                return Some(self.branch_to(b, cond, offset));
+                return Some(self.branch_to(b, cond, offset, None));
             }
             0xE8 | 0xE9 | 0xEB => {
                 let offset = self.signed_imm(if opcode == 0xEB { 1 } else { 4 });
                 let next = self.next();
-                if opcode == 0xE8 {
-                    let back = b.c(next);
-                    self.push(b, self.word(), back);
-                }
+                if opcode == 0xE8 { self.push_return(b, next); }
                 return Some(self.wrap(next.wrapping_add(offset)));
             }
             0xF1 => b.stop(Stop::Breakpoint, 0),
@@ -1038,10 +1055,7 @@ impl X86 {
                     0 | 1 => self.step(b, w, m.rm, kind == 1),
                     2 | 4 => {
                         let target = self.read(b, self.word(), m.rm);
-                        if kind == 2 {
-                            let back = b.c(self.next());
-                            self.push(b, self.word(), back);
-                        }
+                        if kind == 2 { self.push_return(b, self.next()); }
                         b.jump_to(target);
                     }
                     6 => {
@@ -1122,8 +1136,7 @@ impl X86 {
             }
             0x80..=0x8F => {
                 let offset = self.signed_imm(4);
-                let cond = self.flags.holds(b, opcode & 15);
-                return Some(self.branch_to(b, cond, offset));
+                return Some(self.jcc(b, opcode & 15, offset));
             }
             0x90..=0x9F => {
                 let m = self.modrm(b, 0);

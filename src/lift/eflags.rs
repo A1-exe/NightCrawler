@@ -5,7 +5,7 @@
 // CC_A and CC_B carry the note to the next block, where `image` works out every
 // flag.
 
-use crate::il::{mask, Builder, Code, Val};
+use crate::il::{mask, Builder, Code, Equality, Val};
 use crate::state::{CC_A, CC_B, CC_OP};
 
 // Bits of the flags register
@@ -215,6 +215,27 @@ impl Flags {
         if !differs { differ = b.not(w, differ); }
         let both = b.and(differ, change);
         b.shr(w, both, w as u64 - 1)
+    }
+
+    // The values that ZF compares, for the value profile. They come from the
+    // slots, so that a block that does not know the note finds the same ones.
+    pub fn equality(&self, b: &mut Builder) -> Equality {
+        let (op, x, y) = (b.get(CC_OP), b.get(CC_A), b.get(CC_B));
+        let (kind, w) = (b.and_c(op, 0xFF), b.shr(64, op, 8));
+        let (all, wide) = (b.c(!0), b.c(64));
+        let unused = b.sub(64, wide, w);
+        let low = b.alu(Code::Shr, 64, all, unused);
+        // ZF tests the sum of an addition, or a result, against zero
+        let (is_add, is_sub) = (b.alu_c(Code::Eq, 64, kind, ADD), b.alu_c(Code::Eq, 64, kind, SUB));
+        let sum = b.add(64, x, y);
+        let first = b.select(is_add, sum, x);
+        let zero = b.c(0);
+        let second = b.select(is_sub, y, zero);
+        let (x, y) = (b.and(first, low), b.and(second, low));
+        // RAW has no width, and a test of one byte tells no more than ZF
+        let narrow = b.c(8);
+        let gate = b.alu(Code::LtU, 64, narrow, w);
+        Equality { w: 64, x, y, gate: Some(gate) }
     }
 
     // Whether a condition holds, as 0 or 1. `cond` is its number in the

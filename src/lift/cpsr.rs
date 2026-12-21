@@ -6,7 +6,7 @@
 // arithmetic operation (see nzcv.rs), a later result that replaced N and Z, and
 // a later carry. Two bits of CC_OP tell whether the replacements exist.
 
-use crate::il::{Builder, Code, Val};
+use crate::il::{mask, Builder, Code, Equality, Val};
 use crate::lift::nzcv::{self, packed};
 use crate::state::{CC_A, CC_B, CC_C, CC_OP, HI};
 
@@ -137,6 +137,20 @@ impl Flags {
     fn overflow(&mut self, b: &mut Builder) -> Val {
         self.resolve(b);
         self.base.overflow(b)
+    }
+
+    // The values that Z compares, for the value profile. A later result that
+    // replaced Z compares with zero.
+    pub fn equality(&self, b: &mut Builder) -> Equality {
+        let base = self.base.equality(b);
+        let (op, result) = (b.get(CC_OP), b.get(CC_C));
+        let own = b.and_c(op, OWN_RESULT);
+        let result = b.and_c(result, mask(32));
+        let x = b.select(own, result, base.x);
+        let zero = b.c(0);
+        let y = b.select(own, zero, base.y);
+        let gate = base.gate.map(|gate| b.or(own, gate));
+        Equality { x, y, gate, ..base }
     }
 
     // Whether a condition holds, as 0 or 1

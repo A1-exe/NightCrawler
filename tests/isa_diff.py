@@ -672,7 +672,8 @@ def main():
             subprocess.run([GCC, "-nostdlib", "-static", "-no-pie", f"-march={MARCH}", "-o", program, source], check=True)
 
             expected = run(QEMU, program)
-            actual = run([args.emulator, "run"], program)
+            # The comparison needs the result that the processor defines
+            actual = run([args.emulator, "run", "--divide-by-zero", "value"], program)
             if len(expected.stdout) != RECORD * len(batch):
                 stopped = batch[len(expected.stdout) // RECORD]
                 sys.exit(f"QEMU stopped at '{stopped[1]}' (status {expected.returncode}): {expected.stderr.decode()}")
