@@ -66,7 +66,7 @@ Four measurements on this machine, a Ryzen 7 5800X, set the build order:
 | Ideal scalar JIT code | 5.2 billion | `bench/lanes.rs`, a hand-written loop with every check |
 | Ideal AVX2 code, 4 lanes | 20 billion | The same loop in 4 virtual machines |
 
-QEMU shows that an ordinary JIT gains about ten times. Vectorization multiplies that by a factor of two at best on realistic programs, as [vector.md](vector.md#expected-gain) shows. Our scalar JIT reaches 1.8 billion instructions per second on `bench/bench.c`. The vector engine also needs the scalar one, because lanes that travel alone run scalar code.
+QEMU shows that an ordinary JIT gains about ten times. Vectorization multiplies that by a factor of two at best on realistic programs, as [vector.md](vector.md#expected-gain) shows. Our scalar JIT reaches 2.0 billion instructions per second on `bench/bench.c`. The vector engine also needs the scalar one, because lanes that travel alone run scalar code.
 
 ## Architecture
 
@@ -150,7 +150,7 @@ The IL covers instructions. A Linux program needs more, and each architecture de
 
 Every engine preserves five properties, and tests check each one:
 
-1. **Equal input gives an equal run.** `src/threads.rs` derives clocks, timers, and thread switches (`QUANTUM = 10_000`) from `instret`, and `src/loader.rs` supplies a fixed `AT_RANDOM` buffer. `tests/guest.rs` (`feedback_solves_comparisons`) runs a single-job fuzz session twice with the same `--seed` and asserts identical output.
+1. **Equal input gives an equal run.** `src/threads.rs` derives clocks, timers, and thread switches (`QUANTUM = 10_000`) from `instret`, and `src/loader.rs` supplies a fixed `AT_RANDOM` buffer. `tests/guest.rs` (`feedback_solves_comparisons`) runs a fuzz session on one core twice with the same `--seed` and asserts identical output.
 2. **A fault leaves the registers as they were before the faulting instruction.** `Builder` (`src/il/mod.rs`) holds back every `Set` until the instruction finishes, and both JITs commit waiting writes only up to a faulting instruction before handing control to the interpreter to retry it. Unit tests in `src/emu.rs` (`guest_resumes_after_an_uninitialized_read`, `faults_carry_the_right_label`), `src/jit/verify.rs` (`thirty_two_bit_end_of_space_accesses_match`, `dominating_permission_checks_match_interpreter`), and `tests/guest.rs` (`faults_leave_hot_loops_intact`, `word_mode_reports_real_bugs`) enforce this behavior.
 3. **Instruction counts and coverage match across engines.** `--engine verify` (`src/jit/verify.rs`) compares exits, registers, undefined bits, and memory between the scalar JIT (including loop graphs) and the interpreter across short stretches. `--engine verify-vector` (`src/fuzz.rs`) repeats every lane of a four-lane group on a single emulator and compares exits, instruction counts, registers, memory, undefined bits, and coverage signatures. `tests/guest.rs` (`programs_run_on_every_architecture`, `loops_match_under_verify`, `far_memory_matches_under_verify`, `vector_fuzzer_matches_single_lane`) runs both verifiers.
 4. **A lane never observes another lane.** Each lane maintains its own dirty-block list and interleaved register and memory slots (`src/mmu.rs`, `src/state.rs`), and vector stores check permissions for all four lanes before modifying memory (`src/jit/vector.rs`). `--engine verify-vector`, `src/jit/group.rs` (`diverging_lanes_match_single_runs`), and `src/jit/vector.rs` (`stress_splits_and_stucks_match_single_runs`, which forces random scheduler splits) verify lane isolation.

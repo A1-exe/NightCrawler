@@ -27,6 +27,7 @@ use arch::Arch;
 use emu::{EmuExit, EngineKind, Emulator};
 use files::FileType;
 use mmu::UninitMode;
+use nightcrawler::allowed_cores;
 use profile::Activity;
 use sys::handle_sys;
 
@@ -70,10 +71,12 @@ Options for fuzz:
                               and inputs that cause faults to <dir>/faults.
                               A later session continues from that corpus.
   --max-len <n>               Longest input in bytes (default: 4096)
-  --jobs <n>                  Fuzzing threads (default: 2)
+  --cores <all|list>          Run one worker on each of these cores and pin it
+                              there. A list such as 0,2,4-7 names single cores
+                              and ranges (default: the first two cores)
   --cases <n>                 Stop after this many cases
-  --seed <n>                  Seed of the random number generator. With one job,
-                              equal seeds repeat a session exactly.
+  --seed <n>                  Seed of the random number generator. With one
+                              core, equal seeds repeat a session exactly.
 
 Without a program, nightcrawler uses ./test_overflow.";
 
@@ -86,7 +89,8 @@ pub struct Options {
     engine: Option<EngineKind>,
     memory: usize,
     max_instrs: Option<u64>,
-    jobs: usize,
+    // One worker runs on each of these
+    cores: Vec<usize>,
     cases: u64,
     corpus: Option<PathBuf>,
     output: Option<PathBuf>,
@@ -96,7 +100,27 @@ pub struct Options {
     command: Vec<String>,
 }
 
+// Cores for the workers: `all`, or a list of single cores and ranges
+fn parse_cores(val: &str, allowed: &[usize]) -> Result<Vec<usize>, String> {
+    if val == "all" { return Ok(allowed.to_vec()); }
+    let mut cores = Vec::new();
+    for part in val.split(',') {
+        let (first, last) = part.split_once('-').unwrap_or((part, part));
+        let range = match (first.parse::<usize>(), last.parse::<usize>()) {
+            (Ok(first), Ok(last)) if first <= last => first..=last,
+            _ => return Err(format!("--cores needs 'all' or a list such as 0,2,4-7, got '{val}'")),
+        };
+        for core in range {
+            if !allowed.contains(&core) { return Err(format!("this process cannot use core {core}, only {allowed:?}")); }
+            if cores.contains(&core) { return Err(format!("--cores names core {core} twice")); }
+            cores.push(core);
+        }
+    }
+    Ok(cores)
+}
+
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
+    let allowed = allowed_cores();
     let mut opts = Options {
         fuzz: true,
         uninit: UninitMode::Word,
@@ -106,7 +130,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Options, String>
         engine: None,
         memory: 64,
         max_instrs: None,
-        jobs: 2,
+        cores: allowed.iter().copied().take(2).collect(),
         cases: u64::MAX,
         corpus: None,
         output: None,
@@ -166,7 +190,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Options, String>
             }),
             "--mem" => opts.memory = number(&arg, val)? as usize,
             "--max-instrs" => opts.max_instrs = Some(number(&arg, val)?),
-            "--jobs" => opts.jobs = number(&arg, val)?.max(1) as usize,
+            "--cores" => opts.cores = parse_cores(&val, &allowed)?,
             "--cases" => opts.cases = number(&arg, val)?,
             "--corpus" => opts.corpus = Some(val.into()),
             "--output" => opts.output = Some(val.into()),
@@ -304,4 +328,21 @@ fn run_once(emu: &mut Emulator) -> i32 {
     };
     eprintln!("nightcrawler: {exit:x?} at pc {}", emu.location());
     128 + signal
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn core_lists_name_single_cores_and_ranges() {
+        let allowed = [0, 1, 2, 3, 6, 7];
+        let parse = |val: &str| parse_cores(val, &allowed);
+        assert_eq!(parse("all").unwrap(), allowed);
+        assert_eq!(parse("3").unwrap(), [3]);
+        assert_eq!(parse("6,0-2").unwrap(), [6, 0, 1, 2]);
+        for wrong in ["", "0,", "a", "-1", "2-1", "0-", "1,1", "0-2,1", "4", "2-6", "0-99999999999"] {
+            assert!(parse(wrong).is_err(), "{wrong}");
+        }
+    }
 }

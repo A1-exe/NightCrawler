@@ -46,6 +46,22 @@ pub fn rdstc() -> u64 {
     }
 }
 
+// Cores that this process may use, in ascending order
+#[cfg(unix)]
+pub fn allowed_cores() -> Vec<usize> {
+    extern "system" {
+        fn sched_getaffinity(pid: usize, cpusetsize: usize, mask: *mut usize) -> i32;
+    }
+
+    const USIZE_BITS: usize = core::mem::size_of::<usize>() * 8;
+
+    let mut mask = [0usize; 32];
+    if unsafe { sched_getaffinity(0, std::mem::size_of_val(&mask), mask.as_mut_ptr()) } != 0 {
+        return (0..std::thread::available_parallelism().map_or(1, |n| n.get())).collect();
+    }
+    (0..mask.len() * USIZE_BITS).filter(|core| mask[core / USIZE_BITS] >> (core % USIZE_BITS) & 1 != 0).collect()
+}
+
 // OS-agnostic set affinity
 #[cfg(unix)]
 pub fn set_thread_affinity(core: usize) -> Result<(), ()> {

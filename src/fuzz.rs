@@ -191,12 +191,11 @@ pub fn fuzz(mut base: Emulator, opts: &Options) {
         disk_failed: AtomicBool::new(false),
     });
     let start = Instant::now();
-    let threads: Vec<_> = (0..opts.jobs).map(|id| {
+    let threads: Vec<_> = opts.cores.iter().copied().enumerate().map(|(id, core)| {
         let session = session.clone();
         std::thread::spawn(move || {
             // Fuzzing still works if the host refuses to pin the thread
-            let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-            let _ = set_thread_affinity(id % cores);
+            if set_thread_affinity(core).is_err() { eprintln!("nightcrawler: Cannot pin a worker to core {core}"); }
             profile::begin();
             Worker::new(&session, seed ^ (id as u64).wrapping_mul(EDGE_FACTOR)).work();
             profile::collect();

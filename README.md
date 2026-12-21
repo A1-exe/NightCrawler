@@ -37,9 +37,9 @@ The host must run Linux on an x86-64 processor with AVX2, FMA, BMI, LZCNT and PO
 | `--corpus <dir>` | None | (`fuzz`) Loads initial seed files from `<dir>` in sorted name order |
 | `--output <dir>` | None | (`fuzz`) Saves corpus entries to `<dir>/corpus` and fault inputs to `<dir>/faults`; later runs resume from `<dir>/corpus` |
 | `--max-len <n>` | `4096` | (`fuzz`) Caps fuzz input length in bytes |
-| `--jobs <n>` | `2` | (`fuzz`) Sets the number of worker threads |
+| `--cores <all\|list>` | First two cores | (`fuzz`) Starts one worker for each core and pins it there. `all` takes every core that the process may use, and a list such as `0,2,4-7` names single cores and ranges |
 | `--cases <n>` | Unlimited | (`fuzz`) Stops the session after `<n>` cases |
-| `--seed <n>` | Host `rdtsc` | (`fuzz`) Seeds the RNG; equal seeds with `--jobs 1` repeat a session exactly |
+| `--seed <n>` | Host `rdtsc` | (`fuzz`) Seeds the RNG; equal seeds with a single core repeat a session exactly |
 
 | Engine | Effect |
 | --- | --- |
@@ -120,7 +120,7 @@ Use the verification engines to cross-check generated code against the interpret
 
 ```sh
 nightcrawler run --engine verify ./program
-nightcrawler fuzz --engine verify-vector --jobs 1 --seed 1 --cases 200 ./program
+nightcrawler fuzz --engine verify-vector --cores 0 --seed 1 --cases 200 ./program
 ```
 
 `bench/` holds the programs behind the speed figures in the design documents.

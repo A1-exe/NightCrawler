@@ -298,7 +298,7 @@ These commands produce the figures of the rv64gc baseline:
 tests/rv64gc_sysroot.sh
 TC=target/toolchains/riscv64-rv64gc
 $TC/gcc/bin/riscv64-linux-gnu-gcc -O2 bench/json.c -o /tmp/json
-nightcrawler fuzz --engine jit --jobs 1 --seed 1 --cases 40000 --corpus bench/json --sysroot $TC/sysroot --profile on /tmp/json
+nightcrawler fuzz --engine jit --cores 0 --seed 1 --cases 40000 --corpus bench/json --sysroot $TC/sysroot --profile on /tmp/json
 $TC/gcc/bin/riscv64-linux-gnu-gcc -O2 bench/bench.c -o /tmp/bench
 nightcrawler run --sysroot $TC/sysroot --profile on /tmp/bench
 ```

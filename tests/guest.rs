@@ -225,19 +225,52 @@ fn fuzzer_labels_each_crash() {
     assert!(field("timeouts") > 0, "{last}");
 }
 
+// Each worker may use a single core, and no two workers share one
+#[test]
+fn workers_stay_on_their_cores() {
+    if !tools_present() { return; }
+    let program = compile("magic.c", &[]);
+    let allowed = nightcrawler::allowed_cores();
+    let last = allowed.last().unwrap();
+    for (list, expected) in [("all".to_string(), allowed.clone()), (last.to_string(), vec![*last])] {
+        let mut child = Command::new(NIGHTCRAWLER).args(["fuzz", "--cores", &list]).arg(&program)
+            .stdin(Stdio::null()).stdout(Stdio::null()).spawn().unwrap();
+        let tasks = PathBuf::from(format!("/proc/{}/task", child.id()));
+        let pinned = || {
+            let mut cores: Vec<usize> = std::fs::read_dir(&tasks).unwrap()
+                .map(|task| task.unwrap().path())
+                .filter(|task| task.file_name().unwrap().to_str().unwrap() != child.id().to_string())
+                .filter_map(|task| {
+                    let status = std::fs::read_to_string(task.join("status")).ok()?;
+                    status.lines().find_map(|line| line.strip_prefix("Cpus_allowed_list:"))?.trim().parse().ok()
+                }).collect();
+            cores.sort();
+            cores
+        };
+        let start = std::time::Instant::now();
+        while pinned() != expected && start.elapsed().as_secs() < 20 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let found = pinned();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(found, expected, "--cores {list}");
+    }
+}
+
 #[test]
 fn vector_fuzzer_matches_single_lane() {
     if !tools_present() { return; }
     let program = compile("crash.c", &[]);
     let output = run(Command::new(NIGHTCRAWLER)
-        .args(["fuzz", "--engine", "verify-vector", "--jobs", "1", "--seed", "1", "--cases", "200", "--max-instrs", "1000000"])
+        .args(["fuzz", "--engine", "verify-vector", "--cores", "0", "--seed", "1", "--cases", "200", "--max-instrs", "1000000"])
         .arg(&program), b"");
     assert!(output.status.success(), "{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
 }
 
 // Fuzz one program with a fixed seed, and return its output without the timings
 fn fuzz(program: &PathBuf, extra: &[&str]) -> String {
-    let output = run(Command::new(NIGHTCRAWLER).args(["fuzz", "--jobs", "1", "--seed", "1"]).args(extra).arg(program), b"");
+    let output = run(Command::new(NIGHTCRAWLER).args(["fuzz", "--cores", "0", "--seed", "1"]).args(extra).arg(program), b"");
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     String::from_utf8_lossy(&output.stdout).lines().filter(|line| !line.starts_with('[')).map(|l| format!("{l}\n")).collect()
 }
@@ -250,7 +283,7 @@ fn feedback_solves_comparisons() {
         let arguments = ["--cases", "200000", "--uninit", "off"];
         let text = fuzz(&program, &arguments);
         assert!(text.contains("New fault: Signal(6)"), "{flags:?}:\n{text}");
-        // One job with one seed repeats the whole session
+        // One core with one seed repeats the whole session
         assert_eq!(text, fuzz(&program, &arguments), "{flags:?}");
     }
 }
