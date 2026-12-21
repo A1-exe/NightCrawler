@@ -2,10 +2,12 @@
 """Run the demo in a terminal and draw what the terminal shows.
 
     demo/screenshot.py [architecture...]
+    demo/screenshot.py targets
 
 The script types `demo/run.sh <architecture>` into a tmux session, waits for the
 end, and writes the captured screen to demo/screenshots/<architecture>.png.
 Without arguments, it covers every architecture and the table of all of them.
+`targets` draws the table of demo/targets.sh instead.
 It needs tmux and Pillow.
 """
 import pathlib
@@ -71,6 +73,9 @@ def draw(lines, title, path):
 
 
 names = sys.argv[1:] or ALL
+if names == ["targets"]:
+    draw(capture("demo/targets.sh"), "NightCrawler on published test programs", ROOT / "demo/screenshots/targets.png")
+    sys.exit()
 for name in names:
     draw(capture(f"demo/run.sh {name}"), f"NightCrawler on {name}", ROOT / f"demo/screenshots/{name}.png")
 if len(names) > 1:

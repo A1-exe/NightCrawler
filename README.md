@@ -24,7 +24,7 @@ The guest's environment holds one variable, `LD_BIND_NOW=1`. It makes the dynami
 The host must run Linux on an x86-64 processor with AVX2, FMA, BMI, LZCNT and POPCNT, such as Intel Haswell or AMD Zen and anything later. NightCrawler checks for them when it starts.
 
 ## Demo
-[`demo/run.sh`](demo/run.sh) compiles a small image parser with a heap overflow for all twelve guests, finds the bug on each one, and replays the crashing input. [demo/README.md](demo/README.md) shows a screenshot of every session.
+[`demo/run.sh`](demo/run.sh) compiles a small image parser with a heap overflow for all twelve guests, finds the bug on each one, and replays the crashing input. [demo/README.md](demo/README.md) shows a screenshot of every session. [`demo/targets.sh`](demo/targets/README.md) runs 27 small test programs from LLVM, LibAFL and Google, and lists what NightCrawler finds in each.
 
 ![NightCrawler finds the overflow on RISC-V](demo/screenshots/riscv64.png)
 

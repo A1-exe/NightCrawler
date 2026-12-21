@@ -4,6 +4,8 @@ This demo fuzzes a small program on every architecture that NightCrawler support
 
 ![The crash and the crashing input for every guest](screenshots/all.png)
 
+A second demo, [`demo/targets.sh`](targets/README.md), runs 27 small test programs that other fuzzers publish, from comparisons with magic strings to use after free and double free.
+
 ## The bug
 
 [`target.c`](target.c) reads an image with a palette. A file starts with the magic number `NCIM`, the version 2 and the number of colors, and three bytes per color follow. The program allocates space for 16 colors and never compares the number in the file with that limit, so a file with 17 colors or more writes behind the heap block.

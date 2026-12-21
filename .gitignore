@@ -1,3 +1,4 @@
 /target
 /demo/build
 /demo/output/*/corpus
+/demo/output/targets
