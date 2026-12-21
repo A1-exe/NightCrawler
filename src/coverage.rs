@@ -277,8 +277,7 @@ impl Coverage {
         assert!(index < MAP_SIZE);
         let row_zero = index < HASHED && unsafe { *(self.bank.counts(0).add(index * lanes) as *const u32) == 0 };
         let counter = self.counter(index);
-        let (count, _) = counter.overflowing_sub(1);
-        *counter = if count == 0 { SATURATED } else { count };
+        *counter = (*counter as i8).saturating_sub(1) as u8;
         if row_zero {
             let touched = unsafe { &mut *self.bank.group_touched() };
             touched.list[touched.len] = index as u16;

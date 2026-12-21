@@ -45,9 +45,15 @@ pub const ARGS: usize = MXCSR + 16;
 // Base of the interleaved edge counter rows and the group's shared edge list
 pub const ROW_COUNTS: usize = MXCSR + 20;
 pub const GROUP_TOUCHED: usize = MXCSR + 21;
+// Non-zero while any lane in a group holds undefined bits
+pub const GROUP_TAINTED: usize = MXCSR + 22;
+// Per-lane status from the last vector helper call (0 ok, 1 error, 2 stop)
+pub const HELPER_STATUS: usize = MXCSR + 23;
 
 // Distance of the edge counters from the slots, without lanes
 pub const COUNTS_OFFSET: i32 = ((SLOTS + HOST_SLOTS) * 8) as i32;
+// Distance of the interleaved edge counter rows from lane 0's slots (L = 4)
+pub const ROW_COUNTS_OFFSET: i32 = COUNTS_OFFSET * 4;
 // Distance of the list of visited edges of a single lane
 pub const TOUCHED_OFFSET: i32 = COUNTS_OFFSET + MAP_SIZE as i32;
 
@@ -83,12 +89,16 @@ pub enum Reason {
     Hot,
     // The lane reached or passed its meeting key
     Meet,
+    // Lanes diverged in vector code and need scalar scheduling
+    Split,
+    // A vector helper call stopped or failed on at least one lane
+    Helpers,
 }
 
 impl Reason {
     pub fn from(number: u64) -> Self {
         use Reason::*;
-        [Link, Miss, Budget, Interpret, Stop, Error, Continue, Hot, Meet][number as usize]
+        [Link, Miss, Budget, Interpret, Stop, Error, Continue, Hot, Meet, Split, Helpers][number as usize]
     }
 }
 
@@ -121,6 +131,8 @@ pub struct Options {
     pub shift: u8,
     // Address of the engine's back-edge counter array, or 0 to disable graphs
     pub hot: u64,
+    #[cfg(test)]
+    pub stress: bool,
     pub thunks: Thunks,
 }
 
@@ -168,6 +180,8 @@ impl Options {
                 _ => 1,
             },
             hot: 0,
+            #[cfg(test)]
+            stress: false,
             thunks: Thunks::default(),
         }
     }
@@ -268,7 +282,7 @@ pub struct Pair {
 
 // SAFETY (for all of them): `emu` is the emulator that runs the code, and
 // Engine::run touches it through the same pointer only.
-extern "C" fn slow_load(emu: *mut Emulator, addr: u64, size: u64, wide: u64) -> Pair {
+pub(crate) extern "C" fn slow_load(emu: *mut Emulator, addr: u64, size: u64, wide: u64) -> Pair {
     let _scope = profile::scope(Activity::SlowLoad);
     let memory = unsafe { &(*emu).memory };
     let (addr, size) = (VirtAddr(addr as usize), size as usize);
@@ -295,7 +309,7 @@ extern "C" fn slow_forget(emu: *mut Emulator, start: u64, end: u64) {
 // Returns 0 to go on, 1 after an error, and 2 if the block must stop behind the
 // instruction. Generated code may go on while undefined bits remain, as long as
 // the helper added none: the engine made sure that the block reads none of them.
-extern "C" fn run_helper(emu: *mut Emulator, helper: *const Helper, remaining: u64) -> u64 {
+pub(crate) extern "C" fn run_helper(emu: *mut Emulator, helper: *const Helper, remaining: u64) -> u64 {
     let emu = unsafe { &mut *emu };
     let _scope = profile::scope_at(Activity::Helper, emu.pc());
     emu.instret = emu.budget_end - remaining;

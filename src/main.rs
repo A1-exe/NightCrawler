@@ -52,9 +52,11 @@ Options:
                               (default: the first that exists of the host's
                               cross-compiler directories for the architecture)
   --mem <MiB>                 Guest memory beyond the program (default: 64)
-  --engine <interpreter|jit|vector>
-                              How to run guest code (default: jit for run,
-                              vector for fuzz)
+  --engine <interpreter|jit|vector|verify|verify-vector>
+                              How to run guest code (default: jit). 'vector'
+                              fuzzes with groups of four inputs. 'verify' checks
+                              the jit against the interpreter, and
+                              'verify-vector' does so for groups
   --strace <on|off>           Print every system call (default: off)
   --profile <off|on|places>   Report where the processor time went, and at
                               which addresses (default: off)
@@ -185,6 +187,14 @@ fn main() {
         std::process::exit(2);
     });
 
+    // Generated code uses these instructions without another check
+    let host = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") && is_x86_feature_detected!("bmi1")
+        && is_x86_feature_detected!("bmi2") && is_x86_feature_detected!("lzcnt") && is_x86_feature_detected!("popcnt");
+    if !host {
+        eprintln!("nightcrawler: this processor lacks AVX2, FMA, BMI, LZCNT or POPCNT");
+        std::process::exit(1);
+    }
+
     let stdin = if opts.fuzz { FileType::FuzzInput } else { FileType::HostInput };
     let load = || -> Result<Emulator, EmuExit> {
         let program = loader::inspect(&opts.command[0])?;
@@ -194,7 +204,7 @@ fn main() {
         emu.echo = !opts.fuzz;
         emu.check_heap = opts.check_heap;
         emu.strace = opts.strace;
-        emu.engine = opts.engine.unwrap_or(if opts.fuzz { EngineKind::Jit } else { EngineKind::Jit });
+        emu.engine = opts.engine.unwrap_or(EngineKind::Jit);
         emu.load(&opts.command[0], &opts.command, &[], stdin)?;
         Ok(emu)
     };

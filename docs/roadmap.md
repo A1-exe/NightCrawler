@@ -1,6 +1,6 @@
 # Roadmap
 
-**Status:** Step 4, the vector engine, is in progress. Groups of four lanes run through shared scalar code and match single runs. Next action: the AVX2 code generator (`src/jit/vector.rs`). Step 5 and the measurements for step 6 run beside it in their own worktrees. Tuning waits for one profile of the whole system after step 6.
+**Status:** Step 4 works and misses its speed target. Step 5 stands finished in a worktree and waits for its commit on this branch. Next action: commit step 5 with its figures, then the measurements of step 6, then one profile of the whole system and work on whatever costs the most.
 
 NightCrawler runs programs for RISC-V, ARM, x86 and MIPS, each with 32 and 64 bits, on an interpreter and a scalar JIT. The work ahead makes it faster. Six steps lead there, in this order, and each one ends with numbers that a command can check.
 
@@ -144,6 +144,10 @@ The first target therefore stays open. Further work on it waits until all steps 
 One engine runs 1 to N lanes: four of 64 bits, or eight of 32 bits for guests of that size. [vector.md](vector.md) holds the design.
 
 Done when the JSON parser and Lua run at least 1.5 times as many cases per second as on the scalar JIT. The simulation predicts a factor of 1.7 to 2.1 on translated code with four lanes.
+
+**Outcome.** Groups of four lanes run AVX2 code while they agree and scalar code while they do not. `--engine verify-vector` finds no difference between a lane and a single run on the JSON parser or on Lua for seven guests, in every mode for uninitialized memory. The step misses its speed target: vector groups reach 0.79 times the scalar JIT's cases per second on the JSON parser and 0.77 to 0.78 times on Lua. [vector.md](vector.md#results) holds the figures and their causes, and lists [where the engine departs from the directive](vector.md#differences-from-the-plan).
+
+The first groups ran scalar code only. Vector code then took over 50% of the parser's instructions and 16% of Lua's. Further work on speed waits for the profile of the whole system, which follows step 6.
 
 ## 5. Memory
 

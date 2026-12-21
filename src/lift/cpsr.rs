@@ -99,7 +99,9 @@ impl Flags {
         let own = b.or(rest, carry);
         let has_carry = b.and_c(op, OWN_CARRY);
         let raw = b.select(has_carry, own, mixed);
-        self.set_raw(b, raw);
+        self.base.0 = nzcv::Note::Raw(raw);
+        self.result = None;
+        self.carry = None;
         raw
     }
 

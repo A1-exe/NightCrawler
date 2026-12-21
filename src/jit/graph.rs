@@ -14,7 +14,7 @@ use crate::il::{Block, Code, Op, KEEP_MODE};
 use crate::jit::asm::{R10, R11, R8, R9};
 use crate::jit::runtime::written_table;
 use crate::jit::scalar::{self, Pin};
-use crate::jit::{Engine, RESERVE};
+use crate::jit::Engine;
 use crate::profile::{self, Activity, Amount};
 use crate::state::{FP, MODE, SLOTS};
 
@@ -77,7 +77,7 @@ fn is_call(block: &Block) -> bool {
 impl Engine {
     pub(super) fn build_graph(&mut self, emu: &mut Emulator) {
         let _scope = profile::scope(Activity::Graph);
-        if self.opts.hot == 0 || self.used + RESERVE > self.pages.len {
+        if self.opts.hot == 0 || self.core.needs_reset() {
             return;
         }
         let (pc, mode) = (emu.pc(), emu.regs.get(MODE));
@@ -87,7 +87,7 @@ impl Engine {
         if self.tried.contains_key(&tried_key) {
             return;
         }
-        let Some(head_entry) = self.caches.get(&version).and_then(|c| c.entries.get(&head)) else {
+        let Some(head_entry) = self.core.caches.get(&version).and_then(|c| c.entries.get(&head)) else {
             return;
         };
         if head_entry.code == 0 || head_entry.graph != 0 {
@@ -236,33 +236,33 @@ impl Engine {
             inputs.push((block.clone(), addr));
         }
 
-        let Some(unit) = scalar::compile_graph(&mut self.work, &inputs, &pinned, &self.opts, self.used, self.links.len()) else {
+        let Some(unit) = scalar::compile_graph(&mut self.work, &inputs, &pinned, &self.opts, self.core.used, self.core.links.len()) else {
             return;
         };
         let len = self.work.code().len();
-        if self.used + len > self.pages.len {
+        if self.core.used + len > self.core.pages.len {
             return;
         }
 
         let at = self.append_work();
-        let graph_addr = self.pages.exec as u64 + at as u64;
+        let graph_addr = self.core.exec(at);
         self.tables.extend(member_tables);
         self.graph_blocks.extend(members);
-        self.links.extend_from_slice(&self.work.links);
+        self.core.links.extend_from_slice(&self.work.links);
         profile::amount(Amount::Graphs, 1);
         if profile::sampling() {
             profile::code(graph_addr, unit.cold, len, std::mem::take(&mut self.work.marks), "graph code");
         }
 
-        let entry = self.caches.get_mut(&version).unwrap().entries.get_mut(&head).unwrap();
+        let entry = self.core.caches.get_mut(&version).unwrap().entries.get_mut(&head).unwrap();
         entry.graph = graph_addr;
-        let head_offset = (entry.code - self.pages.exec as u64) as usize;
+        let head_offset = (entry.code - self.core.pages.exec as u64) as usize;
         let distance = (at as i64 - (head_offset + 5) as i64) as i32;
         // SAFETY: head_offset points to the start of the head's tier-1 entry,
         // which begins with at least 6 bytes before entry.body.
         unsafe {
-            *self.pages.write.add(head_offset) = 0xE9;
-            (self.pages.write.add(head_offset + 1) as *mut i32).write_unaligned(distance);
+            *self.core.pages.write.add(head_offset) = 0xE9;
+            (self.core.pages.write.add(head_offset + 1) as *mut i32).write_unaligned(distance);
         }
     }
 }

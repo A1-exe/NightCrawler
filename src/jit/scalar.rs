@@ -1629,7 +1629,7 @@ impl Gen<'_> {
     fn count_at(&mut self, counter: Rm, index: Option<usize>) {
         let (at, back) = (self.a.label(), self.a.label());
         self.a.alu_imm(Alu::Sub, 8, counter, 1);
-        self.a.jump_if(Cond::Equal, at);
+        self.a.jump_if(if self.opts.lanes > 1 { Cond::Overflow } else { Cond::Equal }, at);
         let hashed = index.is_none_or(|index| index < HASHED);
         let first = (self.opts.lanes > 1 && hashed).then(|| {
             let label = self.a.label();

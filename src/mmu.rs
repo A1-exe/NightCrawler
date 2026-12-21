@@ -936,6 +936,12 @@ impl Mmu {
         Ok(())
     }
 
+    // Whether `try_store` will succeed for this access without changing memory
+    pub fn can_store(&self, addr: u64, size: usize) -> bool {
+        let Ok(range) = self.checked_range(VirtAddr(addr as usize), size, Perm(PermBit::Write as u8)) else { return false };
+        !self.pieces(range).flat_map(|piece| self.perms(piece)).any(|p| p.0 & PermBit::Execute as u8 != 0)
+    }
+
     // Store on behalf of generated code. Returns false if the interpreter should
     // do it instead, because the store faults or changes code.
     pub fn try_store(&mut self, addr: u64, val: u64, size: usize) -> bool {

@@ -28,6 +28,8 @@ pub enum Rm {
     M { base: u8, index: Option<(u8, u8)>, disp: i32 },
     // Offset in the code area
     At(usize),
+    // Forward or backward label inside the current buffer (RIP-relative)
+    Label(Label),
 }
 
 pub fn mem(base: u8, disp: i32) -> Rm { Rm::M { base, index: None, disp } }
@@ -78,7 +80,8 @@ pub struct Asm {
     // Offset of `code[0]` in the code area
     pub origin: usize,
     labels: Vec<usize>,
-    fixups: Vec<(usize, Label)>,
+    // (offset of disp32 in `code`, target label, immediate bytes behind disp32)
+    fixups: Vec<(usize, Label, usize)>,
 }
 
 const UNBOUND: usize = usize::MAX;
@@ -88,6 +91,7 @@ struct Insn {
     ptr: *mut u8,
     len: usize,
     base: usize,
+    fixup: Option<(usize, Label, usize)>,
 }
 
 impl Insn {
@@ -137,6 +141,11 @@ impl Insn {
                 self.byte(reg | 5);
                 let next = self.base + self.len + 4 + tail;
                 self.imm32((at as i64 - next as i64) as i32);
+            }
+            Rm::Label(label) => {
+                self.byte(reg | 5);
+                self.fixup = Some((self.len, label, tail));
+                self.imm32(0);
             }
             Rm::M { base, index, disp } => {
                 let (mode, short) = match disp {
@@ -192,10 +201,10 @@ impl Asm {
 
     // Fill in the distances to all labels in place
     pub fn resolve(&mut self) {
-        for &(at, label) in &self.fixups {
+        for &(at, label, tail) in &self.fixups {
             let target = self.labels[label.0 as usize];
             assert!(target != UNBOUND, "jump to an unbound label");
-            let distance = target as i64 - (self.origin + at + 4) as i64;
+            let distance = target as i64 - (self.origin + at + 4 + tail) as i64;
             self.code[at..at + 4].copy_from_slice(&(distance as i32).to_le_bytes());
         }
         self.fixups.clear();
@@ -216,9 +225,13 @@ impl Asm {
             ptr: unsafe { self.code.as_mut_ptr().add(len) },
             len: 0,
             base: self.origin + len,
+            fixup: None,
         };
         f(&mut insn);
         debug_assert!(insn.len <= 16);
+        if let Some((off, label, tail)) = insn.fixup {
+            self.fixups.push((len + off, label, tail));
+        }
         // SAFETY: `f` initialized `insn.len` bytes inside the 16 reserved bytes
         unsafe { self.code.set_len(len + insn.len); }
     }
@@ -237,7 +250,7 @@ impl Asm {
         match rm {
             Rm::R(rm) => (0, rm >> 3),
             Rm::M { base, index, .. } => (index.map_or(0, |(index, _)| index >> 3), base >> 3),
-            Rm::At(_) => (0, 0),
+            Rm::At(_) | Rm::Label(_) => (0, 0),
         }
     }
 
@@ -433,7 +446,7 @@ impl Asm {
     pub fn cmov(&mut self, cond: Cond, w: u8, reg: u8, rm: Rm) { self.legacy(0, w, false, 0x0F40 | cond as u32, reg, rm, 0, 0); }
 
     pub fn jump_if(&mut self, cond: Cond, label: Label) {
-        self.fixups.push((self.code.len() + 2, label));
+        self.fixups.push((self.code.len() + 2, label, 0));
         self.write(|out| {
             out.byte(0x0F);
             out.byte(0x80 | cond as u8);
@@ -442,7 +455,7 @@ impl Asm {
     }
 
     pub fn jump(&mut self, label: Label) {
-        self.fixups.push((self.code.len() + 1, label));
+        self.fixups.push((self.code.len() + 1, label, 0));
         self.write(|out| {
             out.byte(0xE9);
             out.imm32(0);
@@ -524,6 +537,46 @@ impl Asm {
         let kind = match op { Shift::Shr => 2, Shift::Sar => 4, Shift::Shl => 6, Shift::Ror => unreachable!() };
         self.vex_imm(P66, M0F, false, long, opcode, kind, dst, Rm::R(src), count);
     }
+
+    // Clear upper halves of YMM registers before calling non-AVX code
+    pub fn vzeroupper(&mut self) {
+        self.write(|out| {
+            out.byte(0xC5);
+            out.byte(0xF8);
+            out.byte(0x77);
+        });
+    }
+
+    // Broadcast a 64-bit value into all four lanes of a YMM register
+    pub fn vpbroadcastq(&mut self, dst: u8, rm: Rm) { self.vex(P66, M38, false, true, 0x59, dst, 0, rm); }
+
+    // Blend 32-bit dwords by an immediate mask
+    pub fn vpblendd(&mut self, dst: u8, a: u8, b: Rm, imm: u8) { self.vex_imm(P66, M3A, false, true, 0x02, dst, a, b, imm); }
+
+    // Blend bytes: pick `b` where bit 7 of `mask` is 1, else `a`
+    pub fn vpblendvb(&mut self, dst: u8, a: u8, b: Rm, mask: u8) {
+        self.vex_imm(P66, M3A, false, true, 0x4C, dst, a, b, mask << 4);
+    }
+
+    // Test vector bits: ZF = (a & b) == 0, CF = (!a & b) == 0
+    pub fn vptest(&mut self, long: bool, a: u8, b: Rm) { self.vex(P66, M38, false, long, 0x17, a, 0, b); }
+
+    // Extract sign bits of 64-bit, 32-bit, or 8-bit lanes into a general register
+    pub fn vmovmskpd(&mut self, g: u8, y: u8) { self.vex(P66, M0F, false, true, 0x50, g, 0, Rm::R(y)); }
+    pub fn vmovmskps(&mut self, g: u8, y: u8) { self.vex(P0, M0F, false, true, 0x50, g, 0, Rm::R(y)); }
+    pub fn vpmovmskb(&mut self, g: u8, y: u8) { self.vex(P66, M0F, false, true, 0xD7, g, 0, Rm::R(y)); }
+
+    // Zero-extend four bytes from XMM/m32 into four 64-bit lanes of YMM
+    pub fn vpmovzxbq(&mut self, dst: u8, rm: Rm) { self.vex(P66, M38, false, true, 0x32, dst, 0, rm); }
+
+    // Per-lane variable shifts (64-bit logical left/right, 32-bit arithmetic right)
+    pub fn vpsllvq(&mut self, dst: u8, a: u8, b: Rm) { self.vex(P66, M38, true, true, 0x47, dst, a, b); }
+    pub fn vpsrlvq(&mut self, dst: u8, a: u8, b: Rm) { self.vex(P66, M38, true, true, 0x45, dst, a, b); }
+    pub fn vpsravd(&mut self, dst: u8, a: u8, b: Rm) { self.vex(P66, M38, false, true, 0x46, dst, a, b); }
+
+    // BMI2 parallel bit extract and deposit
+    pub fn pext(&mut self, w: u8, dst: u8, src: u8, mask: Rm) { self.vex(PF3, M38, w == 64, false, 0xF5, dst, src, mask); }
+    pub fn pdep(&mut self, w: u8, dst: u8, src: u8, mask: Rm) { self.vex(PF2, M38, w == 64, false, 0xF5, dst, src, mask); }
 }
 
 #[cfg(test)]
@@ -567,5 +620,22 @@ mod tests {
             a.jump_at(0);
         });
         assert_eq!(code, [0xE9, 1, 0, 0, 0, 0xC3, 0xE9, 0xF5, 0xFF, 0xFF, 0xFF]);
+    }
+
+    #[test]
+    fn label_operands_account_for_trailing_immediates() {
+        let code = bytes(|a| {
+            let data = a.label();
+            // vpblendd ymm1, ymm2, [rip + data], 0xAA  (1-byte immediate behind disp32)
+            a.vpblendd(1, 2, Rm::Label(data), 0xAA);
+            a.vzeroupper();
+            a.bind(data);
+        });
+        // Instruction is 10 bytes (C4 E3 6D 02 0D <disp32> AA), followed by 3-byte vzeroupper,
+        // so displacement from end of vpblendd to `data` is 3.
+        assert_eq!(&code[0..5], &[0xC4, 0xE3, 0x6D, 0x02, 0x0D]);
+        assert_eq!(i32::from_le_bytes(code[5..9].try_into().unwrap()), 3);
+        assert_eq!(code[9], 0xAA);
+        assert_eq!(&code[10..13], &[0xC5, 0xF8, 0x77]);
     }
 }

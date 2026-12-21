@@ -26,6 +26,7 @@ macro_rules! activities {
 activities! {
     Other "unaccounted",
     Translated "translated code",
+    Vector "vector code",
     Helper "helpers",
     Evaluate "operations in Rust",
     SlowLoad "slow loads",

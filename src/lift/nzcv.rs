@@ -174,7 +174,7 @@ impl Flags {
         }
         let (op, x, y) = (b.get(CC_OP), b.get(CC_A), b.get(CC_B));
         let raw = b.call(packed, op, x, y);
-        self.set_raw(b, raw);
+        self.0 = Note::Raw(raw);
         raw
     }
 

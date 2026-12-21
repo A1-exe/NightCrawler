@@ -106,7 +106,7 @@ All engines work on the same structure, with the number of lanes as a constant p
 - **Memory:** 8-byte words of all lanes alternate, so the word at one guest address lies side by side for all of them. With one lane, this equals the flat layout of today.
 - **Permissions:** One byte per guest byte, in the same layout and with the meaning that `src/mmu.rs` defines.
 
-The scalar JIT takes the lane count as a parameter of code generation from its first version. It can then run a single lane inside the memory of a vector group, which [vector.md](vector.md#lanes-that-run-alone) depends on.
+The scalar JIT takes the lane count as a parameter of code generation from its first version. It can then run a single lane inside the memory of a vector group, which [vector.md](vector.md#two-kinds-of-code) depends on.
 
 ### What an instruction set must provide
 
@@ -149,7 +149,7 @@ Every engine must preserve these properties. The test suite checks them today, a
 | SLEIGH semantics contain errors | Compare random instructions with QEMU for each instruction set, as `tests/isa_diff.py` does for RISC-V. x86-64 guests can also run directly on the host processor |
 | The vector engine gains too little on AVX2 | [roadmap.md](roadmap.md) sets a measured limit, and the project keeps the scalar JIT if the engine misses it |
 | This processor lacks AVX-512 | AVX2 comes first. The AVX-512 version needs other hardware for any performance claim |
-| Floating-point flags differ between lanes | [vector.md](vector.md#floating-point) describes the check |
+| Floating-point flags differ between lanes | Blocks with floating point run in scalar code, as [vector.md](vector.md#vector-code) explains |
 | A change breaks RISC-V unnoticed | Every step must pass the complete suite with each engine |
 
 ## Sources

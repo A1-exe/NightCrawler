@@ -279,7 +279,7 @@ impl Mips {
                 let negative = if rs == 0 { b.c(0) } else { let zero = b.c(0); b.alu(Code::LtS, w, val, zero) };
                 let cond = if rt & 1 != 0 { b.flip(negative) } else { negative };
                 if rt & 0x10 != 0 { link(b, 31); }
-                let cond = if b.constant(cond) == Some(1) { None } else { Some(cond) };
+                let cond = if rs == 0 && rt & 1 != 0 { None } else { Some(cond) };
                 Some(Branch { cond, target: Target::Fixed(near), likely: rt & 2 != 0 })
             }
             2 | 3 => {
@@ -298,7 +298,7 @@ impl Mips {
                     2 => b.alu(Code::LeS, w, x, y),
                     _ => b.alu(Code::LtS, w, y, x),
                 };
-                let cond = if b.constant(cond) == Some(1) { None } else { Some(cond) };
+                let cond = if op & 3 == 0 && rs == rt || op & 3 == 2 && rs == 0 { None } else { Some(cond) };
                 Some(Branch { cond, target: Target::Fixed(near), likely: op & 0x10 != 0 })
             }
             17 if rs == 8 => {

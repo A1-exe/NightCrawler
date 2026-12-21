@@ -7,9 +7,10 @@
 
 use std::collections::HashSet;
 
-use crate::coverage::Coverage;
+use crate::coverage::{Coverage, Mode};
 use crate::emu::{Blocks, EmuExit, EngineKind, Emulator};
 use crate::jit::runtime::{WAIT_PC, WAIT_SP};
+use crate::jit::vector::{Turn, VectorEngine};
 use crate::jit::Engine;
 use crate::profile::{self, Activity};
 use crate::state::MODE;
@@ -19,6 +20,7 @@ pub const LANES: usize = 4;
 pub struct Group {
     pub lanes: Vec<Emulator>,
     engine: Option<Box<Engine>>,
+    vector: Box<VectorEngine>,
     blocks: Blocks,
     joins: Option<HashSet<u64>>,
 }
@@ -31,7 +33,13 @@ impl Group {
             lane.joins = None;
         }
         let engine = Some(Box::new(Engine::new(&lanes[0])));
-        Self { lanes, engine, blocks: Blocks::default(), joins: Some(HashSet::new()) }
+        let vector = Box::new(VectorEngine::new(&lanes[0]));
+        Self { lanes, engine, vector, blocks: Blocks::default(), joins: Some(HashSet::new()) }
+    }
+
+    #[cfg(test)]
+    pub fn set_stress(&mut self, stress: bool) {
+        self.vector.opts.stress = stress;
     }
 
     pub fn collect_coverage(&mut self) {
@@ -52,6 +60,7 @@ impl Group {
         let mut exits: [Option<EmuExit>; LANES] = std::array::from_fn(|_| None);
         let mut live = LANES;
         let mut last = LANES - 1;
+        let mut try_vector = true;
         while live > 0 {
             let mut keys = [(0u64, 0u64); LANES];
             for i in 0..LANES {
@@ -60,17 +69,38 @@ impl Group {
                 }
             }
 
-            // Vector execution hook: when all lanes are unfinished and share
-            // (sp, pc), MODE and memory.code_version, the next task tries
-            // AVX2 code here before falling back to scalar execution below.
-            if live == LANES {
+            if live == LANES && try_vector {
                 let (key0, mode0, version0) = (keys[0], self.lanes[0].regs.get(MODE), self.lanes[0].memory.code_version);
                 let aligned = (1..LANES).all(|i| {
                     keys[i] == key0
                         && self.lanes[i].regs.get(MODE) == mode0
                         && self.lanes[i].memory.code_version == version0
                 });
-                let _ = aligned;
+                if aligned {
+                    let want_edges = self.lanes[0].coverage.mode == Mode::Edges;
+                    if self.vector.opts.edges != want_edges {
+                        #[cfg(test)]
+                        let stress = self.vector.opts.stress;
+                        self.vector = Box::new(VectorEngine::new(&self.lanes[0]));
+                        #[cfg(test)]
+                        { self.vector.opts.stress = stress; }
+                    }
+                    match self.vector.run(&mut self.lanes) {
+                        Turn::Stuck => { try_vector = false; }
+                        Turn::Split => continue,
+                        Turn::Exits(batch) => {
+                            for i in 0..LANES {
+                                if let Some(exit) = batch[i].clone() {
+                                    if let Some(done) = settle(i, &mut self.lanes[i], exit) {
+                                        exits[i] = Some(done);
+                                        live -= 1;
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                }
             }
 
             let mut chosen = None;
@@ -93,6 +123,8 @@ impl Group {
             };
 
             let emu = &mut self.lanes[lane];
+            let before_instret = emu.instret;
+            let before_key = keys[lane];
             emu.regs.set(WAIT_SP, wait.0);
             emu.regs.set(WAIT_PC, wait.1);
             emu.jit = self.engine.take();
@@ -103,10 +135,15 @@ impl Group {
             std::mem::swap(&mut emu.blocks, &mut self.blocks);
             self.engine = emu.jit.take();
 
-            if exit == EmuExit::Meeting { continue; }
+            if exit == EmuExit::Meeting {
+                if emu.instret != before_instret || (emu.sp(), emu.pc()) != before_key { try_vector = true; }
+                continue;
+            }
             if let Some(done) = settle(lane, emu, exit) {
                 exits[lane] = Some(done);
                 live -= 1;
+            } else if emu.instret != before_instret || (emu.sp(), emu.pc()) != before_key {
+                try_vector = true;
             }
         }
         exits.map(Option::unwrap)

@@ -1,6 +1,6 @@
 # The intermediate language
 
-Front ends translate guest instructions into this language, and the engines run it: the interpreter in `src/il/interp.rs` and the JIT in `src/jit/`. `src/il/mod.rs` defines it, and this document explains its rules and the second tier that comes next.
+Front ends translate guest instructions into this language, and the engines run it: the interpreter in `src/il/interp.rs`, the scalar JIT, and the vector engine for groups of four lanes, both in `src/jit/`. `src/il/mod.rs` defines it, and this document explains its rules and the graphs of the second tier. [vector.md](vector.md) covers the vector engine.
 
 ## Principles
 
@@ -11,7 +11,7 @@ Front ends translate guest instructions into this language, and the engines run 
 
 ## Blocks
 
-A block holds up to 64 consecutive guest instructions. It ends after a jump, at a loop back to one of its own instructions, or where the next instruction cannot be read.
+A block holds up to 64 consecutive guest instructions. It ends after a jump, at a loop back to one of its own instructions, or where the next instruction cannot be read. In a group of lanes, scalar blocks also end where a branch can bring lanes back together, so that a lane can stop there and wait.
 
 Its key consists of the guest address and a decoder mode, since the same bytes can mean different things:
 
