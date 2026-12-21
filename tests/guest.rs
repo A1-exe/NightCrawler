@@ -366,9 +366,16 @@ fn groups_and_single_lanes_agree_at_every_case_limit() {
 fn a_session_that_changes_between_engines_finds_the_same() {
     if !tools_present() { return; }
     let program = compile("magic.c", &["-O2"]);
-    let (found, share) = summary(&program, "auto", 150_000);
-    assert!((1..100).contains(&share), "{share}% in groups");
-    assert_eq!(found, summary(&program, "jit", 150_000).0);
+    // The first groups run after about a second of work. How many cases that takes
+    // depends on the machine, so look for a session that is long enough.
+    let mut cases = 250_000;
+    let found = loop {
+        let (found, share) = summary(&program, "auto", cases);
+        if (1..100).contains(&share) { break found; }
+        assert!(cases < 16_000_000, "{share}% in groups after {cases} cases");
+        cases *= 2;
+    };
+    assert_eq!(found, summary(&program, "jit", cases).0);
 }
 
 // Start cases in the middle of a program, and hand them their input in every way

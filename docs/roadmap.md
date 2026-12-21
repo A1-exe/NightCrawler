@@ -1,6 +1,6 @@
 # Roadmap
 
-**Status:** All six steps have commits on branch `vectorized`, and so do the [profile of the whole system](#profile-of-the-whole-system) and two later rounds: [most instructions in vector code](#most-instructions-in-vector-code) and [groups in everyday use](#groups-in-everyday-use). The last one also added [snapshots at any place](harness.md). Steps 3 and 4 miss their speed targets on real programs, and the measurements of step 6 speak against all three of its ideas. No step is open. Next action: decide whether to merge the branch into `main`.
+**Status:** Branch `main` holds all six steps, the [profile of the whole system](#profile-of-the-whole-system) and two later rounds: [most instructions in vector code](#most-instructions-in-vector-code) and [groups in everyday use](#groups-in-everyday-use). The last one also added [snapshots at any place](harness.md). Steps 3 and 4 miss their speed targets on real programs, and the measurements of step 6 speak against all three of its ideas. No step is open.
 
 NightCrawler runs programs for RISC-V, ARM, x86 and MIPS, each with 32 and 64 bits, on an interpreter and a scalar JIT. The work ahead makes it faster. Six steps lead there, in this order, and each one ends with numbers that a command can check.
 
