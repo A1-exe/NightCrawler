@@ -158,7 +158,8 @@ pub extern "C" fn fix_nan(imm: u64, a: u64, b: u64, c: u64, host: u64) -> u64 {
     let signaling = |v: u64| is_nan(w, v) && v & quiet == 0;
     let found = operands.iter().find(|&&v| signaling(v)).or_else(|| operands.iter().find(|&&v| is_nan(w, v)));
     match found {
-        Some(&v) if w == to => v | quiet,
+        // Registers may hold other bits above a number of 32 bits
+        Some(&v) if w == to => v & mask(w) | quiet,
         // A conversion keeps the sign and the top of the payload
         Some(&v) if to == 64 => (v >> 31) << 63 | 0x7FF0 << 48 | ((v | quiet) & mask(23)) << 29,
         Some(&v) => (v >> 63) << 31 | 0x7F80 << 16 | ((v | quiet) & mask(52)) >> 29,

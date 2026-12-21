@@ -14,6 +14,7 @@ pub mod loader;
 pub mod mips;
 pub mod mmu;
 pub mod mutate;
+pub mod pace;
 pub mod profile;
 pub mod riscv;
 pub mod softfloat;
@@ -53,11 +54,13 @@ Options:
                               (default: the first that exists of the host's
                               cross-compiler directories for the architecture)
   --mem <MiB>                 Guest memory beyond the program (default: 64)
-  --engine <interpreter|jit|vector|verify|verify-vector>
-                              How to run guest code (default: jit). 'vector'
-                              fuzzes with groups of four inputs. 'verify' checks
-                              the jit against the interpreter, and
-                              'verify-vector' does so for groups
+  --engine <auto|vector|jit|interpreter|verify|verify-vector>
+                              How to run guest code (default: auto). 'vector'
+                              fuzzes with groups of four inputs that run at the
+                              same time, 'jit' runs one input after another, and
+                              'auto' measures both and uses the faster one.
+                              'verify' checks the jit against the interpreter,
+                              and 'verify-vector' does so for groups
   --strace <on|off>           Print every system call (default: off)
   --profile <off|on|places>   Report where the processor time went, and at
                               which addresses (default: off)
@@ -182,6 +185,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Options, String>
             "--sysroot" => opts.sysroot = Some(val),
             "--engine" => opts.engine = Some(match val.as_str() {
                 "interpreter" => EngineKind::Interpreter,
+                "auto" => EngineKind::Auto,
                 "jit" => EngineKind::Jit,
                 "vector" => EngineKind::Vector,
                 "verify" => EngineKind::Verify,
@@ -231,7 +235,7 @@ fn main() {
         emu.echo = !opts.fuzz;
         emu.check_heap = opts.check_heap;
         emu.strace = opts.strace;
-        emu.engine = opts.engine.unwrap_or(EngineKind::Jit);
+        emu.engine = opts.engine.unwrap_or(EngineKind::Auto);
         // Resolve library functions at the start, not at their first call. That
         // call comes after the snapshot, so every case would repeat the work.
         emu.load(&opts.command[0], &opts.command, &["LD_BIND_NOW=1".to_string()], stdin)?;

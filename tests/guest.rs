@@ -332,25 +332,43 @@ fn a_fault_found_while_shortening_keeps_its_input() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+// What the last statistics of a session say, up to the speed, and the share of
+// cases that ran in groups
+fn summary(program: &PathBuf, engine: &str, cases: u32) -> (String, u32) {
+    let output = run(Command::new(NIGHTCRAWLER)
+        .args(["fuzz", "--cores", "0", "--seed", "3", "--uninit", "off", "--engine", engine, "--cases", &cases.to_string()])
+        .arg(program), b"");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let last = text.lines().rfind(|line| line.starts_with('[')).unwrap();
+    let share = last.split_once("| groups").map_or(0, |(_, share)| share.trim().trim_end_matches('%').parse().unwrap());
+    (last[last.find("cases").unwrap()..last.find("| fcps").unwrap()].to_string(), share)
+}
+
 // The case limit may end a session in the middle of a group. Lanes behind that
 // point must leave no trace, because the other engines never run their inputs.
 #[test]
 fn groups_and_single_lanes_agree_at_every_case_limit() {
     if !tools_present() { return; }
     let program = compile("magic.c", &["-O2"]);
-    let summary = |engine: &str, cases: u32| {
-        let output = run(Command::new(NIGHTCRAWLER)
-            .args(["fuzz", "--cores", "0", "--seed", "3", "--uninit", "off", "--engine", engine, "--cases", &cases.to_string()])
-            .arg(&program), b"");
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-        let text = String::from_utf8_lossy(&output.stdout).into_owned();
-        let last = text.lines().rfind(|line| line.starts_with('[')).unwrap();
-        let start = last.find("cases").unwrap();
-        last[start..last.find("| fcps").unwrap()].to_string()
-    };
     for cases in 56..80 {
-        assert_eq!(summary("jit", cases), summary("vector", cases), "{cases} cases");
+        let (single, share) = summary(&program, "jit", cases);
+        assert_eq!(share, 0);
+        let (grouped, share) = summary(&program, "vector", cases);
+        assert_eq!(single, grouped, "{cases} cases");
+        // Some attempts to shorten an input run alone
+        assert!(share > 80, "{share}% in groups");
     }
+}
+
+// The automatic choice depends on the clock, but the results must not
+#[test]
+fn a_session_that_changes_between_engines_finds_the_same() {
+    if !tools_present() { return; }
+    let program = compile("magic.c", &["-O2"]);
+    let (found, share) = summary(&program, "auto", 150_000);
+    assert!((1..100).contains(&share), "{share}% in groups");
+    assert_eq!(found, summary(&program, "jit", 150_000).0);
 }
 
 // Randomized comparison of every instruction. Run tests/isa_diff.py directly for

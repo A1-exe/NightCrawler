@@ -297,7 +297,7 @@ impl Engine {
         // Jump that waits for the translation at the program counter
         let mut waiting: Option<((u64, u64), u64, usize)> = None;
         loop {
-            let left = emu().next_event.saturating_sub(emu().instret).min(MAX_BUDGET);
+            let mut left = emu().next_event.saturating_sub(emu().instret).min(MAX_BUDGET);
             if left == 0 { return Ok(()); }
             if self.opts.lanes > 1 && emu().instret > start {
                 let emu = emu();
@@ -309,6 +309,12 @@ impl Engine {
             let found = self.translate(emu())?;
             // SAFETY: the next translation belongs to the next round
             let entry = unsafe { found.entry() };
+            if self.opts.lanes > 1 {
+                // Each call runs one block at least
+                let (pause, insns) = (emu().pause_at.saturating_sub(emu().instret), entry.block.insns as u64);
+                if pause < insns && emu().instret > start { return Err(EmuExit::Meeting); }
+                left = left.min(pause.max(insns));
+            }
             if entry.code == 0 {
                 emu().interpret_as(Activity::Plain, &entry.block, left)?;
                 waiting = None;

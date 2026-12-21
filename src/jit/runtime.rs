@@ -49,6 +49,12 @@ pub const GROUP_TOUCHED: usize = MXCSR + 21;
 pub const GROUP_TAINTED: usize = MXCSR + 22;
 // Per-lane status from the last vector helper call (0 ok, 1 error, 2 stop)
 pub const HELPER_STATUS: usize = MXCSR + 23;
+// Log of floating-point operands in vector code: where the next entry goes, the
+// last place where one may start, and the start of the log
+pub const FP_LOG: usize = MXCSR + 24;
+// The MXCSR that vector code loads, with the flags that all lanes have, and the
+// one that it left behind
+pub const FP_ENV: usize = MXCSR + 25;
 
 // Distance of the edge counters from the slots, without lanes
 pub const COUNTS_OFFSET: i32 = ((SLOTS + HOST_SLOTS) * 8) as i32;

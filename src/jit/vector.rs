@@ -1,8 +1,8 @@
 // AVX2 code generator and engine for groups of four lanes.
 //
 // Vector code runs only while all four lanes agree on the program counter, the
-// stack pointer, MODE and memory.code_version. Every guest value occupies a
-// 256-bit YMM register (four 64-bit lanes). When the lanes diverge or hit an
+// stack pointer, MODE, memory.code_version and the settings for floating-point
+// numbers. Every guest value occupies a 256-bit YMM register (four 64-bit lanes). When the lanes diverge or hit an
 // unhandled case, generated code writes back any owed register state and
 // returns to the group scheduler.
 //
@@ -12,6 +12,12 @@
 //   r13  permissions of lane 0             rax, rcx, rdx  scratch
 //   ymm0..ymm12  allocated values          ymm13, ymm14   temporaries
 //   ymm15        always zero
+//
+// Floating point: all lanes share the host's MXCSR, which cannot tell which lane
+// raised a flag. So the code runs with the flags that every lane has already, and
+// writes the operands of its operations to a log. As soon as somebody may look at
+// the flags, or the log is full, one look at MXCSR shows whether a new flag came
+// up. Only then Rust repeats the logged operations for each lane.
 
 use std::cell::Cell;
 use std::sync::Arc;
@@ -20,6 +26,7 @@ use crate::coverage::{branch_index, Mode, EDGE_FACTOR, EDGE_SHIFT, HASHED};
 use crate::emu::{Blocks, EmuExit, Emulator};
 use crate::hash::FastMap;
 use crate::il::opt::{address_key, Analysis, Plan, NEVER};
+use crate::il::fp::{self, ALL_FLAGS, INT_HOST, INT_ROUND, NAN_HOST};
 use crate::il::{self, Block, Code, Helper, Op, Stop, Val, KEEP_MODE, NO_OPERAND};
 use crate::jit::asm::*;
 use crate::jit::group::LANES;
@@ -27,7 +34,7 @@ use crate::jit::runtime::*;
 use crate::jit::{Cache, Core, Enter, Entry, Found, MAX_BUDGET};
 use crate::mmu::{UninitMode, WINDOW_32};
 use crate::profile::{self, Activity, Amount};
-use crate::state::{MODE, PC, SLOTS};
+use crate::state::{MODE, MXCSR, PC, SLOTS};
 
 const NONE: u8 = 0xFF;
 const Y_POOL: std::ops::Range<u8> = 0..13;
@@ -53,6 +60,10 @@ pub struct VecThunks {
     pub helper: usize,
     pub eval: usize,
     pub call: usize,
+    // The same for floating point, and the check of the flags
+    pub eval_float: usize,
+    pub call_float: usize,
+    pub settle: usize,
     // Space for the pool of constants
     pub pool: usize,
     // 32-byte aligned constants
@@ -144,6 +155,8 @@ extern "C" fn vec_forget_each(slots: *mut u64, imm: u64) {
 }
 
 extern "C" fn vec_run_helper(slots: *mut u64, helper: *const Helper, remaining: u64) -> u64 {
+    // SAFETY: the thunk left the guest's floating-point environment before this
+    unsafe { settle_flags(slots); }
     let run_table = unsafe { *slots.add(RUN_TABLE * LANES) };
     let run_start = unsafe { *slots.add(RUN_START * LANES) };
     for lane in 1..LANES {
@@ -170,7 +183,9 @@ extern "C" fn vec_run_helper(slots: *mut u64, helper: *const Helper, remaining: 
             *slots.add(RUN_TABLE * LANES) = 0;
         }
     }
-    (any_nonzero != 0) as u64
+    // SAFETY: as above
+    let same = unsafe { share_env(slots) };
+    (any_nonzero != 0 || !same) as u64
 }
 
 extern "C" fn vec_eval(slots: *mut u64, op: *const Op) {
@@ -191,6 +206,176 @@ extern "C" fn vec_call(slots: *mut u64, func: il::Function) {
         let c = unsafe { *slots.add((ARGS + 2) * LANES + lane) };
         unsafe { *slots.add((ARGS + 3) * LANES + lane) = func(a, b, c); }
     }
+}
+
+// The same for floating-point operations, whose flags stay in MXCSR
+extern "C" fn vec_eval_float(slots: *mut u64, op: *const Op) {
+    let _scope = profile::scope(Activity::Evaluate);
+    let op = unsafe { &*op };
+    for lane in 0..LANES {
+        let arg = |at: usize| unsafe { *slots.add((ARGS + at) * LANES + lane) };
+        unsafe { *slots.add((ARGS + 3) * LANES + lane) = fp::eval(op, arg(0), arg(1), arg(2)); }
+    }
+}
+
+// Functions that raise flags get the environment of each lane
+extern "C" fn vec_call_float(slots: *mut u64, func: il::Function) {
+    for lane in 0..LANES {
+        let arg = |at: usize| unsafe { *slots.add((ARGS + at) * LANES + lane) };
+        // SAFETY: the slots of a lane stay in place while this runs
+        let env = unsafe { &mut *slots.add(MXCSR * LANES + lane) };
+        let result = fp::with_env(env, || func(arg(0), arg(1), arg(2)));
+        unsafe { *slots.add((ARGS + 3) * LANES + lane) = result; }
+    }
+}
+
+extern "C" fn vec_settle(slots: *mut u64) {
+    // SAFETY: the thunk left the guest's floating-point environment before this
+    unsafe {
+        settle_flags(slots);
+        share_env(slots);
+    }
+}
+
+// ---- Log of floating-point operands ----
+
+const LOG_SIZE: usize = 8 << 10;
+// An entry starts in the first half of the log, so it always fits
+const LOG_LIMIT: usize = LOG_SIZE / 2;
+
+#[derive(Clone, Copy)]
+enum Logged {
+    Nothing,
+    Const(u64),
+    // Position in the entry, in words
+    Row(usize),
+    // Result of an earlier operation of the entry
+    Result(usize),
+}
+
+// Floating-point operations of a block, or of its part between two helpers. An
+// entry of the log holds the address of this, the number of operations that ran,
+// and one row for each operand that none of them computed.
+struct FloatPart {
+    ops: Vec<(Op, [Logged; 3])>,
+    rows: usize,
+}
+
+impl FloatPart {
+    fn size(&self) -> usize { 32 + 32 * self.rows }
+}
+
+// What the code of one floating-point operation adds to the log
+#[derive(Clone, Copy)]
+struct LogStep {
+    size: usize,
+    // Set for the first operation of a part
+    part: Option<*const FloatPart>,
+    // Number of operations that run once this one does
+    count: u32,
+    // Places for the operands, or 0
+    rows: [u16; 3],
+}
+
+// Conversions that never raise a flag
+fn is_exact(op: &Op) -> bool { op.code == Code::FFromInt && op.w == 32 && op.imm == 64 }
+
+// Decide what each floating-point operation writes to the log
+fn plan_log(block: &Block, info: &Analysis, parts: &mut Vec<Box<FloatPart>>, steps: &mut Vec<Option<LogStep>>) -> bool {
+    steps.clear();
+    steps.resize(block.ops.len(), None);
+    // Values that the current part has in store
+    let mut known: Vec<(Val, Logged)> = Vec::new();
+    let mut part: Option<(usize, Box<FloatPart>)> = None;
+    // The operation that announces the ones behind it, up to the next one that
+    // may leave the block
+    let mut leader: Option<usize> = None;
+    let mut fits = true;
+    let mut close = |part: &mut Option<(usize, Box<FloatPart>)>, steps: &mut Vec<Option<LogStep>>, end: usize| {
+        let Some((first, done)) = part.take() else { return };
+        for step in steps[first..end].iter_mut().flatten() { step.size = done.size(); }
+        fits &= done.size() <= LOG_SIZE - LOG_LIMIT;
+        steps[first].as_mut().unwrap().part = Some(&*done);
+        parts.push(done);
+    };
+    for (i, op) in block.ops.iter().enumerate() {
+        if op.code.may_exit() { leader = None; }
+        if op.code == Code::Helper {
+            close(&mut part, steps, i);
+            known.clear();
+        }
+        if !op.code.is_float() || info.plan[i] != Plan::Emit || is_exact(op) { continue; }
+        let (_, current) = part.get_or_insert_with(|| (i, Box::new(FloatPart { ops: Vec::new(), rows: 0 })));
+        let mut step = LogStep { size: 0, part: None, count: 0, rows: [0; 3] };
+        let mut args = [Logged::Nothing; 3];
+        for (at, val) in op.operands().into_iter().enumerate() {
+            if val == NO_OPERAND { continue; }
+            let source = &block.ops[val as usize];
+            args[at] = if source.code == Code::Const {
+                Logged::Const(source.imm)
+            } else if let Some(&(_, place)) = known.iter().find(|&&(v, _)| v == val) {
+                place
+            } else {
+                current.rows += 1;
+                step.rows[at] = current.rows as u16;
+                let place = Logged::Row(current.rows * LANES);
+                known.push((val, place));
+                place
+            };
+        }
+        known.push((i as Val, Logged::Result(current.ops.len())));
+        current.ops.push((*op, args));
+        steps[i] = Some(step);
+        let first = *leader.get_or_insert(i);
+        steps[first].as_mut().unwrap().count = current.ops.len() as u32;
+    }
+    close(&mut part, steps, block.ops.len());
+    fits
+}
+
+// Empty the log. If its operations raised a flag that some lane lacked, repeat
+// them for the lanes in question.
+unsafe fn settle_flags(slots: *mut u64) {
+    unsafe {
+        let (end, start) = (*slots.add(FP_LOG * LANES) as *const u64, *slots.add(FP_LOG * LANES + 2));
+        if end as u64 == start { return; }
+        *slots.add(FP_LOG * LANES) = start;
+        let (before, after) = (*slots.add(FP_ENV * LANES) as u32, *slots.add(FP_ENV * LANES + 1) as u32);
+        let new = (after & !before & ALL_FLAGS) as u64;
+        if new == 0 { return; }
+        let mut results = Vec::new();
+        for lane in 0..LANES {
+            let env = &mut *slots.add(MXCSR * LANES + lane);
+            if *env & new == new { continue; }
+            fp::with_env(env, || {
+                let mut at = start as *const u64;
+                while at < end {
+                    let (part, count) = (&*(*at as *const FloatPart), *at.add(1) as u32 as usize);
+                    results.clear();
+                    for (op, args) in &part.ops[..count] {
+                        let [a, b, c] = args.map(|arg| match arg {
+                            Logged::Nothing => 0,
+                            Logged::Const(val) => val,
+                            Logged::Row(row) => *at.add(row + lane),
+                            Logged::Result(number) => results[number],
+                        });
+                        results.push(fp::eval(op, a, b, c));
+                    }
+                    at = at.add(part.size() / 8);
+                }
+            });
+        }
+    }
+}
+
+// Prepare the environment that vector code loads. It fails if the lanes round
+// in different ways.
+unsafe fn share_env(slots: *mut u64) -> bool {
+    let envs = unsafe { *(slots.add(MXCSR * LANES) as *const [u64; LANES]) };
+    let flags = ALL_FLAGS as u64;
+    let common = envs.iter().fold(!0, |common, env| common & env);
+    unsafe { *slots.add(FP_ENV * LANES) = envs[0] & !flags | common & flags; }
+    envs.iter().all(|env| env & !flags == envs[0] & !flags)
 }
 
 // ---- Vector thunk generation ----
@@ -267,6 +452,18 @@ impl ThunkWriter<'_> {
     fn call(&mut self, function: usize) {
         self.a.constant(RAX, function as u64);
         self.a.call_rm(Rm::R(RAX));
+    }
+
+    // Leave the guest's floating-point environment. Without entries in the log,
+    // no flag can be new, which saves a slow look. Overwrites RCX.
+    fn leave_env(&mut self) {
+        let empty = self.a.label();
+        self.a.load(64, RCX, self.slot(FP_LOG));
+        self.a.alu(Alu::Cmp, 64, RCX, self.lane_slot(FP_LOG, 2));
+        self.a.jump_if(Cond::Equal, empty);
+        self.a.stmxcsr(self.lane_slot(FP_ENV, 1));
+        self.a.bind(empty);
+        self.a.ldmxcsr(self.slot(HOST_MXCSR));
     }
 
     // Slow uniform load: RAX = addr, RDX = wide -> ymm13 = values, CF=1 on failure
@@ -568,10 +765,12 @@ pub fn write_vector_thunks(opts: &mut Options, origin: usize) -> (Vec<u8>, VecTh
     w.a.mov(R13, RCX);
     w.a.mov(R15, R8);
     w.a.vop(true, 0xEF, Y_ZERO, Y_ZERO, Rm::R(Y_ZERO));
+    w.a.ldmxcsr(w.slot(FP_ENV));
     w.a.jump_rm(Rm::R(RDI));
 
     vt.exit = start(&mut w);
     w.a.store(64, w.slot(BUDGET), R15);
+    w.leave_env();
     w.a.vzeroupper();
     w.a.alu_imm(Alu::Add, 64, Rm::R(RSP), VEC_FRAME);
     for g in KEPT.into_iter().rev() { w.a.pop(g); }
@@ -600,11 +799,40 @@ pub fn write_vector_thunks(opts: &mut Options, origin: usize) -> (Vec<u8>, VecTh
 
     vt.helper = start(&mut w);
     w.save();
+    w.leave_env();
     w.a.mov(RDI, RBP);
     w.a.mov(RSI, RAX);
     // RDX holds `remaining`
     w.call(vec_run_helper as *const () as usize);
     w.restore();
+    w.a.ldmxcsr(w.slot(FP_ENV));
+    w.a.ret();
+
+    vt.settle = start(&mut w);
+    w.save();
+    w.leave_env();
+    w.a.mov(RDI, RBP);
+    w.call(vec_settle as *const () as usize);
+    w.restore();
+    w.a.ldmxcsr(w.slot(FP_ENV));
+    w.a.ret();
+
+    vt.eval_float = start(&mut w);
+    w.save();
+    w.a.mov(RDI, RBP);
+    w.a.mov(RSI, RAX);
+    w.call(vec_eval_float as *const () as usize);
+    w.restore();
+    w.a.ret();
+
+    vt.call_float = start(&mut w);
+    w.save();
+    w.a.ldmxcsr(w.slot(HOST_MXCSR));
+    w.a.mov(RDI, RBP);
+    w.a.mov(RSI, RAX);
+    w.call(vec_call_float as *const () as usize);
+    w.restore();
+    w.a.ldmxcsr(w.slot(FP_ENV));
     w.a.ret();
 
     vt.eval = start(&mut w);
@@ -742,6 +970,10 @@ enum Cold {
     Trap { at: Label, retry: Exit },
     Helper { at: Label, next_pc: u64, fail_pc: u64, next_mode: Option<u64>, done_refund: u32 },
     EdgeFirst { at: Label, back: Label, index: Option<usize> },
+    // Rust computes a floating-point operation again to apply the guest's rules
+    Float { at: Label, back: Label, op: u64, operands: [Option<(Src, MaskKind)>; 3], dst: u8 },
+    // The log of floating-point operands has no room left
+    LogFull { at: Label, back: Label },
 }
 
 pub struct Workspace {
@@ -759,6 +991,8 @@ pub struct Workspace {
     states: Vec<(u8, Src, MaskKind)>,
     cold: Vec<Cold>,
     consts: Vec<([u64; 4], Label)>,
+    parts: Vec<Box<FloatPart>>,
+    steps: Vec<Option<LogStep>>,
 }
 
 impl Workspace {
@@ -777,6 +1011,8 @@ impl Workspace {
             states: Vec::new(),
             cold: Vec::new(),
             consts: Vec::new(),
+            parts: Vec::new(),
+            steps: Vec::new(),
         }
     }
 
@@ -822,12 +1058,9 @@ impl Pool {
     }
 }
 
-// Reject blocks that vector code does not handle (floating point, FP calls, or
-// a helper directly before JumpTo)
+// Reject blocks that vector code does not handle: a helper directly before JumpTo
 fn supported(block: &Block) -> bool {
     for (i, op) in block.ops.iter().enumerate() {
-        if op.code.is_float() { return false; }
-        if op.code == Code::Call && op.w == 1 { return false; }
         if op.code == Code::Helper && block.ops.get(i + 1).is_some_and(|n| n.code == Code::JumpTo) {
             return false;
         }
@@ -903,6 +1136,7 @@ struct Gen<'a> {
     masks: &'a mut Vec<MaskKind>,
     uniform: &'a [Option<Uniform>],
     shared: &'a [u32],
+    steps: &'a [Option<LogStep>],
     // Values in the registers of BASES, and the register to replace next
     bases: [Val; BASES.len()],
     turn: usize,
@@ -942,6 +1176,8 @@ pub fn compile(
         work.info.analyze(&block.ops, opts.word, false);
     }
     let _scope = profile::scope(Activity::Generate);
+    work.parts.clear();
+    if !plan_log(block, &work.info, &mut work.parts, &mut work.steps) { return None; }
     let needs_rbx = analyze_uniform(block, opts, &mut work.uniform);
     work.shared.clear();
     work.shared.resize(count, 0);
@@ -973,6 +1209,7 @@ pub fn compile(
         masks: &mut work.masks,
         uniform: &work.uniform,
         shared: &work.shared,
+        steps: &work.steps,
         bases: [NO_OPERAND; BASES.len()],
         turn: 0,
         slots: [NO_OPERAND; SLOTS],
@@ -1533,6 +1770,11 @@ impl Gen<'_> {
                 }
                 self.define_y(dst, MaskKind::None);
             }
+            FAdd | FSub | FMul | FDiv | FSqrt | FMa | PFAdd | PFSub | PFMul | PFDiv => self.float(op),
+            FEq | FLt | FLe | FUnordered => self.float_compare(op),
+            FConvert => self.float_convert(op),
+            FFromInt => self.float_from_int(op),
+            FToInt => self.float_to_int(op),
             code if code.is_packed() => self.packed(op),
             Call => self.call_fn(op),
             Load => self.load(op),
@@ -1553,8 +1795,222 @@ impl Gen<'_> {
                 self.a.constant(RDX, op.imm);
                 self.leave(Reason::Stop);
             }
-            code => unreachable!("unsupported op {code:?} passed filter"),
+            _ => unreachable!("{:?} belongs to packed operations", op.code),
         }
+    }
+
+    // ---- Floating point ----
+
+    // Write the operands of the current operation to the log. The registers in
+    // `from` hold them. This uses RAX and RCX.
+    fn log(&mut self, from: [u8; 3]) {
+        let Some(step) = self.steps[self.i] else { return };
+        if step.part.is_none() && step.count == 0 && step.rows == [0; 3] { return; }
+        self.a.load(64, RAX, self.slot(FP_LOG));
+        let mut start = -(step.size as i32);
+        if let Some(part) = step.part {
+            start = 0;
+            let (at, back) = (self.a.label(), self.a.label());
+            self.a.alu(Alu::Cmp, 64, RAX, self.lane_slot(FP_LOG, 1));
+            self.a.jump_if(Cond::Above, at);
+            self.a.bind(back);
+            self.cold.push(Cold::LogFull { at, back });
+            self.a.constant(RCX, part as u64);
+            self.a.store(64, mem(RAX, 0), RCX);
+            self.a.lea(64, RCX, mem(RAX, step.size as i32));
+            self.a.store(64, self.slot(FP_LOG), RCX);
+        }
+        if step.count != 0 { self.a.store_imm(32, mem(RAX, start + 8), step.count as i32); }
+        for (row, y) in step.rows.into_iter().zip(from) {
+            if row != 0 { self.a.vstore(true, mem(RAX, start + 32 * row as i32), y); }
+        }
+    }
+
+    // The register that holds a number of `w` bits and zeros above it: `y`, or
+    // `temp` if the value may have other bits there
+    fn number(&mut self, val: Val, y: u8, w: u8, temp: u8) -> u8 {
+        if w == 64 || y == Y_ZERO || self.info.widths[val as usize] <= 32 { return y; }
+        self.truncate(temp, y, 32);
+        temp
+    }
+
+    // Let Rust repeat the operation if any element of `bad` is not zero
+    fn repeat_if(&mut self, op: &Op, bad: u8, dst: u8) {
+        let operands = op.operands().map(|val| (val != NO_OPERAND).then(|| (self.source(val), self.masks[val as usize])));
+        self.a.vptest(true, bad, Rm::R(bad));
+        let (at, back) = (self.a.label(), self.a.label());
+        self.a.jump_if(Cond::NotEqual, at);
+        self.a.bind(back);
+        let op = &self.block.ops[self.i] as *const Op as u64;
+        self.cold.push(Cold::Float { at, back, op, operands, dst });
+    }
+
+    // Apply the guest's rule to results of `w` bits that are no number
+    fn check_nan(&mut self, op: &Op, dst: u8, w: u8) {
+        if op.imm & 0xFF == NAN_HOST { return; }
+        self.a.vex_imm(if w == 64 { P66 } else { P0 }, M0F, false, true, 0xC2, Y_TEMP, dst, Rm::R(dst), 3);
+        self.repeat_if(op, Y_TEMP, dst);
+    }
+
+    fn float(&mut self, op: &Op) {
+        let pair = op.code.is_packed();
+        let w = if pair { 32 } else { op.w };
+        let prefix = if w == 64 { P66 } else { P0 };
+        // Pairs fill their lanes
+        let zeros = if pair { 64 } else { w };
+        let ya = self.use_y(op.a);
+        match op.code {
+            Code::FSqrt => {
+                let dst = self.alloc_y();
+                self.log([ya; 3]);
+                let a = self.number(op.a, ya, w, Y_TEMP);
+                self.a.vex(prefix, M0F, false, true, 0x51, dst, 0, Rm::R(a));
+                self.check_nan(op, dst, w);
+                self.define_y(dst, MaskKind::None);
+            }
+            Code::FMa => {
+                let (yb, yc) = (self.use_y(op.b), self.use_y(op.c));
+                let dst = self.alloc_y();
+                self.log([ya, yb, yc]);
+                self.truncate(dst, ya, w);
+                let (b, c) = (self.number(op.b, yb, w, Y_TEMP), self.number(op.c, yc, w, Y_TEMP2));
+                self.a.vex(P66, M38, w == 64, true, 0xA8, dst, b, Rm::R(c));
+                self.check_nan(op, dst, w);
+                self.define_y(dst, MaskKind::None);
+            }
+            _ => {
+                let yb = self.use_y(op.b);
+                let dst = self.alloc_y();
+                self.log([ya, yb, 0]);
+                let (a, mut b) = (self.number(op.a, ya, zeros, Y_TEMP), self.number(op.b, yb, zeros, Y_TEMP2));
+                if op.code == Code::FDiv && w == 32 {
+                    // The unused halves must not divide by zero
+                    let one = self.const_u64((1f32.to_bits() as u64) << 32);
+                    self.a.vop(true, 0xEB, Y_TEMP2, b, one);
+                    b = Y_TEMP2;
+                }
+                let opcode = match op.code {
+                    Code::FAdd | Code::PFAdd => 0x58,
+                    Code::FSub | Code::PFSub => 0x5C,
+                    Code::FMul | Code::PFMul => 0x59,
+                    _ => 0x5E,
+                };
+                self.a.vex(prefix, M0F, false, true, opcode, dst, a, Rm::R(b));
+                // Zero minus zero gives a negative zero if the guest rounds down
+                if op.code == Code::FSub { self.truncate(dst, dst, w); }
+                self.check_nan(op, dst, w);
+                self.define_y(dst, MaskKind::None);
+            }
+        }
+    }
+
+    fn float_compare(&mut self, op: &Op) {
+        let w = op.w;
+        let (ya, yb) = (self.use_y(op.a), self.use_y(op.b));
+        let dst = self.alloc_y();
+        self.log([ya, yb, 0]);
+        let (a, b) = (self.number(op.a, ya, w, Y_TEMP), self.number(op.b, yb, w, Y_TEMP2));
+        let signals = op.imm & 1 != 0;
+        let predicate = match op.code {
+            Code::FEq => if signals { 0x10 } else { 0x00 },
+            Code::FLt => if signals { 0x01 } else { 0x11 },
+            Code::FLe => if signals { 0x02 } else { 0x12 },
+            _ => if signals { 0x13 } else { 0x03 },
+        };
+        self.a.vex_imm(if w == 64 { P66 } else { P0 }, M0F, false, true, 0xC2, dst, a, Rm::R(b), predicate);
+        // Extend the mask to the whole lane
+        if w == 32 { self.a.vex_imm(P66, M0F, false, true, 0x70, dst, 0, Rm::R(dst), 0xA0); }
+        self.define_y(dst, MaskKind::Direct);
+    }
+
+    // Move the low half of each lane into the lower half of `dst`
+    fn gather_halves(&mut self, dst: u8, src: u8) {
+        self.a.vextracti128(Y_TEMP2, src);
+        self.a.vex_imm(P0, M0F, false, false, 0xC6, dst, src, Rm::R(Y_TEMP2), 0x88);
+    }
+
+    // The opposite, with zeros in the upper halves
+    fn spread_halves(&mut self, dst: u8, src: u8) {
+        self.a.vop38(true, 0x35, dst, 0, Rm::R(src));
+    }
+
+    fn float_convert(&mut self, op: &Op) {
+        let ya = self.use_y(op.a);
+        let dst = self.alloc_y();
+        self.log([ya; 3]);
+        if op.w == 32 {
+            self.gather_halves(Y_TEMP, ya);
+            self.a.vex(P0, M0F, false, true, 0x5A, dst, 0, Rm::R(Y_TEMP));
+        } else {
+            self.a.vex(P66, M0F, false, true, 0x5A, Y_TEMP, 0, Rm::R(ya));
+            self.spread_halves(dst, Y_TEMP);
+        }
+        self.check_nan(op, dst, 96 - op.w);
+        self.define_y(dst, MaskKind::None);
+    }
+
+    fn float_from_int(&mut self, op: &Op) {
+        let ya = self.use_y(op.a);
+        let dst = self.alloc_y();
+        self.log([ya; 3]);
+        if op.w == 32 {
+            self.gather_halves(Y_TEMP, ya);
+            if op.imm == 64 {
+                self.a.vex(PF3, M0F, false, true, 0xE6, dst, 0, Rm::R(Y_TEMP));
+            } else {
+                self.a.vex(P0, M0F, false, false, 0x5B, Y_TEMP, 0, Rm::R(Y_TEMP));
+                self.spread_halves(dst, Y_TEMP);
+            }
+        } else {
+            // AVX2 converts integers of 64 bits one at a time
+            let prefix = if op.imm == 32 { PF3 } else { PF2 };
+            self.a.vextracti128(Y_TEMP2, ya);
+            for (half, into) in [(ya, dst), (Y_TEMP2, Y_TEMP2)] {
+                self.a.vmov_to(64, Rm::R(RAX), half);
+                self.a.vpextrq(Rm::R(RCX), half, 1);
+                self.a.vex(prefix, M0F, true, false, 0x2A, into, Y_ZERO, Rm::R(RAX));
+                self.a.vex(prefix, M0F, true, false, 0x2A, Y_TEMP, Y_ZERO, Rm::R(RCX));
+                // Join the low halves of both
+                self.a.vop(false, 0x6C, into, into, Rm::R(Y_TEMP));
+            }
+            self.a.vinserti128(dst, dst, Rm::R(Y_TEMP2), 1);
+        }
+        self.define_y(dst, MaskKind::None);
+    }
+
+    fn float_to_int(&mut self, op: &Op) {
+        let ya = self.use_y(op.a);
+        let dst = self.alloc_y();
+        self.log([ya; 3]);
+        let (to, rounds) = (op.imm as u8, op.imm & INT_ROUND != 0);
+        if to == 32 {
+            if op.w == 64 {
+                self.a.vex(if rounds { PF2 } else { P66 }, M0F, false, true, 0xE6, Y_TEMP, 0, Rm::R(ya));
+            } else {
+                self.gather_halves(Y_TEMP, ya);
+                self.a.vex(if rounds { P66 } else { PF3 }, M0F, false, false, 0x5B, Y_TEMP, 0, Rm::R(Y_TEMP));
+            }
+            self.spread_halves(dst, Y_TEMP);
+        } else {
+            let prefix = if op.w == 32 { PF3 } else { PF2 };
+            let opcode = if rounds { 0x2D } else { 0x2C };
+            self.a.vextracti128(Y_TEMP2, ya);
+            for (half, into) in [(ya, dst), (Y_TEMP2, Y_TEMP2)] {
+                self.a.vop(false, 0x6D, Y_TEMP, half, Rm::R(half));
+                self.a.vex(prefix, M0F, true, false, opcode, RAX, 0, Rm::R(half));
+                self.a.vex(prefix, M0F, true, false, opcode, RCX, 0, Rm::R(Y_TEMP));
+                self.a.vmov_from(64, into, Rm::R(RAX));
+                self.a.vpinsrq(into, into, Rm::R(RCX), 1);
+            }
+            self.a.vinserti128(dst, dst, Rm::R(Y_TEMP2), 1);
+        }
+        if op.imm & 0xFF00 != INT_HOST {
+            // The host gives the smallest integer for everything out of range
+            let lowest = self.const_u64(1 << (to - 1));
+            self.a.vop38(true, 0x29, Y_TEMP, dst, lowest);
+            self.repeat_if(op, Y_TEMP, dst);
+        }
+        self.define_y(dst, MaskKind::None);
     }
 
     fn mul(&mut self, op: &Op) {
@@ -1957,7 +2413,7 @@ impl Gen<'_> {
         self.write_args([op.a, op.b, op.c]);
         let dst = self.alloc_y();
         self.a.constant(RAX, op.imm);
-        self.a.call_at(self.vt.call);
+        self.a.call_at(if op.w == 1 { self.vt.call_float } else { self.vt.call });
         self.a.vload(true, dst, self.slot(ARGS + 3));
         self.define_y(dst, MaskKind::None);
     }
@@ -2704,6 +3160,24 @@ impl Gen<'_> {
                 self.a.constant(RDX, 0);
                 self.leave(Reason::Helpers);
             }
+            Cold::Float { at, back, op, operands, dst } => {
+                self.mark_rare("floating point");
+                self.a.bind(at);
+                for (at, operand) in operands.into_iter().enumerate() {
+                    if let Some((from, kind)) = operand { self.put_slot_src(ARGS + at, from, kind); }
+                }
+                self.a.constant(RAX, op);
+                self.a.call_at(self.vt.eval_float);
+                self.a.vload(true, dst, self.slot(ARGS + 3));
+                self.a.jump(back);
+            }
+            Cold::LogFull { at, back } => {
+                self.mark_rare("floating-point flags");
+                self.a.bind(at);
+                self.a.call_at(self.vt.settle);
+                self.a.load(64, RAX, self.slot(FP_LOG));
+                self.a.jump(back);
+            }
             Cold::EdgeFirst { at, back, index } => {
                 self.mark_rare("edge");
                 self.a.bind(at);
@@ -2768,6 +3242,9 @@ pub struct VectorEngine {
     pool: Pool,
     blocks: Box<Blocks>,
     work: Workspace,
+    // Floating-point operations of all blocks, and the log of their operands
+    parts: Vec<Box<FloatPart>>,
+    log: Box<[[u64; 4]]>,
     // Instructions of all lanes that ran in vector code
     #[cfg(test)]
     pub executed: u64,
@@ -2787,7 +3264,8 @@ impl VectorEngine {
                 (vt.load_each[0], "vector thunk: load each"), (vt.store_each[0], "vector thunk: store each"),
                 (vt.forget, "vector thunk: forget"), (vt.forget_each, "vector thunk: forget each"),
                 (vt.helper, "vector thunk: helper"), (vt.eval, "vector thunk: eval"),
-                (vt.call, "vector thunk: call"), (vt.dispatch, "vector thunk: dispatch"),
+                (vt.call, "vector thunk: call"), (vt.eval_float, "vector thunk: eval float"),
+                (vt.call_float, "vector thunk: call float"), (vt.settle, "vector thunk: flags"), (vt.dispatch, "vector thunk: dispatch"),
                 (thunks.len(), ""),
             ];
             starts.sort();
@@ -2803,6 +3281,8 @@ impl VectorEngine {
             core,
             blocks: Box::default(),
             work: Workspace::new(),
+            parts: Vec::new(),
+            log: vec![[0; 4]; LOG_SIZE / 32].into_boxed_slice(),
             #[cfg(test)]
             executed: 0,
             #[cfg(test)]
@@ -2834,6 +3314,7 @@ impl VectorEngine {
         let block = block?;
         if self.core.needs_reset() {
             self.core.reset();
+            self.parts.clear();
         }
         let mut entry = Entry { code: 0, body: 0, graph: Cell::new(0), block: block.clone(), table: None };
         profile::amount(Amount::Blocks, 1);
@@ -2846,6 +3327,7 @@ impl VectorEngine {
             let at = self.core.install(&self.work.a, &self.work.links, unit.cold, &mut self.work.marks, "vector code");
             entry.code = self.core.exec(at);
             entry.table = table;
+            self.parts.append(&mut self.work.parts);
         }
         Ok(self.core.caches.entry(version).or_insert_with(Cache::new).add(key, entry))
     }
@@ -2862,6 +3344,8 @@ impl VectorEngine {
         let layout = lanes[0].memory.layout();
         let slots = lanes[0].regs.base;
         let mut waiting: Option<((u64, u64), u64, usize)> = None;
+        let start = self.log.as_ptr() as u64;
+        for (lane, val) in [start, start + LOG_LIMIT as u64, start].into_iter().enumerate() { lanes[lane].regs.set(FP_LOG, val); }
 
         loop {
             let left = lanes.iter().map(|l| l.next_event.saturating_sub(l.instret)).min().unwrap().min(MAX_BUDGET);
@@ -2908,12 +3392,17 @@ impl VectorEngine {
                 lane.budget_end = lane.instret.wrapping_add(left);
             }
             lanes[0].regs.set(GROUP_TAINTED, any_tainted as u64);
+            // SAFETY: `slots` leads to the registers of the lanes, and the log is valid
+            let same = unsafe { share_env(slots) };
+            debug_assert!(same, "the group checks the settings before it calls");
 
             let Pair { first, second } = {
                 let _scope = profile::scope(Activity::Vector);
                 enter(entry.code, slots, layout.contents, layout.permissions, left as i64)
             };
 
+            // SAFETY: as above
+            unsafe { settle_flags(slots); }
             let spent = (left as i64).wrapping_sub(lanes[0].regs.get(BUDGET) as i64) as u64;
             let run_table = lanes[0].regs.get(RUN_TABLE);
             let run_start = lanes[0].regs.get(RUN_START);
@@ -3024,6 +3513,7 @@ mod tests {
     use crate::jit::group::Group;
     use crate::mmu::{Perm, PermBit, UninitMode, VirtAddr};
     use crate::riscv::Register;
+    use crate::state::MXCSR_DEFAULT;
     use nightcrawler::Rng;
 
     // Compile one synthetic IL block with `vector::compile`, run it across four
@@ -3043,9 +3533,17 @@ mod tests {
             lane.budget_end = lane.instret + 100;
         }
         lanes[0].regs.set(GROUP_TAINTED, 0);
+        let log = vec![[0u64; 4]; LOG_SIZE / 32];
+        let start = log.as_ptr() as u64;
+        // Half of the blocks find the log full after its first entry
+        let limit = if block.ops.len() % 2 == 0 { start } else { start + LOG_LIMIT as u64 };
+        for (lane, val) in [start, limit, start].into_iter().enumerate() { lanes[lane].regs.set(FP_LOG, val); }
+        let slots = lanes[0].regs.base;
+        assert!(unsafe { share_env(slots) });
         let enter: Enter = unsafe { std::mem::transmute(core.pages.exec.add(vt.enter)) };
         let layout = lanes[0].memory.layout();
-        let Pair { first, .. } = enter(code, lanes[0].regs.base, layout.contents, layout.permissions, 100);
+        let Pair { first, .. } = enter(code, slots, layout.contents, layout.permissions, 100);
+        unsafe { settle_flags(slots); }
         Reason::from(first)
     }
 
@@ -3155,6 +3653,98 @@ mod tests {
                 assert_eq!(lane.pc(), single.pc(), "round {round} lane {k}");
                 assert_eq!(lane.memory.first_difference(&single.memory), None, "round {round} lane {k}");
             }
+        }
+    }
+
+    // Numbers of `w` bits: zeros, ordinary ones, the smallest and the largest,
+    // infinities, both kinds of NaN, and the borders of the integers
+    fn numbers(w: u8) -> Vec<u64> {
+        let doubles = [
+            0.0, 1.0, 1.5, 0.1, 3.0, 1e-3, 1e30, 2147483647.5, 2147483648.0, 9.3e18, 4294967296.0, f64::MAX, f64::MIN_POSITIVE,
+            1e-310, 1e-40, 1e300, f64::INFINITY, 0.5, 2.5, 16777217.0,
+        ];
+        let mut all: Vec<u64> = doubles.iter().flat_map(|&d| [d, -d]).map(|d| if w == 32 { (d as f32).to_bits() as u64 } else { d.to_bits() }).collect();
+        all.extend(if w == 32 { [0x7FC0_0000, 0x7F80_0001, 0xFFC1_2345, 0xFFA0_0007, 0x7F7F_FFFF, 1] } else {
+            [0x7FF8 << 48, 0x7FF0_0000_0000_0001, 0xFFF8_1234_5678_9ABC, 0xFFF4_0000_0000_0007, 0x7FEF_FFFF_FFFF_FFFF, 1]
+        });
+        all
+    }
+
+    // Results and flags of floating point, for all rules and rounding modes, and
+    // with different flags in each lane before the block
+    #[test]
+    fn floating_point_matches_interpreter() {
+        use Code::*;
+        let mut rng = Rng::new_with_seed(0xF10A7);
+        let mut draw = |n: usize| (rng.rng() as u64 >> 8) as usize % n;
+        let flags = [0u64, 0x20, 0x3F, 0x01, 0x22, 0x08];
+        for round in 0..6000 {
+            // Three operations that build on each other, some of them behind a branch
+            let mut b = Builder::new(64);
+            let mut vals: Vec<(Val, u8)> = Vec::new();
+            b.begin(0x1000);
+            for slot in 0..6 {
+                let w = if slot < 3 { 32 } else { 64 };
+                let val = b.get(1 + slot);
+                vals.push((val, w));
+            }
+            let count = 1 + draw(6);
+            for at in 0..count {
+                b.begin(0x1004 + 4 * at as u64);
+                if round % 5 == 4 && at == 2 {
+                    // A branch that no lane takes splits the log's entry
+                    let zero = b.get(20);
+                    b.branch(zero, 0x9000, 4);
+                }
+                let w = [32u8, 64][draw(2)];
+                let of = |w: u8, draw: &mut dyn FnMut(usize) -> usize| {
+                    let fitting: Vec<Val> = vals.iter().filter(|v| v.1 == w).map(|v| v.0).collect();
+                    fitting[draw(fitting.len())]
+                };
+                let (x, y, z) = (of(w, &mut draw), of(w, &mut draw), of(w, &mut draw));
+                let rule = draw(4) as u64;
+                let code = [FAdd, FSub, FMul, FDiv, FSqrt, FMa, FEq, FLt, FLe, FUnordered, FConvert, FFromInt, FToInt, PFAdd, PFSub, PFMul, PFDiv][draw(17)];
+                let (val, to) = match code {
+                    FEq | FLt | FLe | FUnordered => (b.push(code, w, x, y, 0, draw(2) as u64), 0),
+                    FConvert => (b.push(code, w, x, 0, 0, rule), 96 - w),
+                    FFromInt => {
+                        let to = [32u8, 64][draw(2)];
+                        (b.push(code, w, x, 0, 0, to as u64), to)
+                    }
+                    FToInt => {
+                        let to = [32u8, 64][draw(2)];
+                        (b.push(code, w, x, 0, 0, to as u64 | (draw(4) as u64) << 8 | (draw(2) as u64) << 16), 0)
+                    }
+                    PFAdd | PFSub | PFMul | PFDiv => {
+                        let (x, y) = (of(64, &mut draw), of(64, &mut draw));
+                        (b.push(code, 32, x, y, 0, rule), 0)
+                    }
+                    _ => (b.push(code, w, x, y, z, rule), w),
+                };
+                b.set(8 + at, val);
+                if to != 0 { vals.push((val, to)); }
+            }
+            b.stop(Stop::Syscall, 0);
+            let block = Arc::new(b.finish(0x1000, 0));
+            let (singles, doubles) = (numbers(32), numbers(64));
+            // Half of the rounds use ordinary numbers only, which raise few flags
+            let range = if round % 2 == 0 { 12 } else { singles.len() };
+            let inputs: [[u64; 6]; LANES] = std::array::from_fn(|_| std::array::from_fn(|slot| {
+                if slot < 3 {
+                    // Registers may hold anything above a number of 32 bits
+                    singles[draw(range)] | if round % 3 == 0 { 0xFFFF_FFFF << 32 } else { 0 }
+                } else {
+                    doubles[draw(range)]
+                }
+            }));
+            let control = MXCSR_DEFAULT | (draw(4) as u64) << fp::ROUND_SHIFT | if round % 7 == 0 { 0x8000 } else { 0 };
+            let envs: [u64; LANES] = std::array::from_fn(|_| control | flags[draw(flags.len())]);
+            let slots: Vec<usize> = (8..8 + count).chain([MXCSR]).collect();
+            check_block_against_interp(&block, |k, emu| {
+                for (slot, &val) in inputs[k].iter().enumerate() { emu.regs.set(1 + slot, val); }
+                emu.regs.set(20, 0);
+                emu.regs.set(MXCSR, envs[k]);
+            }, &slots);
         }
     }
 

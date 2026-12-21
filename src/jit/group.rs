@@ -6,7 +6,9 @@
 // the highest key of the other unfinished lanes, then the scheduler picks again.
 //
 // If the lanes agree on a block that vector code cannot run, each lane runs that
-// block alone, and all of them try vector code again.
+// block alone, and all of them try vector code again. Each time that brings no
+// real progress, the lanes stay alone for longer, so a loop that vector code
+// cannot run costs little more than in a single run.
 
 use std::collections::HashSet;
 
@@ -15,9 +17,17 @@ use crate::emu::{Blocks, EmuExit, EngineKind, Emulator};
 use crate::jit::runtime::{WAIT_PC, WAIT_SP};
 use crate::jit::vector::{Turn, VectorEngine};
 use crate::jit::Engine;
-use crate::state::{MODE, PC};
+use crate::il::fp::ALL_FLAGS;
+use crate::state::{MODE, MXCSR, PC};
 
 pub const LANES: usize = 4;
+
+// Instructions of one call that make vector code worth another try
+const PROGRESS: u64 = 100;
+// Instructions that a lane runs alone after the second fruitless try, and how
+// often this number doubles
+const PAUSE: u64 = 64;
+const DOUBLINGS: u32 = 8;
 
 pub struct Group {
     pub lanes: Vec<Emulator>,
@@ -25,6 +35,9 @@ pub struct Group {
     vector: Box<VectorEngine>,
     blocks: Box<Blocks>,
     joins: Option<HashSet<u64>>,
+    // How often `run` picked a lane or vector code
+    #[cfg(test)]
+    turns: usize,
 }
 
 impl Group {
@@ -36,7 +49,7 @@ impl Group {
         }
         let engine = Some(Box::new(Engine::new(&lanes[0])));
         let vector = Box::new(VectorEngine::new(&lanes[0]));
-        Self { lanes, engine, vector, blocks: Box::default(), joins: Some(HashSet::new()) }
+        Self { lanes, engine, vector, blocks: Box::default(), joins: Some(HashSet::new()), #[cfg(test)] turns: 0 }
     }
 
     #[cfg(test)]
@@ -54,7 +67,7 @@ impl Group {
 
     // Whether all lanes can run the same code
     fn agree(&self, keys: &[(u64, u64); LANES]) -> bool {
-        let state = |lane: &Emulator| (lane.regs.get(MODE), lane.memory.code_version);
+        let state = |lane: &Emulator| (lane.regs.get(MODE), lane.memory.code_version, lane.regs.get(MXCSR) & !(ALL_FLAGS as u64));
         let first = state(&self.lanes[0]);
         (1..LANES).all(|i| keys[i] == keys[0] && state(&self.lanes[i]) == first)
     }
@@ -80,18 +93,34 @@ impl Group {
         let sp = self.lanes[0].arch.abi().stack_pointer;
         // Lanes that still have to run the block that stopped the vector code
         let mut alone = 0..0;
+        // Tries in a row without progress
+        let mut fruitless = 0;
         while live > 0 {
+            #[cfg(test)]
+            { self.turns += 1; }
+            let mut pause_at = u64::MAX;
             let (lane, wait) = if let Some(lane) = alone.next() {
-                // Any key passes this one, so the lane stops after one block
-                (lane, (0, 0))
+                if fruitless < 2 {
+                    // Any key passes this one, so the lane stops after one block
+                    (lane, (0, 0))
+                } else {
+                    pause_at = self.lanes[lane].instret + (PAUSE << (fruitless - 2).min(DOUBLINGS));
+                    (lane, (u64::MAX, u64::MAX))
+                }
             } else {
                 let keys: [_; LANES] = std::array::from_fn(|i| {
                     let regs = &self.lanes[i].regs;
                     if exits[i].is_none() { (regs.get(sp), regs.get(PC)) } else { (0, 0) }
                 });
                 if live == LANES && self.agree(&keys) {
-                    match self.run_vector() {
-                        Turn::Stuck => alone = 0..LANES,
+                    let before = self.lanes[0].instret;
+                    let turn = self.run_vector();
+                    if self.lanes[0].instret - before >= PROGRESS { fruitless = 0; }
+                    match turn {
+                        Turn::Stuck => {
+                            alone = 0..LANES;
+                            fruitless += 1;
+                        }
                         Turn::Split => {}
                         Turn::Exits(batch) => {
                             for (i, exit) in batch.into_iter().enumerate() {
@@ -113,6 +142,7 @@ impl Group {
             let emu = &mut self.lanes[lane];
             emu.regs.set(WAIT_SP, wait.0);
             emu.regs.set(WAIT_PC, wait.1);
+            emu.pause_at = pause_at;
             emu.jit = self.engine.take();
             std::mem::swap(&mut emu.blocks, &mut self.blocks);
             emu.joins = self.joins.take();
@@ -259,13 +289,12 @@ mod tests {
         }
     }
 
-    // Vector code cannot run the floating-point instruction in the innermost
-    // function. The lanes must meet again right behind that block, and not only
-    // after the return from all functions.
+    // Undefined bits keep the innermost function out of vector code. The lanes
+    // must meet again right behind that block, and not only after the return from
+    // all functions.
     #[test]
     fn lanes_meet_right_after_a_block_that_vector_code_cannot_run() {
-        const FADD: u32 = 0x0220_F1D3; // fadd.d ft3, ft1, ft2
-        let (zero, ra, sp, s0, a0) = (0, 1, 2, 8, 10);
+        let (zero, ra, sp, s0, a0, a5, a6) = (0, 1, 2, 8, 10, 15, 16);
         let ret = 0x0000_8067;
         let mut program = vec![
             addi(sp, sp, -16),        // 0x00: outer function
@@ -286,11 +315,13 @@ mod tests {
             ld(ra, sp, 0),            // 0x5c
             addi(sp, sp, 16),         // 0x60
             ret,                      // 0x64
-            FADD,                     // 0x68: leaf
+            addi(a6, a5, 1),          // 0x68: leaf, which reads an undefined register
             ret,                      // 0x6c
+            addi(a6, zero, 0),        // 0x70
         ]);
 
-        let mut base = emulator(&program, UninitMode::Off);
+        let mut base = emulator(&program, UninitMode::Word);
+        base.taint.set(a5 as usize, !0, 1);
         let stack = base.memory.alloc(256).unwrap().0 as u64 + 256;
         base.set_reg(Register::Sp, stack);
         base.engine = EngineKind::Jit;
@@ -305,5 +336,44 @@ mod tests {
         let total: u64 = group.lanes.iter().map(|lane| lane.instret - base.instret).sum();
         assert!(total > 4 * 200 * 13, "{total}");
         assert!(group.vector.executed * 10 > total * 9, "{} of {total} instructions in vector code", group.vector.executed);
+    }
+
+    // A loop that reads an undefined register never runs in vector code. The
+    // lanes must not go back to the scheduler for each of its blocks.
+    #[test]
+    fn lanes_stay_alone_in_a_loop_that_vector_code_cannot_run() {
+        let (zero, a0, a5, a6, s0) = (0, 10, 15, 16, 8);
+        let program = [
+            addi(a6, a5, 1),          // 0x00: an undefined value
+            addi(a0, a0, 3),          // 0x04
+            addi(s0, s0, -1),         // 0x08
+            branch(1, s0, zero, -12), // 0x0c: back to 0x00
+            addi(a6, zero, 0),        // 0x10
+        ];
+        let mut base = emulator(&program, UninitMode::Word);
+        base.taint.set(a5 as usize, !0, 1);
+        base.set_reg(Register::S0, 5000);
+        base.engine = EngineKind::Jit;
+        let mut group = Group::new(&base);
+        let mut single = base.fork();
+        for budget in [u64::MAX, 7_777] {
+            base.instret_limit = budget;
+            group.reset(&base);
+            single.reset(&base);
+            for (value, lane) in group.lanes.iter_mut().enumerate() {
+                lane.instret_limit = budget;
+                lane.set_reg(Register::A0, value as u64);
+            }
+            single.instret_limit = budget;
+            group.turns = 0;
+            let exits = group.run(|_, _, exit| Some(exit));
+            let expected = single.run();
+            for (value, (lane, exit)) in group.lanes.iter().zip(exits).enumerate() {
+                assert_eq!(exit, expected, "lane {value}");
+                assert_eq!(lane.instret, single.instret, "lane {value}");
+                assert_eq!(lane.reg(Register::A0), single.reg(Register::A0) + value as u64, "lane {value}");
+            }
+            assert!(group.turns < 200, "{} turns", group.turns);
+        }
     }
 }

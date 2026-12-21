@@ -126,7 +126,10 @@ impl Blocks {
 pub enum EngineKind {
     Interpreter,
     Jit,
+    // Generated code for groups of lanes
     Vector,
+    // Either of these two, whichever is faster
+    Auto,
     // Run generated code and the interpreter, and compare them
     Verify,
     // Run groups of lanes and compare every lane with a single emulator
@@ -160,6 +163,8 @@ pub struct Emulator {
     pub instret_limit: u64,
     // Count at which `run` looks after threads, timers and the limit
     pub next_event: u64,
+    // A lane of a group returns to the scheduler around this instruction count
+    pub pause_at: u64,
     // Count at which the running piece of generated code has to stop
     pub budget_end: u64,
     // Error of a helper that generated code called
@@ -239,6 +244,7 @@ impl Emulator {
             instret: 0,
             instret_limit: u64::MAX,
             next_event: u64::MAX,
+            pause_at: u64::MAX,
             budget_end: 0,
             failure: None,
             tainted_run: None,
@@ -288,6 +294,7 @@ impl Emulator {
                 instret: self.instret,
                 instret_limit: self.instret_limit,
                 next_event: self.next_event,
+                pause_at: u64::MAX,
                 budget_end: 0,
                 failure: None,
                 tainted_run: None,

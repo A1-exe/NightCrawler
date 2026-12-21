@@ -17,6 +17,7 @@ use crate::coverage::{Coverage, Mode, Seen, EDGE_FACTOR};
 use crate::emu::{EmuExit, EngineKind, Emulator};
 use crate::jit::group::{Group, LANES};
 use crate::mutate::{mutate, solve, tokens};
+use crate::pace::{Cost, Pace};
 use crate::profile::{self, Activity};
 use crate::state::SLOTS;
 use crate::sys::reads_fuzz_input;
@@ -43,6 +44,8 @@ const MAX_BUDGET: u64 = 1_000_000_000;
 #[derive(Default)]
 struct Stats {
     cases: u64,
+    // Cases that ran in groups
+    grouped: u64,
     crashes: u64,
     // Cases that used uninitialized memory. They do not count as crashes,
     // because the program may be correct.
@@ -62,6 +65,7 @@ struct Stats {
 impl Stats {
     fn merge(&mut self, other: &Stats) {
         self.cases += other.cases;
+        self.grouped += other.grouped;
         self.crashes += other.crashes;
         self.uninits += other.uninits;
         self.timeouts += other.timeouts;
@@ -226,10 +230,15 @@ impl Session {
     fn print_stats(&self, elapsed: f64) {
         let stats = self.stats.lock().unwrap();
         let total_cycles = stats.cycles.max(1) as f64;
+        let groups = if matches!(self.base.engine, EngineKind::Auto | EngineKind::Vector | EngineKind::VerifyVector) {
+            format!(" | groups {:3.0}%", 100.0 * stats.grouped as f64 / stats.cases.max(1) as f64)
+        } else {
+            String::new()
+        };
         println!("[{:10.6}] cases {:6} | crashes {:6} | uninit {:6} | timeouts {:4} \
             | corpus {:5} | edges {:5} | faults {:3} \
             | fcps {:8.2} | reset {:6.2} | run {:6.2} \
-            | {:8.2} inst/s",
+            | {:8.2} inst/s{groups}",
             elapsed, stats.cases, stats.crashes, stats.uninits, stats.timeouts,
             self.corpus_size.load(Relaxed), self.seen.count(), self.faults.lock().unwrap().len(),
             stats.cases as f64 / elapsed,
@@ -353,6 +362,11 @@ struct Worker<'a> {
     session: &'a Session,
     emu: Emulator,
     group: Option<Group>,
+    // Whether the next cases run in groups, and what decides that
+    grouped: bool,
+    pace: Option<Pace>,
+    // Instructions of all cases so far
+    executed: u64,
     rng: Rng,
     stats: Stats,
     batch_start: u64,
@@ -371,12 +385,16 @@ struct Worker<'a> {
 
 impl<'a> Worker<'a> {
     fn new(session: &'a Session, seed: u64) -> Self {
-        let group = matches!(session.base.engine, EngineKind::Vector | EngineKind::VerifyVector)
+        let engine = session.base.engine;
+        let group = matches!(engine, EngineKind::Auto | EngineKind::Vector | EngineKind::VerifyVector)
             .then(|| Group::new(&session.base));
         Self {
             session,
             emu: session.base.fork(),
+            grouped: group.is_some() && engine != EngineKind::Auto,
             group,
+            pace: (engine == EngineKind::Auto).then(Pace::new),
+            executed: 0,
             // The generator cannot leave a state of zero
             rng: Rng::new_with_seed(if seed == 0 { 1 } else { seed }),
             stats: Stats::default(),
@@ -414,9 +432,13 @@ impl<'a> Worker<'a> {
                 self.try_input(&input)?;
                 continue;
             };
-            if self.group.is_some() {
-                const { assert!(ROUNDS % LANES == 0) };
-                for _ in 0..ROUNDS / LANES {
+            let plan = self.pace.as_mut().map_or([self.grouped; 2], Pace::plan);
+            let mut costs = [Cost::default(); 2];
+            for (grouped, cost) in plan.into_iter().zip(&mut costs) {
+                self.grouped = grouped;
+                let (start, executed) = (rdstc(), self.executed);
+                const { assert!(ROUNDS % (2 * LANES) == 0) };
+                for _ in 0..ROUNDS / 2 / LANES {
                     for slot in &mut inputs {
                         slot.clone_from(&entry.data);
                         let _scope = profile::scope(Activity::Mutate);
@@ -424,15 +446,11 @@ impl<'a> Worker<'a> {
                     }
                     self.try_group(&inputs)?;
                 }
-            } else {
-                for _ in 0..ROUNDS {
-                    input.clone_from(&entry.data);
-                    {
-                        let _scope = profile::scope(Activity::Mutate);
-                        mutate(&mut input, &mut self.rng, &other.data, &self.tokens, self.session.max_len);
-                    }
-                    self.try_input(&input)?;
-                }
+                *cost = Cost { cycles: rdstc() - start, instrs: self.executed - executed };
+            }
+            if let Some(pace) = &mut self.pace {
+                pace.record(plan, costs);
+                self.grouped = pace.grouped;
             }
         }
     }
@@ -527,6 +545,7 @@ impl<'a> Worker<'a> {
         self.stats.uninits += run.uninit as u64;
         self.stats.timeouts += (run.exit == EmuExit::Timeout) as u64;
         self.stats.instrs += run.instrs;
+        self.executed += run.instrs;
         if self.last_report.elapsed() >= STATS_INTERVAL { self.flush_stats(); }
     }
 
@@ -551,7 +570,7 @@ impl<'a> Worker<'a> {
     // Run several inputs together, then process them in order. The result matches
     // running them one after another, so a run counts only when its turn comes.
     fn try_group(&mut self, inputs: &[Vec<u8>]) -> Result<(), Finished> {
-        if self.group.is_none() || inputs.len() < 2 {
+        if !self.grouped || inputs.len() < 2 {
             for input in inputs { self.try_input(input)?; }
             return Ok(());
         }
@@ -575,6 +594,7 @@ impl<'a> Worker<'a> {
                 continue;
             }
             if !session.claim() { return Err(Finished); }
+            self.stats.grouped += 1;
             self.count(run);
             self.learn(input, run, found)?;
         }
@@ -677,7 +697,7 @@ impl<'a> Worker<'a> {
         let mut attempts = 0;
         while attempts < limit && !cut.finished() {
             // A group tries several cuts ahead of the decisions on earlier ones
-            let count = if self.group.is_some() { LANES.min(limit - attempts) } else { 1 };
+            let count = if self.grouped { LANES.min(limit - attempts) } else { 1 };
             let odds = (self.cuts[1] + 1) as f64 / (self.cuts[0] + 2) as f64;
             let steps = plan(cut, count, odds);
             let mut runs = match &steps[..] {
@@ -688,6 +708,7 @@ impl<'a> Worker<'a> {
             cut = loop {
                 if !self.session.claim() { return Err(Finished); }
                 attempts += 1;
+                self.stats.grouped += (steps.len() > 1) as u64;
                 self.count(&runs[at]);
                 let coverage = if steps.len() == 1 { &self.emu.coverage } else { &self.group.as_ref().unwrap().lanes[at].coverage };
                 let accepted = same(coverage, &runs[at].keys);
