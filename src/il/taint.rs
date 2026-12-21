@@ -87,6 +87,9 @@ pub fn undefined(op: &Op, a: Bits, b: Bits, c: Bits) -> u64 {
         Code::Const => 0,
         // A value combined with itself may be defined anyway
         Code::Sub | Code::Ne | Code::Eq | Code::LtU | Code::LtS | Code::LeU | Code::LeS if op.a == op.b => 0,
+        // Twice the same value is a shift by one
+        Code::Add if op.a == op.b => a.undef << 1 & m,
+        Code::PAdd if op.a == op.b => each(&|a, _| a.undef << 1),
         Code::Add => add(a, b) & m,
         Code::Sub => sub(a, b) & m,
         Code::Mul => smear_up(any & m) & m,
@@ -187,16 +190,20 @@ mod tests {
         let mut rng = nightcrawler::Rng::new();
         for _ in 0..20_000 {
             let code = codes[rng.rng() % codes.len()];
-            let op = Op { code, w: 8, a: 0, b: 1, c: 2, imm: if code == Code::Sext { 16 } else { 0 } };
-            let [a, b, c] = std::array::from_fn(|_| {
+            // Some operations know more if both operands are one value
+            let same = rng.rng() % 4 == 0;
+            let op = Op { code, w: 8, a: 0, b: !same as u32, c: 2, imm: if code == Code::Sext { 16 } else { 0 } };
+            let [a, mut b, c] = std::array::from_fn(|_| {
                 let random = rng.rng() as u64;
                 // Few undefined bits keep the number of combinations small
                 Bits { val: random & 0xFF, undef: random >> 8 & random >> 16 & random >> 24 & 0xFF }
             });
+            if same { b = a; }
             let undef = undefined(&op, a, b, c);
             let expected = crate::il::eval(&op, a.val, b.val, c.val);
             for _ in 0..32 {
-                let [x, y, z] = [a, b, c].map(|v| v.val ^ rng.rng() as u64 & v.undef);
+                let [x, mut y, z] = [a, b, c].map(|v| v.val ^ rng.rng() as u64 & v.undef);
+                if same { y = x; }
                 let other = crate::il::eval(&op, x, y, z);
                 assert_eq!((other ^ expected) & !undef, 0, "{code:?} {:x} {:x}", a.val, b.val);
             }

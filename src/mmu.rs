@@ -1156,8 +1156,9 @@ impl Mmu {
     // end of an allocation on the way. `wide` marks such a load: it counts the
     // bytes between the start of the piece and `addr`, plus one. Bytes outside
     // the allocation then count as undefined, as long as the piece starts inside.
-    // Aligned pieces may also start up to 48 bytes behind the end, because SSE
-    // code fetches whole blocks of 64 bytes before it looks at the first piece.
+    // Aligned pieces may also start up to 48 bytes behind the end, or lie in the
+    // same 64-byte block as the start of an allocation, because SSE code fetches
+    // whole blocks of 64 bytes before it looks at the first piece.
     // `PARTIAL` accepts any such bytes.
     #[cold]
     pub fn read_undefined(&self, addr: VirtAddr, size: usize, wide: usize, cause: MmuError) -> Result<(u128, Undefined), MmuError> {
@@ -1169,7 +1170,7 @@ impl Mmu {
         let readable = PermBit::Read as u8 | PermBit::ReadAfterWrite as u8;
         let start = (addr.0 + 1).saturating_sub(wide);
         let inside = |guest: usize| self.range(VirtAddr(guest), 1, Perm(0)).is_ok_and(|r| self.perm(r.start).0 & readable != 0);
-        let tolerant = wide == PARTIAL as usize || wide > 0 && (inside(start) || start % 16 == 0 && (start.saturating_sub(48)..start).any(inside));
+        let tolerant = wide == PARTIAL as usize || wide > 0 && (inside(start) || start % 16 == 0 && (start.saturating_sub(48)..(start | 63) + 1).any(inside));
         let base_word = range.start / UNINIT_WORD;
         for (i, at) in range.enumerate() {
             let guest = addr.0 + i;
@@ -1393,6 +1394,28 @@ mod tests {
             assert!(load(12, 8).is_err()); // Crosses into the next word
             assert!(mmu.write(VirtAddr(base + 8), 0u64).is_err());
         }
+    }
+
+    // SSE code reads whole blocks of 64 bytes around the ends of a string. Each
+    // aligned piece of such a block passes, and its bytes count as undefined.
+    #[test]
+    fn vector_loads_tolerate_the_block_around_an_allocation() {
+        let mut mmu = Mmu::new(SIZE, UninitMode::Precise);
+        let area = mmu.reserve(256, 64).unwrap().0;
+        let rw = Perm(PermBit::Read as u8 | PermBit::Write as u8);
+        mmu.set_perms(VirtAddr(area + 96), 20, rw).unwrap();
+        let load = |offset: usize, wide: usize| {
+            let addr = VirtAddr(area + offset);
+            let cause = mmu.read_into(addr, &mut [0; 8]).unwrap_err();
+            mmu.read_undefined(addr, 8, wide, cause).map(|(_, undefined)| undefined.bits)
+        };
+        // The block starts 32 bytes in front of the allocation
+        for offset in [64, 80] { assert_eq!(load(offset, 1).unwrap(), !0u64 as u128); }
+        assert_eq!(load(120, 9).unwrap(), !0u64 as u128);
+        assert_eq!(load(128, 1).unwrap(), !0u64 as u128);
+        assert!(load(48, 1).is_err()); // The block before it
+        assert!(load(72, 1).is_err()); // Not aligned
+        assert!(load(80, 0).is_err()); // Not a piece of a vector
     }
 
     // A copy through registers must carry the state of each bit

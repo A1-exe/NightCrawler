@@ -1281,6 +1281,19 @@ impl Aarch64 {
                 };
                 self.set_vector(b, q, rd, low, high);
             }
+            0xE if !scalar && !u && size < 3 && field(instr, 21, 1) != 0 && matches!(field(instr, 10, 6), 0b0100_00 | 0b0110_00) => {
+                // ADDHN and SUBHN keep the upper halves of sums and differences.
+                // strlen turns a comparison into a mask with ADDHN.
+                let code = if field(instr, 13, 1) == 0 { Code::PAdd } else { Code::PSub };
+                let (n, m) = (self.halves(b, rn), self.halves(b, rm));
+                let parts: [Val; 2] = std::array::from_fn(|i| match (code, w) {
+                    (Code::PAdd, 32) => b.add(64, n[i], m[i]),
+                    (_, 32) => b.sub(64, n[i], m[i]),
+                    _ => b.packed(code, 2 * w, n[i], m[i], 0),
+                });
+                let (_, odd) = self.unzip(b, w, parts[0], parts[1]);
+                if q { b.set(FP + 2 * rd as usize + 1, odd); } else { self.set_f(b, rd, odd); }
+            }
             0xE if !scalar && field(instr, 17, 5) == 0x10 && field(instr, 10, 2) == 2 => {
                 let n = self.halves(b, rn);
                 let opcode = field(instr, 12, 5);
