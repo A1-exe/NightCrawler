@@ -79,6 +79,8 @@ pub struct Asm {
     pub code: Vec<u8>,
     // Offset of `code[0]` in the code area
     pub origin: usize,
+    // Offset in `code` from which the code lies elsewhere, and its offset there
+    cut: Option<(usize, usize)>,
     labels: Vec<usize>,
     // (offset of disp32 in `code`, target label, immediate bytes behind disp32)
     fixups: Vec<(usize, Label, usize)>,
@@ -171,18 +173,49 @@ impl Insn {
 
 impl Asm {
     pub fn new(origin: usize) -> Self {
-        Self { code: Vec::with_capacity(4096), origin, labels: Vec::new(), fixups: Vec::new() }
+        Self { code: Vec::with_capacity(4096), origin, cut: None, labels: Vec::new(), fixups: Vec::new() }
     }
 
     pub fn reset(&mut self, origin: usize) {
         self.code.clear();
         self.origin = origin;
+        self.cut = None;
         self.labels.clear();
         self.fixups.clear();
     }
 
     // Offset of the next instruction in the code area
-    pub fn here(&self) -> usize { self.origin + self.code.len() }
+    pub fn here(&self) -> usize { self.place(self.code.len()) }
+
+    // Offset in the code area of the byte at `at` in `code`
+    fn place(&self, at: usize) -> usize {
+        match self.cut {
+            Some((cut, far)) if at >= cut => far + (at - cut),
+            _ => self.origin + at,
+        }
+    }
+
+    // Put everything that follows at another offset in the code area. No code may
+    // run across the cut.
+    pub fn split(&mut self, far: usize) {
+        debug_assert!(self.cut.is_none());
+        self.cut = Some((self.code.len(), far));
+    }
+
+    // The code in front of the cut and the code behind it
+    pub fn parts(&self) -> (&[u8], &[u8]) {
+        self.code.split_at(self.cut.map_or(self.code.len(), |(cut, _)| cut))
+    }
+
+    // Let the jump whose distance lies at `field` in the code area lead to `target`
+    pub fn point(&mut self, field: usize, target: usize) {
+        let at = match self.cut {
+            Some((cut, far)) if field >= far => cut + (field - far),
+            _ => field - self.origin,
+        };
+        let distance = (target as i64 - (field + 4) as i64) as i32;
+        self.code[at..at + 4].copy_from_slice(&distance.to_le_bytes());
+    }
 
     pub fn label(&mut self) -> Label {
         self.labels.push(UNBOUND);
@@ -204,7 +237,7 @@ impl Asm {
         for &(at, label, tail) in &self.fixups {
             let target = self.labels[label.0 as usize];
             assert!(target != UNBOUND, "jump to an unbound label");
-            let distance = target as i64 - (self.origin + at + 4 + tail) as i64;
+            let distance = target as i64 - (self.place(at) + 4 + tail) as i64;
             self.code[at..at + 4].copy_from_slice(&(distance as i32).to_le_bytes());
         }
         self.fixups.clear();
@@ -224,7 +257,7 @@ impl Asm {
         let mut insn = Insn {
             ptr: unsafe { self.code.as_mut_ptr().add(len) },
             len: 0,
-            base: self.origin + len,
+            base: self.place(len),
             fixup: None,
         };
         f(&mut insn);
@@ -620,6 +653,28 @@ mod tests {
             a.jump_at(0);
         });
         assert_eq!(code, [0xE9, 1, 0, 0, 0, 0xC3, 0xE9, 0xF5, 0xFF, 0xFF, 0xFF]);
+    }
+
+    #[test]
+    fn code_behind_a_cut_lies_elsewhere() {
+        let mut a = Asm::new(0x100);
+        let (rare, back) = (a.label(), a.label());
+        a.jump(rare);
+        a.bind(back);
+        let field = a.here() + 1;
+        a.jump_at(0);
+        a.split(0x1000);
+        a.bind(rare);
+        a.jump(back);
+        let stub = a.here();
+        a.jump_at(0x100);
+        a.point(field, stub);
+        a.resolve();
+        let distance = |code: &[u8], at: usize| i32::from_le_bytes(code[at..at + 4].try_into().unwrap());
+        let (near, far) = a.parts();
+        assert_eq!((near.len(), far.len(), stub), (10, 10, 0x1005));
+        assert_eq!([distance(near, 1), distance(near, 6)], [0x1000 - 0x105, 0x1005 - 0x10A]);
+        assert_eq!([distance(far, 1), distance(far, 6)], [0x105 - 0x1005, 0x100 - 0x100A]);
     }
 
     #[test]

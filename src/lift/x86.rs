@@ -29,8 +29,6 @@ const LONGEST: usize = 15;
 pub struct X86 {
     pub long: bool,
     pub flags: Flags,
-    // Bytes that this block pushed since it last reported a lower stack pointer
-    pushed: u64,
 
     // The current instruction: its bytes, the position of the decoder, and the
     // number of bytes that the program may execute
@@ -64,7 +62,7 @@ enum Count { Known(u32), In(Val) }
 impl X86 {
     pub fn new(arch: Arch) -> Self {
         Self {
-            long: arch == Arch::X86_64, flags: Flags::new(), pushed: 0, bytes: [0; LONGEST], at: 0, limit: 0, start: 0,
+            long: arch == Arch::X86_64, flags: Flags::new(), bytes: [0; LONGEST], at: 0, limit: 0, start: 0,
             rex: 0, mandatory: 0, repeat: 0, operand16: false, narrow_address: false, segment: None,
         }
     }
@@ -197,16 +195,19 @@ impl X86 {
     // Functions may use 128 bytes below the stack pointer of 64-bit programs
     fn red_zone(&self) -> u64 { if self.long { 128 } else { 0 } }
 
-    // Set the stack pointer. Memory that comes to lie below it holds nothing
-    // anymore.
+    // Memory that comes to lie below the stack pointer and its red zone holds
+    // nothing anymore. Every instruction reports its own bytes, so the result does
+    // not depend on where blocks begin.
+    fn forget(&self, b: &mut Builder, new: Val, old: Val) {
+        let red = self.red_zone().wrapping_neg();
+        let (new, old) = (b.add_c(self.word(), new, red), b.add_c(self.word(), old, red));
+        b.push(Code::Forget, 64, new, old, 0, 0);
+    }
+
+    // Set the stack pointer
     fn set_sp(&mut self, b: &mut Builder, w: u8, val: Val) {
         let old = b.get(RSP);
-        let red = self.red_zone();
-        // What lay behind the zone before the last pushes lies inside it now
-        let pushed = std::mem::take(&mut self.pushed).min(red);
-        let old = b.add_c(self.word(), old, pushed.wrapping_sub(red));
-        let new = b.add_c(self.word(), val, red.wrapping_neg());
-        b.push(Code::Forget, 64, new, old, 0, 0);
+        self.forget(b, val, old);
         self.set_reg(b, w, RSP as u32, val);
     }
 
@@ -214,8 +215,9 @@ impl X86 {
         let sp = b.get(RSP);
         let new = b.add_c(self.word(), sp, (w as u64 / 8).wrapping_neg());
         b.store(w, new, val);
+        // Without a red zone, the push has just defined all it uncovers
+        if self.long { self.forget(b, new, sp); }
         b.set(RSP, new);
-        self.pushed += w as u64 / 8;
     }
 
     fn pop(&mut self, b: &mut Builder, w: u8) -> Val {

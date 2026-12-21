@@ -19,6 +19,8 @@ NightCrawler reads the ELF header (`e_machine`, class, byte order, and MIPS ABI 
 
 Dynamic binaries load shared libraries from a sysroot. NightCrawler checks candidate directories in order and picks the first one that contains a `lib` subdirectory: `/` first for x86-64 guests, then the Buildroot toolchain path under `target/toolchains/<toolchain>/<triple>-buildroot-linux-gnu[eabihf]/sysroot`, and finally the host cross-compiler directory such as `/usr/riscv64-linux-gnu` or `/usr/aarch64-linux-gnu`. Pass `--sysroot` to choose another directory.
 
+The guest's environment holds one variable, `LD_BIND_NOW=1`. It makes the dynamic linker resolve every library function before the snapshot, because a lookup at the first call would run again in each fuzz case.
+
 The host must run Linux on an x86-64 processor with AVX2, FMA, BMI, LZCNT and POPCNT, such as Intel Haswell or AMD Zen and anything later. NightCrawler checks for them when it starts.
 
 ## Options
@@ -99,6 +101,8 @@ NightCrawler also tracks which bytes the guest wrote. Compilers copy padding ins
 A report never stops the guest, and the fuzzer counts these cases apart from crashes.
 
 Some functions of glibc cause false reports, because they decide branches with bytes behind the end of a string and correct the result later. I know of `strchr` and `strcmp` on i386 and of `strspn` and `strcspn` on AArch64.
+
+One function also causes false crashes. On x86-64, glibc's `strchr` loads the first 64 bytes of a string in four pieces before it looks for the end. If the string lies in a heap block and the block ends before one of these pieces starts, NightCrawler reports a `ReadFault` inside `libc.so.6`. This happened once in a session of 20,000 Lua cases.
 
 ## Tests and toolchains
 `cargo test` runs unit tests and the integration suite in `tests/guest.rs`. The RISC-V integration tests require `gcc-riscv64-linux-gnu`, `g++-riscv64-linux-gnu`, `qemu-user`, and Python 3, and skip themselves when any tool is absent. Multi-architecture tests in `tests/guest.rs` compile `tests/guest/everywhere.c` (plus `high32.c` for i386 and ARM) with the cross toolchains in `target/toolchains/` and compare the interpreter, scalar JIT, and `--engine verify` against QEMU.

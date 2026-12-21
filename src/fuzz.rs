@@ -429,7 +429,6 @@ impl<'a> Worker<'a> {
 
         let ended = matches!(exit, EmuExit::Exit(_));
         let _scope = profile::scope(Activity::Corpus);
-        self.emu.coverage.collect();
         Ok(Outcome { interesting: ended && session.seen.lacks(&self.emu.coverage), keys, faults })
     }
 
@@ -498,10 +497,10 @@ impl<'a> Worker<'a> {
         }
         self.stats.reset_cycles += run_start - reset_start;
         self.stats.run_cycles += run_end - run_start;
-        {
+        let new = {
             let _scope = profile::scope(Activity::Corpus);
-            group.collect_coverage();
-        }
+            session.seen.lacks_group(&group.coverage())
+        };
         if self.last_report.elapsed() >= STATS_INTERVAL { self.flush_stats(); }
         if session.base.engine == EngineKind::VerifyVector {
             self.verify_group(inputs, &exits, limit);
@@ -510,9 +509,8 @@ impl<'a> Worker<'a> {
         for lane in 0..LANES {
             let ended = matches!(exits[lane], EmuExit::Exit(_));
             let found = {
-                let _scope = profile::scope(Activity::Corpus);
                 let cov = &self.group.as_ref().unwrap().lanes[lane].coverage;
-                (ended && session.seen.lacks(cov) && session.seen.add(cov)).then(|| cov.signature())
+                (ended && new[lane] && session.seen.add(cov)).then(|| cov.signature())
             };
             if let Some(signature) = found {
                 let _scope = profile::scope(Activity::Corpus);
@@ -538,7 +536,6 @@ impl<'a> Worker<'a> {
             buffer.clear();
             buffer.extend_from_slice(&inputs[lane]);
             let expected_exit = run_guest(&mut self.emu, |_| false, |_, _| {});
-            self.emu.coverage.collect();
 
             let got = &self.group.as_ref().unwrap().lanes[lane];
             let expected = &self.emu;
@@ -619,9 +616,11 @@ impl<'a> Worker<'a> {
                 let candidate = [&data[..start], &data[end..]].concat();
                 let outcome = self.execute(&candidate, Mode::Edges)?;
                 runs += 1;
-                if same(self, &outcome) { data = candidate; }
+                let accepted = same(self, &outcome);
+                // A new fault belongs to the candidate, whether `same` accepts it or not
+                for fault in outcome.faults { self.announce(fault, &candidate); }
+                if accepted { data = candidate; }
                 end = start;
-                for fault in outcome.faults { self.announce(fault, &[&data[..start], &data[end..]].concat()); }
             }
             size /= 2;
         }

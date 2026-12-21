@@ -546,6 +546,30 @@ impl Mmu {
         }
     }
 
+    // The permissions of an aligned word
+    #[inline(always)]
+    fn perms_word(&mut self, at: usize) -> &mut u64 {
+        debug_assert!(at % WORD == 0 && at + WORD <= self.store.total());
+        unsafe { &mut *(self.permissions().add(self.offset(at)) as *mut u64) }
+    }
+
+    // Give every byte of a range the same permissions
+    fn fill_perms(&mut self, range: Range<usize>, perm: Perm) {
+        if self.store.lanes == 1 {
+            self.perms_mut(range).fill(perm);
+            return;
+        }
+        let (first, last) = (range.start.next_multiple_of(WORD), range.end & !(WORD - 1));
+        if first >= last {
+            self.update_perms(range, |p| *p = perm);
+            return;
+        }
+        self.update_perms(range.start..first, |p| *p = perm);
+        let word = u64::from_ne_bytes([perm.0; WORD]);
+        for at in (first..last).step_by(WORD) { *self.perms_word(at) = word; }
+        self.update_perms(last..range.end, |p| *p = perm);
+    }
+
     // Change every permission in a range
     fn update_perms(&mut self, range: Range<usize>, mut change: impl FnMut(&mut Perm)) {
         for piece in self.pieces(range) { self.perms_mut(piece).iter_mut().for_each(&mut change); }
@@ -891,14 +915,14 @@ impl Mmu {
     // Set permissions for a region of memory
     pub fn set_perms(&mut self, addr: VirtAddr, size: usize, perm: Perm) -> Result<(), MmuError> {
         if let Ok(range) = self.range(addr, size, perm) {
-            self.update_perms(range.clone(), |p| *p = perm);
+            self.fill_perms(range.clone(), perm);
             self.note_perms(&range, perm);
             // A reset must restore the permissions as well as the contents
             self.mark(range);
             return Ok(());
         }
         for range in self.split_range(addr, size, perm)? {
-            self.update_perms(range.clone(), |p| *p = perm);
+            self.fill_perms(range.clone(), perm);
             self.note_perms(&range, perm);
             self.mark(range);
         }
@@ -909,26 +933,29 @@ impl Mmu {
     // down to `range.start` or to the first non-writable byte. Returns true if a
     // non-writable byte stopped the scan early.
     fn forget_storage(&mut self, range: Range<usize>) -> bool {
-        let write = PermBit::Write as u8;
+        const WRITE: u8 = PermBit::Write as u8;
+        const FRESH: u8 = PermBit::ReadAfterWrite as u8;
+        const GONE: u8 = PermBit::Read as u8 | PermBit::Shadowed as u8;
+        let every = |bits: u8| u64::from_ne_bytes([bits; WORD]);
         let (start, end) = (range.start, range.end);
         let mut at = end;
         let mut stopped = false;
         while at > start {
-            let piece = match self.store.lanes {
-                1 => start..at,
-                _ => start.max((at - 1) & !(WORD - 1))..at,
-            };
-            let first = piece.start;
-            let region = self.perms_mut(piece);
-            let skip = region.iter().rposition(|p| p.0 & write == 0).map_or(0, |at| at + 1);
-            for p in &mut region[skip..] {
-                p.0 = (p.0 | PermBit::ReadAfterWrite as u8) & !(PermBit::Read as u8 | PermBit::Shadowed as u8);
+            if at % WORD == 0 && at - start >= WORD {
+                let perms = self.perms_word(at - WORD);
+                if *perms & every(WRITE) == every(WRITE) {
+                    *perms = (*perms | every(FRESH)) & !every(GONE);
+                    at -= WORD;
+                    continue;
+                }
             }
-            at = first + skip;
-            if skip != 0 {
+            let perm = &mut self.perms_mut(at - 1..at)[0];
+            if perm.0 & WRITE == 0 {
                 stopped = true;
                 break;
             }
+            perm.0 = (perm.0 | FRESH) & !GONE;
+            at -= 1;
         }
         self.mark(at..end);
         stopped
@@ -984,7 +1011,7 @@ impl Mmu {
             self.copy_in(range.start..filled, data);
             for piece in self.pieces(filled..range.end) { self.bytes_mut(piece).fill(0); }
             if perm.0 & PermBit::Execute as u8 != 0 { self.code_version = mix(self.code_version, hash_bytes(data)); }
-            self.update_perms(range.clone(), |p| *p = perm);
+            self.fill_perms(range.clone(), perm);
             self.note_perms(&range, perm);
             self.mark(range);
             return Ok(());
@@ -996,7 +1023,7 @@ impl Mmu {
             let take = data.len().saturating_sub(pos).min(len);
             if take > 0 { self.copy_in(range.start..range.start + take, &data[pos..pos + take]); }
             for piece in self.pieces(range.start + take..range.end) { self.bytes_mut(piece).fill(0); }
-            self.update_perms(range.clone(), |p| *p = perm);
+            self.fill_perms(range.clone(), perm);
             self.note_perms(&range, perm);
             self.mark(range);
             pos += len;
@@ -1478,6 +1505,29 @@ mod tests {
         assert!(mmu.read::<u8>(base).is_ok());
         assert!(mmu.read::<u8>(VirtAddr(base.0 + 1)).is_err());
         assert!(mmu.write(base, 1u8).is_err());
+    }
+
+    // Whole words and single bytes must leave the same permissions, whether one
+    // lane or four share the storage
+    #[test]
+    fn four_lanes_change_permissions_like_one() {
+        let mut base = Mmu::new(SIZE, UninitMode::Word);
+        let at = base.alloc(256).unwrap();
+        base.write_from(at, &[7; 256]).unwrap();
+        for (start, len) in [(0, 256), (3, 2), (5, 6), (8, 16), (1, 30), (7, 1), (13, 200)] {
+            let mut lanes = [base.fork(), base.fork_lanes(4).pop().unwrap()];
+            let seen = lanes.each_mut().map(|mmu| {
+                mmu.set_perms(VirtAddr(at.0 + 40), 1, Perm(PermBit::Read as u8)).unwrap();
+                mmu.set_perms(VirtAddr(at.0 + start), len, Perm(PermBit::Read as u8 | PermBit::Write as u8)).unwrap();
+                mmu.set_perms(VirtAddr(at.0 + 99), 1, Perm(PermBit::Read as u8)).unwrap();
+                mmu.forget(at.0 + start, at.0 + start + len);
+                (0..256).map(|i| mmu.perm(at.0 + i).0).collect::<Vec<_>>()
+            });
+            assert_eq!(seen[0], seen[1], "{len} bytes from {start}");
+            let fresh = PermBit::Write as u8 | PermBit::ReadAfterWrite as u8;
+            let first = if (start..start + len).contains(&99) { 100 } else { start };
+            assert!((0..256).all(|i| (seen[0][i] == fresh) == (first..start + len).contains(&i)), "{len} bytes from {start}");
+        }
     }
 
     // Differential reset must undo contents, permissions and allocations,

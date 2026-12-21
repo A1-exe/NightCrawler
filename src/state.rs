@@ -56,7 +56,7 @@ pub const HOST_SLOTS: usize = 128;
 pub const MXCSR: usize = SLOTS;
 pub const MXCSR_DEFAULT: u64 = 0x1F80;
 
-// Edges that a lane counted in its last run
+// Hashed edges that the lanes counted in their last run
 #[repr(C)]
 pub struct Touched {
     pub len: usize,
@@ -72,8 +72,7 @@ pub struct Bank {
 impl Bank {
     pub fn new(lanes: usize) -> Arc<Self> {
         assert!(lanes.is_power_of_two());
-        let lists = if lanes > 1 { lanes + 1 } else { lanes };
-        let len = ((SLOTS + HOST_SLOTS) * 8 + MAP_SIZE) * lanes + size_of::<Touched>() * lists;
+        let len = ((SLOTS + HOST_SLOTS) * 8 + MAP_SIZE) * lanes + size_of::<Touched>();
         Arc::new(Self { pages: Pages::new(len), lanes })
     }
 
@@ -86,14 +85,9 @@ impl Bank {
         unsafe { self.pages.base.add((SLOTS + HOST_SLOTS) * 8 * self.lanes + lane) }
     }
 
-    pub fn touched(&self, lane: usize) -> *mut Touched {
-        unsafe { (self.counts(0).add(MAP_SIZE * self.lanes) as *mut Touched).add(lane) }
-    }
-
-    // Shared list of edge rows visited by any lane of a group
-    pub fn group_touched(&self) -> *mut Touched {
-        debug_assert!(self.lanes > 1);
-        self.touched(self.lanes)
+    // Hashed edges that any lane visited
+    pub fn touched(&self) -> *mut Touched {
+        unsafe { self.counts(0).add(MAP_SIZE * self.lanes) as *mut Touched }
     }
 }
 

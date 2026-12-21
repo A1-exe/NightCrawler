@@ -210,28 +210,43 @@ pub struct Helper {
     pub exact: bool,
 }
 
+// A value as a base value plus a constant
+fn split(ops: &[Op], val: Val) -> (Val, i64) {
+    let op = &ops[val as usize];
+    match op.code {
+        Code::Add if ops[op.b as usize].code == Code::Const => {
+            let shift = 64 - op.w as u32;
+            (op.a, ((ops[op.b as usize].imm << shift) as i64) >> shift)
+        }
+        _ => (val, 0),
+    }
+}
+
+// Number of bytes that a `Forget` covers, if the block determines it
+pub fn forgotten(ops: &[Op], op: &Op) -> Option<i64> {
+    let (new, old) = (split(ops, op.a), split(ops, op.b));
+    let kept = (op.imm & 0xFFFF_FFFF) + (op.imm >> 32);
+    (new.0 == old.0).then(|| old.1 - new.1 - kept as i64)
+}
+
 // A new stack frame mostly starts with stores of the registers that the
 // function saves. Words that the block overwrites before anything could read
 // them need no detour through "uninitialized" first. The search ends at the
 // first operation that reads memory or may leave the block early, and it trusts
 // the stack pointer to be aligned to 8 bytes.
 fn trim_forgets(ops: &mut [Op]) {
-    // A value as a base value plus a constant
-    let split = |ops: &[Op], val: Val| -> (Val, i64) {
-        let op = &ops[val as usize];
-        match op.code {
-            Code::Add if ops[op.b as usize].code == Code::Const => {
-                let shift = 64 - op.w as u32;
-                (op.a, ((ops[op.b as usize].imm << shift) as i64) >> shift)
-            }
-            _ => (val, 0),
-        }
-    };
+    // Takes the place of a superfluous operation
+    const NOTHING: Op = Op { code: Code::Const, w: 64, a: 0, b: 0, c: 0, imm: 0 };
     for i in 0..ops.len() {
         if ops[i].code != Code::Forget { continue; }
         let (new, old) = (split(ops, ops[i].a), split(ops, ops[i].b));
         let size = old.1 - new.1;
-        if new.0 != old.0 || size <= 0 || size % 8 != 0 || size > 128 * 4 { continue; }
+        if new.0 == old.0 && size <= 0 {
+            // The stack pointer moved up
+            ops[i] = NOTHING;
+            continue;
+        }
+        if new.0 != old.0 || size % 8 != 0 || size > 128 * 4 { continue; }
         // One bit for every 4 bytes, which 32-bit guests store at a time
         let mut covered = 0u128;
         for op in &ops[i + 1..] {
@@ -253,6 +268,7 @@ fn trim_forgets(ops: &mut [Op]) {
         let start = covered.trailing_ones().min(units) & !1;
         let end = if start == units { 0 } else { (covered << (128 - units)).leading_ones() & !1 };
         ops[i].imm = start as u64 * 4 | (end as u64 * 4) << 32;
+        if start == units { ops[i] = NOTHING; }
     }
 }
 

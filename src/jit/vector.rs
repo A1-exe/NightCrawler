@@ -713,8 +713,6 @@ impl Workspace {
         self.marks.clear();
         self.consts.clear();
     }
-
-    pub fn code(&self) -> &[u8] { &self.a.code }
 }
 
 pub struct Unit {
@@ -817,7 +815,7 @@ pub fn compile(
     block: &Arc<Block>,
     opts: &Options,
     vt: &VecThunks,
-    origin: usize,
+    (origin, far): (usize, usize),
     first_link: usize,
     table: u64,
 ) -> Option<Unit> {
@@ -889,8 +887,8 @@ pub fn compile(
     }
 
     for i in 0..count { gen.operation(i); }
-    let cold = gen.a.here() - origin;
-    gen.cold_code();
+    let cold = gen.a.code.len();
+    gen.cold_code(far);
 
     if let Some((at, back)) = taint {
         gen.mark_rare("check for undefined bits");
@@ -1326,7 +1324,7 @@ impl Gen<'_> {
             Insn => {
                 self.pc = op.imm;
                 self.done += 1;
-                if profile::sampling() { self.marks.push(((self.a.here() - self.a.origin) as u32, op.imm)); }
+                if profile::sampling() { self.marks.push((self.a.code.len() as u32, op.imm)); }
             }
             Set => {
                 let slot = op.imm as usize;
@@ -2075,28 +2073,33 @@ impl Gen<'_> {
         self.truncate(dst, w);
     }
 
-    // Put a uniform address into RAX, or check runtime agreement and branch to `divergent`
-    fn prepare_addr(&mut self, val: Val) -> Result<(), (Label, Src)> {
+    // Put a uniform address into RAX, or any other into the YMM register that
+    // this returns
+    fn address(&mut self, val: Val) -> Option<u8> {
         if let Some(u) = self.uniform[val as usize] {
             self.emit_uniform_addr(u, RAX);
-            return Ok(());
+            return None;
         }
-        let (addr_y, addr_src) = if self.info.plan[val as usize] == Plan::Fused {
+        if self.info.plan[val as usize] == Plan::Fused {
             let add = self.block.ops[val as usize];
             self.emit_fused_add(add.a, add.b, add.w, Y_TEMP2);
-            (Y_TEMP2, Src::Y(Y_TEMP2))
-        } else {
-            let y = self.use_y(val);
-            (y, Src::Y(y))
-        };
+            return Some(Y_TEMP2);
+        }
+        Some(self.use_y(val))
+    }
+
+    // Put the address of all lanes into RAX, or jump to the label if they
+    // disagree. All registers must have their final contents before this, because
+    // the path behind the label skips the code that follows here.
+    fn agree(&mut self, addr: u8) -> Label {
         let divergent = self.a.label();
-        self.a.vpbroadcastq(Y_TEMP, Rm::R(addr_y));
-        self.a.vop38(true, 0x29, Y_TEMP, Y_TEMP, Rm::R(addr_y));
+        self.a.vpbroadcastq(Y_TEMP, Rm::R(addr));
+        self.a.vop38(true, 0x29, Y_TEMP, Y_TEMP, Rm::R(addr));
         self.a.vmovmskpd(RAX, Y_TEMP);
         self.a.alu_imm(Alu::Cmp, 32, Rm::R(RAX), 15);
         self.a.jump_if(Cond::NotEqual, divergent);
-        self.a.vmov_to(64, Rm::R(RAX), addr_y);
-        Err((divergent, addr_src))
+        self.a.vmov_to(64, Rm::R(RAX), addr);
+        divergent
     }
 
     // Check the address in host register `addr`, which holds the value `val`.
@@ -2114,9 +2117,12 @@ impl Gen<'_> {
         let w = op.w;
         let extend = self.info.extend[self.i];
         let (slow, back) = (self.a.label(), self.a.label());
-        let exit = self.retry();
-        let div = self.prepare_addr(op.a);
+        // The exit describes where values lie, so it comes behind the last
+        // allocation and in front of the first jump
         let dst = self.alloc_y();
+        let addr = self.address(op.a);
+        let exit = self.retry();
+        let divergent = addr.map(|addr| (self.agree(addr), Src::Y(addr)));
         self.bounds_check(RAX, op.a, slow);
         if w == 64 {
             self.a.test_imm(8, Rm::R(RAX), 7);
@@ -2154,7 +2160,7 @@ impl Gen<'_> {
         }
         self.a.bind(back);
         self.cold.push(Cold::LoadUniform { slow, back, dst, w, extend, wide: op.imm, exit });
-        if let Err((at, addr)) = div {
+        if let Some((at, addr)) = divergent {
             self.cold.push(Cold::LoadDivergent { at, back, addr, dst, w, extend, wide: op.imm, exit });
         }
         self.define_y(dst, MaskKind::None);
@@ -2163,9 +2169,10 @@ impl Gen<'_> {
     fn store(&mut self, op: &Op) {
         let w = op.w;
         let (slow, back) = (self.a.label(), self.a.label());
-        let exit = self.retry();
         let val_y = self.use_y(op.b);
-        let div = self.prepare_addr(op.a);
+        let addr = self.address(op.a);
+        let exit = self.retry();
+        let divergent = addr.map(|addr| (self.agree(addr), Src::Y(addr)));
         self.bounds_check(RAX, op.a, slow);
         if w == 64 {
             self.a.test_imm(8, Rm::R(RAX), 7);
@@ -2207,7 +2214,7 @@ impl Gen<'_> {
         // `val_y` holds the numeric value already, so no mask conversion is needed
         let val_src = Src::Y(val_y);
         self.cold.push(Cold::StoreUniform { slow, back, val: val_src, val_mask: MaskKind::None, w, exit });
-        if let Err((at, addr)) = div {
+        if let Some((at, addr)) = divergent {
             self.cold.push(Cold::StoreDivergent { at, back, addr, val: val_src, val_mask: MaskKind::None, w, exit });
         }
     }
@@ -2365,170 +2372,177 @@ impl Gen<'_> {
         self.leave(Reason::Interpret);
     }
 
-    fn cold_code(&mut self) {
+    fn cold_code(&mut self, far: usize) {
+        // Taken branches still run often, and so do first visits of an edge. Only
+        // branches add edges to the list.
         let count = self.cold.len();
         for at in 0..count {
-            let cold = self.cold[at];
-            match cold {
-                Cold::LoadUniform { slow, back, dst, w, extend, wide, exit, .. } => {
-                    self.mark_rare("load");
-                    self.a.bind(slow);
-                    self.a.constant(RDX, wide);
-                    self.a.call_at(self.vt.load[w.trailing_zeros() as usize - 3]);
-                    let failed = self.a.label();
-                    self.a.jump_if(Cond::Below, failed);
-                    if dst != Y_TEMP { self.a.vload(true, dst, Rm::R(Y_TEMP)); }
-                    if extend != 0 { self.sign_extend(dst, w, extend, true); }
-                    self.a.jump(back);
-                    self.a.bind(failed);
-                    self.give_up(exit);
-                }
-                Cold::LoadDivergent { at, back, addr, dst, w, extend, wide, exit, .. } => {
-                    self.mark_rare("divergent load");
-                    self.a.bind(at);
-                    self.fetch_raw(Y_TEMP2, addr);
-                    self.a.constant(RDX, wide);
-                    self.a.call_at(self.vt.load_each[w.trailing_zeros() as usize - 3]);
-                    let failed = self.a.label();
-                    self.a.jump_if(Cond::Below, failed);
-                    if dst != Y_TEMP { self.a.vload(true, dst, Rm::R(Y_TEMP)); }
-                    if extend != 0 { self.sign_extend(dst, w, extend, true); }
-                    self.a.jump(back);
-                    self.a.bind(failed);
-                    self.give_up(exit);
-                }
-                Cold::StoreUniform { slow, back, val, val_mask, w, exit } => {
-                    self.mark_rare("store");
-                    self.a.bind(slow);
-                    self.fetch_num(Y_TEMP, val, val_mask);
-                    self.a.call_at(self.vt.store[w.trailing_zeros() as usize - 3]);
-                    self.a.jump_if(Cond::AboveEqual, back);
-                    self.give_up(exit);
-                }
-                Cold::StoreDivergent { at, back, addr, val, val_mask, w, exit, .. } => {
-                    self.mark_rare("divergent store");
-                    self.a.bind(at);
-                    self.fetch_raw(Y_TEMP2, addr);
-                    self.fetch_num(Y_TEMP, val, val_mask);
-                    self.a.call_at(self.vt.store_each[w.trailing_zeros() as usize - 3]);
-                    self.a.jump_if(Cond::AboveEqual, back);
-                    self.give_up(exit);
-                }
-                Cold::Branch {
-                    at, from, target, not_taken, taken_mode, not_taken_mode, changes, edge,
-                    is_branch, mask_reg, inverted, at_end, sp_check, mode_check, exit, retry,
-                } => {
-                    self.mark_rare("exit of the block");
-                    self.a.bind(at);
-                    let split = self.a.label();
-                    if inverted {
-                        self.a.test(32, Rm::R(RAX), RAX);
-                        self.a.jump_if(Cond::NotEqual, split);
-                    } else {
-                        self.a.alu_imm(Alu::Cmp, 32, Rm::R(RAX), 15);
-                        self.a.jump_if(Cond::NotEqual, split);
-                    }
-                    // All four lanes took the branch
-                    self.settle(exit);
-                    if let (true, Some(m)) = (changes, taken_mode) { self.set_slot_all(MODE, m); }
-                    if let Some(index) = edge { self.count_edge(index); }
-                    self.finish_exit(target, taken_mode, sp_check, mode_check);
-
-                    // Lanes disagreed
-                    self.a.bind(split);
-                    if !at_end {
-                        self.give_up(retry);
-                    } else {
-                        if mask_reg != Y_TEMP2 { self.a.vload(true, Y_TEMP2, Rm::R(mask_reg)); }
-                        self.settle(exit);
-                        let (a_pc, b_pc) = if inverted { (target, not_taken) } else { (not_taken, target) };
-                        let a_rm = self.const_rm(a_pc);
-                        let b_rm = self.const_rm(b_pc);
-                        self.a.vload(true, Y_TEMP, a_rm);
-                        self.a.vpblendvb(Y_TEMP, Y_TEMP, b_rm, Y_TEMP2);
-                        self.a.vstore(true, self.slot(PC), Y_TEMP);
-                        if changes || not_taken_mode != self.mode {
-                            if let (Some(tm), Some(nm)) = (taken_mode, not_taken_mode) {
-                                if tm != nm {
-                                    let (a_m, b_m) = if inverted { (tm, nm) } else { (nm, tm) };
-                                    let a_rm = self.const_rm(a_m);
-                                    let b_rm = self.const_rm(b_m);
-                                    self.a.vload(true, Y_TEMP, a_rm);
-                                    self.a.vpblendvb(Y_TEMP, Y_TEMP, b_rm, Y_TEMP2);
-                                    self.a.vstore(true, self.slot(MODE), Y_TEMP);
-                                }
-                            } else if let Some(tm) = taken_mode {
-                                let t_rm = self.const_rm(tm);
-                                if inverted {
-                                    self.a.vload(true, Y_TEMP, t_rm);
-                                    self.a.vpblendvb(Y_TEMP, Y_TEMP, self.slot(MODE), Y_TEMP2);
-                                } else {
-                                    self.a.vload(true, Y_TEMP, self.slot(MODE));
-                                    self.a.vpblendvb(Y_TEMP, Y_TEMP, t_rm, Y_TEMP2);
-                                }
-                                self.a.vstore(true, self.slot(MODE), Y_TEMP);
-                            }
-                        }
-                        if is_branch {
-                            self.set_slot_lane0(EXIT_ARG, from);
-                            self.a.constant(RDX, 1);
-                        } else {
-                            self.a.constant(RDX, 0);
-                        }
-                        self.leave(Reason::Split);
-                    }
-                }
-                Cold::Trap { at, retry } => {
-                    self.mark_rare("trap");
-                    self.a.bind(at);
-                    self.give_up(retry);
-                }
-                Cold::Helper { at, next_pc, fail_pc, next_mode, done_refund } => {
-                    self.mark_rare("helper");
-                    self.a.bind(at);
-                    if done_refund != 0 { self.a.alu_imm(Alu::Add, 64, Rm::R(R15), done_refund as i32); }
-                    self.set_slot_lane(EXIT_ARG, 0, next_pc);
-                    self.set_slot_lane(EXIT_ARG, 1, fail_pc);
-                    let mode = match next_mode {
-                        Some(m) if self.mode_changed(m) => m,
-                        _ => KEEP_MODE,
-                    };
-                    self.set_slot_lane(EXIT_ARG, 2, mode);
-                    self.a.constant(RDX, 0);
-                    self.leave(Reason::Helpers);
-                }
-                Cold::EdgeFirst { .. } => self.cold.push(cold),
-            }
+            if let Cold::Branch { .. } = self.cold[at] { self.rare_case(self.cold[at]); }
         }
-        self.mark_rare("edge");
-        for at in count..self.cold.len() {
-            let Cold::EdgeFirst { at, back, index } = self.cold[at] else { unreachable!() };
-            self.a.bind(at);
-            self.a.load(64, RAX, self.slot(GROUP_TOUCHED));
-            self.a.load(64, RDX, mem(RAX, 0));
-            let entry = indexed(RAX, RDX, 2, 8);
-            match index {
-                Some(idx) => self.a.store_imm(16, entry, idx as i32),
-                None => self.a.store(16, entry, RCX),
-            }
-            self.a.alu_imm(Alu::Add, 64, Rm::R(RDX), 1);
-            self.a.store(64, mem(RAX, 0), RDX);
-            self.a.jump(back);
+        for at in 0..self.cold.len() {
+            if let Cold::EdgeFirst { .. } = self.cold[at] { self.rare_case(self.cold[at]); }
+        }
+        self.a.split(far);
+        for at in 0..count {
+            if !matches!(self.cold[at], Cold::Branch { .. } | Cold::EdgeFirst { .. }) { self.rare_case(self.cold[at]); }
         }
         self.mark_rare("link");
         for at in 0..self.links.len() {
             let stub = self.a.here();
             self.a.constant(RDX, (self.first_link + at) as u64);
             self.leave(Reason::Link);
-            let field = self.links[at].at;
-            let distance = (stub as i64 - (field + 4) as i64) as i32;
-            let start = field - self.a.origin;
-            self.a.code[start..start + 4].copy_from_slice(&distance.to_le_bytes());
+            self.a.point(self.links[at].at, stub);
+        }
+    }
+
+    fn rare_case(&mut self, cold: Cold) {
+        match cold {
+            Cold::LoadUniform { slow, back, dst, w, extend, wide, exit, .. } => {
+                self.mark_rare("load");
+                self.a.bind(slow);
+                self.a.constant(RDX, wide);
+                self.a.call_at(self.vt.load[w.trailing_zeros() as usize - 3]);
+                let failed = self.a.label();
+                self.a.jump_if(Cond::Below, failed);
+                if dst != Y_TEMP { self.a.vload(true, dst, Rm::R(Y_TEMP)); }
+                if extend != 0 { self.sign_extend(dst, w, extend, true); }
+                self.a.jump(back);
+                self.a.bind(failed);
+                self.give_up(exit);
+            }
+            Cold::LoadDivergent { at, back, addr, dst, w, extend, wide, exit, .. } => {
+                self.mark_rare("divergent load");
+                self.a.bind(at);
+                self.fetch_raw(Y_TEMP2, addr);
+                self.a.constant(RDX, wide);
+                self.a.call_at(self.vt.load_each[w.trailing_zeros() as usize - 3]);
+                let failed = self.a.label();
+                self.a.jump_if(Cond::Below, failed);
+                if dst != Y_TEMP { self.a.vload(true, dst, Rm::R(Y_TEMP)); }
+                if extend != 0 { self.sign_extend(dst, w, extend, true); }
+                self.a.jump(back);
+                self.a.bind(failed);
+                self.give_up(exit);
+            }
+            Cold::StoreUniform { slow, back, val, val_mask, w, exit } => {
+                self.mark_rare("store");
+                self.a.bind(slow);
+                self.fetch_num(Y_TEMP, val, val_mask);
+                self.a.call_at(self.vt.store[w.trailing_zeros() as usize - 3]);
+                self.a.jump_if(Cond::AboveEqual, back);
+                self.give_up(exit);
+            }
+            Cold::StoreDivergent { at, back, addr, val, val_mask, w, exit, .. } => {
+                self.mark_rare("divergent store");
+                self.a.bind(at);
+                self.fetch_raw(Y_TEMP2, addr);
+                self.fetch_num(Y_TEMP, val, val_mask);
+                self.a.call_at(self.vt.store_each[w.trailing_zeros() as usize - 3]);
+                self.a.jump_if(Cond::AboveEqual, back);
+                self.give_up(exit);
+            }
+            Cold::Branch {
+                at, from, target, not_taken, taken_mode, not_taken_mode, changes, edge,
+                is_branch, mask_reg, inverted, at_end, sp_check, mode_check, exit, retry,
+            } => {
+                self.mark_rare("exit of the block");
+                self.a.bind(at);
+                let split = self.a.label();
+                if inverted {
+                    self.a.test(32, Rm::R(RAX), RAX);
+                    self.a.jump_if(Cond::NotEqual, split);
+                } else {
+                    self.a.alu_imm(Alu::Cmp, 32, Rm::R(RAX), 15);
+                    self.a.jump_if(Cond::NotEqual, split);
+                }
+                // All four lanes took the branch
+                self.settle(exit);
+                if let (true, Some(m)) = (changes, taken_mode) { self.set_slot_all(MODE, m); }
+                if let Some(index) = edge { self.count_edge(index); }
+                self.finish_exit(target, taken_mode, sp_check, mode_check);
+
+                // Lanes disagreed
+                self.a.bind(split);
+                if !at_end {
+                    self.give_up(retry);
+                } else {
+                    if mask_reg != Y_TEMP2 { self.a.vload(true, Y_TEMP2, Rm::R(mask_reg)); }
+                    self.settle(exit);
+                    let (a_pc, b_pc) = if inverted { (target, not_taken) } else { (not_taken, target) };
+                    let a_rm = self.const_rm(a_pc);
+                    let b_rm = self.const_rm(b_pc);
+                    self.a.vload(true, Y_TEMP, a_rm);
+                    self.a.vpblendvb(Y_TEMP, Y_TEMP, b_rm, Y_TEMP2);
+                    self.a.vstore(true, self.slot(PC), Y_TEMP);
+                    if changes || not_taken_mode != self.mode {
+                        if let (Some(tm), Some(nm)) = (taken_mode, not_taken_mode) {
+                            if tm != nm {
+                                let (a_m, b_m) = if inverted { (tm, nm) } else { (nm, tm) };
+                                let a_rm = self.const_rm(a_m);
+                                let b_rm = self.const_rm(b_m);
+                                self.a.vload(true, Y_TEMP, a_rm);
+                                self.a.vpblendvb(Y_TEMP, Y_TEMP, b_rm, Y_TEMP2);
+                                self.a.vstore(true, self.slot(MODE), Y_TEMP);
+                            }
+                        } else if let Some(tm) = taken_mode {
+                            let t_rm = self.const_rm(tm);
+                            if inverted {
+                                self.a.vload(true, Y_TEMP, t_rm);
+                                self.a.vpblendvb(Y_TEMP, Y_TEMP, self.slot(MODE), Y_TEMP2);
+                            } else {
+                                self.a.vload(true, Y_TEMP, self.slot(MODE));
+                                self.a.vpblendvb(Y_TEMP, Y_TEMP, t_rm, Y_TEMP2);
+                            }
+                            self.a.vstore(true, self.slot(MODE), Y_TEMP);
+                        }
+                    }
+                    if is_branch {
+                        self.set_slot_lane0(EXIT_ARG, from);
+                        self.a.constant(RDX, 1);
+                    } else {
+                        self.a.constant(RDX, 0);
+                    }
+                    self.leave(Reason::Split);
+                }
+            }
+            Cold::Trap { at, retry } => {
+                self.mark_rare("trap");
+                self.a.bind(at);
+                self.give_up(retry);
+            }
+            Cold::Helper { at, next_pc, fail_pc, next_mode, done_refund } => {
+                self.mark_rare("helper");
+                self.a.bind(at);
+                if done_refund != 0 { self.a.alu_imm(Alu::Add, 64, Rm::R(R15), done_refund as i32); }
+                self.set_slot_lane(EXIT_ARG, 0, next_pc);
+                self.set_slot_lane(EXIT_ARG, 1, fail_pc);
+                let mode = match next_mode {
+                    Some(m) if self.mode_changed(m) => m,
+                    _ => KEEP_MODE,
+                };
+                self.set_slot_lane(EXIT_ARG, 2, mode);
+                self.a.constant(RDX, 0);
+                self.leave(Reason::Helpers);
+            }
+            Cold::EdgeFirst { at, back, index } => {
+                self.mark_rare("edge");
+                self.a.bind(at);
+                self.a.load(64, RAX, self.slot(GROUP_TOUCHED));
+                self.a.load(64, RDX, mem(RAX, 0));
+                let entry = indexed(RAX, RDX, 2, 8);
+                match index {
+                    Some(idx) => self.a.store_imm(16, entry, idx as i32),
+                    None => self.a.store(16, entry, RCX),
+                }
+                self.a.alu_imm(Alu::Add, 64, Rm::R(RDX), 1);
+                self.a.store(64, mem(RAX, 0), RDX);
+                self.a.jump(back);
+            }
         }
     }
 
     fn mark_rare(&mut self, kind: &'static str) {
-        if profile::sampling() { self.marks.push(((self.a.here() - self.a.origin) as u32, profile::rare_kind(kind))); }
+        if profile::sampling() { self.marks.push((self.a.code.len() as u32, profile::rare_kind(kind))); }
     }
 }
 
@@ -2548,7 +2562,7 @@ pub struct VectorEngine {
     pub(crate) opts: Options,
     vt: VecThunks,
     core: Core,
-    blocks: Blocks,
+    blocks: Box<Blocks>,
     work: Workspace,
     #[cfg(test)]
     stress_state: u64,
@@ -2557,9 +2571,8 @@ pub struct VectorEngine {
 impl VectorEngine {
     pub fn new(emu: &Emulator) -> Self {
         let mut opts = Options::new(emu);
-        let mut core = Core::new();
         let (thunks, vt) = write_vector_thunks(&mut opts, 0);
-        core.append(&thunks);
+        let core = Core::new(&thunks);
         if profile::sampling() {
             let mut starts = vec![
                 (vt.enter, "vector thunk: enter"), (vt.exit, "vector thunk: exit"),
@@ -2576,12 +2589,11 @@ impl VectorEngine {
                 profile::code(core.exec(start), end - start, end - start, Vec::new(), name);
             }
         }
-        core.start = core.used;
         Self {
             opts,
             vt,
             core,
-            blocks: Blocks::default(),
+            blocks: Box::default(),
             work: Workspace::new(),
             #[cfg(test)]
             stress_state: 0x9E37_79B9_7F4A_7C15,
@@ -2621,17 +2633,11 @@ impl VectorEngine {
         profile::amount(Amount::Operations, block.ops.len() as u64);
         let table = self.opts.watch_taint.then(|| written_table(&block));
         let table_addr = table.as_ref().map_or(0, |t| t.as_ptr().wrapping_add(1) as u64);
-        if let Some(unit) = compile(&mut self.work, &block, &self.opts, &self.vt, self.core.used, self.core.links.len(), table_addr) {
+        if let Some(unit) = compile(&mut self.work, &block, &self.opts, &self.vt, self.core.next(), self.core.links.len(), table_addr) {
             let _scope = profile::scope(Activity::Install);
-            let len = self.work.code().len();
-            profile::amount(Amount::Bytes, len as u64);
-            let at = self.core.append(self.work.code());
+            let at = self.core.install(&self.work.a, &self.work.links, unit.cold, &mut self.work.marks, "vector code");
             entry.code = self.core.exec(at);
             entry.table = table;
-            if profile::sampling() {
-                profile::code(entry.code, unit.cold, len, std::mem::take(&mut self.work.marks), "vector code");
-            }
-            self.core.links.extend_from_slice(&self.work.links);
         }
         self.core.caches.entry(version).or_insert_with(Cache::new).entries.insert(key, entry.clone());
         Ok(entry)
@@ -2815,14 +2821,11 @@ mod tests {
     // lanes, and return the exit reason.
     fn run_block(block: &Arc<Block>, lanes: &mut [Emulator]) -> Reason {
         let mut opts = Options::new(&lanes[0]);
-        let mut core = Core::new();
         let (thunks, vt) = write_vector_thunks(&mut opts, 0);
-        core.append(&thunks);
-        core.start = core.used;
+        let mut core = Core::new(&thunks);
         let mut work = Workspace::new();
-        let unit = compile(&mut work, block, &opts, &vt, core.used, 0, 0).expect("block must compile");
-        let _ = unit;
-        let at = core.append(work.code());
+        let unit = compile(&mut work, block, &opts, &vt, core.next(), 0, 0).expect("block must compile");
+        let at = core.install(&work.a, &work.links, unit.cold, &mut work.marks, "test");
         let code = core.exec(at);
         for lane in lanes.iter_mut() {
             prepare_slots(lane);
@@ -2857,6 +2860,91 @@ mod tests {
                     "lane {k} slot {slot}: vector {:#x} != interp {:#x} for ops {:?}",
                     lanes[k].regs.get(slot), refs[k].regs.get(slot), block.ops
                 );
+            }
+        }
+    }
+
+    // More values than registers, next to accesses whose addresses differ between
+    // lanes or fail in all of them. Slow paths leave the block's code in the middle
+    // of an operation and must find every value where they expect it.
+    #[test]
+    fn accesses_keep_values_under_register_pressure() {
+        const ADDR: usize = 20;
+        const WRONG: usize = 21;
+        const RESULT: usize = 22;
+        let mut rng = Rng::new_with_seed(0x5EED);
+        let mut draw = |n: usize| (rng.rng() as u64 >> 8) as usize % n;
+        for round in 0..600 {
+            let mut b = Builder::new(64);
+            let mut kept = Vec::new();
+            let count = 16 + draw(24);
+            // Two blocks out of three end with an access that fails
+            let fails = round % 3;
+            for n in 0..count {
+                b.begin(0x1000 + 4 * n as u64);
+                let slot = 1 + draw(18);
+                let w = [8, 16, 32, 64][draw(4)];
+                let val = match draw(5) {
+                    _ if n < 14 => { let x = b.get(1 + n); b.add_c(64, x, 3 + n as u64) }
+                    0 | 1 => { let (x, y) = (b.get(1 + draw(18)), b.get(1 + draw(18))); b.push(Code::Xor, 64, x, y, 0, 0) }
+                    2 => { let x = b.get(ADDR); let at = b.add_c(64, x, 8 * draw(16) as u64); b.load(w, at) }
+                    3 => {
+                        let x = b.get(ADDR);
+                        let at = b.add_c(64, x, 8 * draw(16) as u64);
+                        let val: Val = kept[draw(kept.len())];
+                        b.store(w, at, val);
+                        continue;
+                    }
+                    _ => { let x = kept[draw(kept.len())]; b.add_c(64, x, 7) }
+                };
+                b.set(slot, val);
+                kept.push(val);
+            }
+            // Fill the registers with values that only a slot needs, and only if the
+            // access below fails: later writes replace them
+            let filled = draw(19);
+            for slot in 1..=filled {
+                b.begin(0x1800 + 4 * slot as u64);
+                let x = b.get(ADDR);
+                let val = b.add_c(64, x, slot as u64);
+                b.set(slot, val);
+            }
+            b.begin(0x2000);
+            let wrong = b.get(WRONG);
+            let mut sum = match fails {
+                1 => b.load(64, wrong),
+                2 => { let val = kept[draw(kept.len())]; b.store(64, wrong, val); kept[1] }
+                _ => kept[0],
+            };
+            b.begin(0x2004);
+            for &val in &kept { sum = b.push(Code::Add, 64, sum, val, 0, 0); }
+            for slot in 1..=filled { b.set(slot, sum); }
+            b.set(RESULT, sum);
+            b.stop(Stop::Syscall, 0);
+            let block = Arc::new(b.finish(0x1000, 0));
+
+            let spread = if round % 2 == 0 { 128 } else { 0 };
+            let base = Emulator::new(Arch::Riscv64, 1 << 20, UninitMode::Word);
+            let mut lanes = base.fork_lanes(LANES);
+            let mut refs: Vec<Emulator> = (0..LANES).map(|_| base.fork()).collect();
+            for (k, emu) in lanes.iter_mut().enumerate().chain(refs.iter_mut().enumerate()) {
+                let at = emu.memory.alloc(1024).unwrap();
+                let data: Vec<u8> = (0..1024).map(|i| (i * 7 + k * 31) as u8).collect();
+                emu.memory.write_from(at, &data).unwrap();
+                for slot in 1..ADDR { emu.regs.set(slot, (slot * 0x0101_0101 + k * 0x1_0000_0000) as u64); }
+                emu.regs.set(ADDR, (at.0 + k * spread) as u64);
+                emu.regs.set(WRONG, (at.0 + 4096 + k * spread) as u64);
+            }
+            let reason = run_block(&block, &mut lanes);
+            assert_eq!(reason, if fails == 0 { Reason::Stop } else { Reason::Interpret }, "round {round}");
+            for (k, (lane, single)) in lanes.iter().zip(&mut refs).enumerate() {
+                let end = single.interpret(&block, 100);
+                assert_eq!(end == Err(EmuExit::Syscall), fails == 0, "round {round} lane {k}: {end:?}");
+                for slot in 1..=RESULT {
+                    assert_eq!(lane.regs.get(slot), single.regs.get(slot), "round {round} lane {k} slot {slot}");
+                }
+                assert_eq!(lane.pc(), single.pc(), "round {round} lane {k}");
+                assert_eq!(lane.memory.first_difference(&single.memory), None, "round {round} lane {k}");
             }
         }
     }
@@ -3304,7 +3392,6 @@ mod tests {
                     lane.set_reg(Register::A1, val);
                 }
                 let exits = group.run(|_, _, exit| Some(exit));
-                group.collect_coverage();
 
                 for (i, &(count, val)) in round.iter().enumerate() {
                     single.reset(&base);
@@ -3312,7 +3399,6 @@ mod tests {
                     single.set_reg(Register::A0, count);
                     single.set_reg(Register::A1, val);
                     let expected = single.run();
-                    single.coverage.collect();
 
                     let lane = &group.lanes[i];
                     assert_eq!(exits[i], expected, "{uninit:?} lane {i}");

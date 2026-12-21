@@ -208,7 +208,9 @@ fn main() {
         emu.check_heap = opts.check_heap;
         emu.strace = opts.strace;
         emu.engine = opts.engine.unwrap_or(EngineKind::Jit);
-        emu.load(&opts.command[0], &opts.command, &[], stdin)?;
+        // Resolve library functions at the start, not at their first call. That
+        // call comes after the snapshot, so every case would repeat the work.
+        emu.load(&opts.command[0], &opts.command, &["LD_BIND_NOW=1".to_string()], stdin)?;
         Ok(emu)
     };
     let mut emu = load().unwrap_or_else(|e| {

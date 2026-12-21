@@ -100,11 +100,15 @@ QEMU shows that an ordinary JIT gains about ten times. Vectorization multiplies 
 
 All engines work on the same structure (`src/state.rs`, `src/mmu.rs`), using lane count `L = 1` for standalone runs and `L = 4` for vector groups.
 
-- **Registers (`src/state.rs`):** `Bank` lays out 128 guest slots and 128 host slots of 64 bits each, interleaved across lanes (`slot * L + lane`), followed by interleaved per-edge coverage counters and `Touched` edge lists. With four lanes, one 256-bit load reads a guest register of the whole group.
+- **Registers (`src/state.rs`):** `Bank` lays out 128 guest slots and 128 host slots of 64 bits each, interleaved across lanes (`slot * L + lane`), followed by interleaved per-edge coverage counters and one list (`Touched`) of the hashed edges that any lane visited. With four lanes, one 256-bit load reads a guest register of the whole group.
 - **Memory (`src/mmu.rs`):** 8-byte words alternate across lanes at `(a / 8) * 8 * L + n * 8 + a % 8`. With one lane, this matches a flat byte array. Guests with 32-bit registers reserve a 4 GiB flat window per lane (removing bounds checks); 64-bit guests (and MIPS n32) pair a flat window with up to 256 MiB of far memory in 1 MiB pieces below `1 << 47`.
 - **Permissions (`src/mmu.rs`):** One byte per guest byte in the same interleaved layout, encoding `Execute`, `Write`, `Read`, `ReadAfterWrite`, `Tail`, `Freed`, `Shadowed`, and `Clean`.
 
 `src/jit/scalar.rs` and `src/jit/runtime.rs` parameterize code generation by `opts.lanes` (`1` or `4`). One shared scalar engine can therefore run a lone diverging lane directly inside a four-lane group's interleaved memory and register bank without copying state ([vector.md](vector.md#two-kinds-of-code)).
+
+### Host code
+
+`Core` (`src/jit/mod.rs`) splits its 128 MiB code area into two regions. The near one receives the path through each block, its taken branches and, in the scalar JIT, first stores to a new stack frame. Slow paths of memory accesses, exits to the engine and the constants of vector code go to the far one. Blocks that run one after the other therefore occupy fewer cache lines and pages. Loop graphs stay in one piece in the near region.
 
 ### What an instruction set provides
 
@@ -144,12 +148,13 @@ The IL covers instructions. A Linux program needs more, and each architecture de
 
 ## Invariants
 
-Every engine preserves four properties, and tests check each one:
+Every engine preserves five properties, and tests check each one:
 
 1. **Equal input gives an equal run.** `src/threads.rs` derives clocks, timers, and thread switches (`QUANTUM = 10_000`) from `instret`, and `src/loader.rs` supplies a fixed `AT_RANDOM` buffer. `tests/guest.rs` (`feedback_solves_comparisons`) runs a single-job fuzz session twice with the same `--seed` and asserts identical output.
 2. **A fault leaves the registers as they were before the faulting instruction.** `Builder` (`src/il/mod.rs`) holds back every `Set` until the instruction finishes, and both JITs commit waiting writes only up to a faulting instruction before handing control to the interpreter to retry it. Unit tests in `src/emu.rs` (`guest_resumes_after_an_uninitialized_read`, `faults_carry_the_right_label`), `src/jit/verify.rs` (`thirty_two_bit_end_of_space_accesses_match`, `dominating_permission_checks_match_interpreter`), and `tests/guest.rs` (`faults_leave_hot_loops_intact`, `word_mode_reports_real_bugs`) enforce this behavior.
 3. **Instruction counts and coverage match across engines.** `--engine verify` (`src/jit/verify.rs`) compares exits, registers, undefined bits, and memory between the scalar JIT (including loop graphs) and the interpreter across short stretches. `--engine verify-vector` (`src/fuzz.rs`) repeats every lane of a four-lane group on a single emulator and compares exits, instruction counts, registers, memory, undefined bits, and coverage signatures. `tests/guest.rs` (`programs_run_on_every_architecture`, `loops_match_under_verify`, `far_memory_matches_under_verify`, `vector_fuzzer_matches_single_lane`) runs both verifiers.
 4. **A lane never observes another lane.** Each lane maintains its own dirty-block list and interleaved register and memory slots (`src/mmu.rs`, `src/state.rs`), and vector stores check permissions for all four lanes before modifying memory (`src/jit/vector.rs`). `--engine verify-vector`, `src/jit/group.rs` (`diverging_lanes_match_single_runs`), and `src/jit/vector.rs` (`stress_splits_and_stucks_match_single_runs`, which forces random scheduler splits) verify lane isolation.
+5. **Results do not depend on where blocks begin.** Groups end blocks at points where lanes can meet, and an interrupted block goes on in a new one, so a front end may carry nothing from one instruction to the next that a later block would miss. `src/emu.rs` (`prologues_forget_the_same_bytes_in_any_block`) runs an x86-64 prologue as one block and as single instructions and compares the bytes that lose their contents.
 
 ## Risks
 

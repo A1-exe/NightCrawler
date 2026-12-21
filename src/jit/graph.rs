@@ -236,23 +236,18 @@ impl Engine {
             inputs.push((block.clone(), addr));
         }
 
-        let Some(unit) = scalar::compile_graph(&mut self.work, &inputs, &pinned, &self.opts, self.core.used, self.core.links.len()) else {
+        let Some(unit) = scalar::compile_graph(&mut self.work, &inputs, &pinned, &self.opts, self.core.next().0, self.core.links.len()) else {
             return;
         };
-        let len = self.work.code().len();
-        if self.core.used + len > self.core.pages.len {
+        if self.core.near.used + self.work.a.code.len() > self.core.near.end {
             return;
         }
 
-        let at = self.append_work();
+        let at = self.core.install(&self.work.a, &self.work.links, unit.cold, &mut self.work.marks, "graph code");
         let graph_addr = self.core.exec(at);
         self.tables.extend(member_tables);
         self.graph_blocks.extend(members);
-        self.core.links.extend_from_slice(&self.work.links);
         profile::amount(Amount::Graphs, 1);
-        if profile::sampling() {
-            profile::code(graph_addr, unit.cold, len, std::mem::take(&mut self.work.marks), "graph code");
-        }
 
         let entry = self.core.caches.get_mut(&version).unwrap().entries.get_mut(&head).unwrap();
         entry.graph = graph_addr;

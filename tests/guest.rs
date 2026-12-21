@@ -276,6 +276,23 @@ fn sessions_continue_from_their_output() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+#[test]
+fn a_fault_found_while_shortening_keeps_its_input() {
+    if !tools_present() { return; }
+    let program = compile("short.c", &["-O2"]);
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("short-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("seeds")).unwrap();
+    std::fs::write(root.join("seeds/long"), [b'a'; 64]).unwrap();
+    fuzz(&program, &["--cases", "50", "--corpus", root.join("seeds").to_str().unwrap(), "--output", root.to_str().unwrap()]);
+    let faults: Vec<_> = std::fs::read_dir(root.join("faults")).unwrap().map(|entry| entry.unwrap().path()).collect();
+    assert_eq!(faults.len(), 1, "{faults:?}");
+    let input = std::fs::read(&faults[0]).unwrap();
+    assert!(input.len() < 48, "{} bytes", input.len());
+    let replay = nightcrawler("word", &program, &input);
+    assert_eq!(replay.status.code(), Some(128 + 11), "{}", String::from_utf8_lossy(&replay.stderr));
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 // Randomized comparison of every instruction. Run tests/isa_diff.py directly for
 // more cases or other seeds.
 #[test]

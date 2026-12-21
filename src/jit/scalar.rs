@@ -17,7 +17,7 @@ use std::sync::Arc;
 use crate::coverage::{branch_index, EDGE_FACTOR, EDGE_SHIFT, HASHED, SATURATED};
 use crate::il::fp::{nan_rule, INT_HOST, INT_ROUND, NAN_ARM, NAN_HOST};
 use crate::il::opt::{Analysis, Plan, NEVER};
-use crate::il::{Block, Code, Op, Stop, Val, KEEP_MODE, NO_OPERAND};
+use crate::il::{forgotten, Block, Code, Op, Stop, Val, KEEP_MODE, NO_OPERAND};
 use crate::jit::asm::*;
 use crate::jit::runtime::*;
 use crate::mmu::WINDOW_32;
@@ -77,6 +77,8 @@ enum Cold {
     // The count of an edge went past 255, or (for groups) a hashed edge saw its
     // first visit on this lane
     Edge { at: Label, back: Label, counter: Rm, first: Option<(Label, Option<usize>)> },
+    // RAX and RDX hold the range
+    Forget { at: Label, back: Label },
     FixNan { at: Label, back: Label, rule: u64, operands: [Src; 3], x: u8 },
     // Evaluate an operation once more, in Rust
     Again { at: Label, back: Label, op: u64, operands: [Src; 3], x: u8 },
@@ -124,8 +126,6 @@ impl Workspace {
         self.links.clear();
         self.marks.clear();
     }
-
-    pub fn code(&self) -> &[u8] { &self.a.code }
 }
 
 struct Graph {
@@ -188,6 +188,8 @@ fn emit_block(
     first_link: usize,
     table: u64,
     graph: Option<&Graph>,
+    // Where code that rarely runs goes, unless it stays with the rest
+    far: Option<usize>,
 ) -> Option<(usize, usize)> {
     let count = block.ops.len();
     {
@@ -254,8 +256,8 @@ fn emit_block(
         (at, back)
     });
     for i in 0..count { gen.operation(i); }
-    let cold = gen.a.here() - origin;
-    gen.cold_code(link_start);
+    let cold = gen.a.code.len();
+    gen.cold_code(link_start, far);
     if let Some((at, back)) = taint {
         gen.mark_rare("check for undefined bits");
         let (fresh, clean, slow) = (gen.a.label(), gen.a.label(), gen.a.label());
@@ -337,12 +339,12 @@ pub fn compile(
     work: &mut Workspace,
     block: &Arc<Block>,
     opts: &Options,
-    origin: usize,
+    (origin, far): (usize, usize),
     first_link: usize,
     table: u64,
 ) -> Option<Unit> {
     work.reset(origin);
-    let (body, cold) = emit_block(work, block, opts, first_link, table, None)?;
+    let (body, cold) = emit_block(work, block, opts, first_link, table, None, Some(far))?;
     work.a.resolve();
     Some(Unit { body, cold })
 }
@@ -389,7 +391,7 @@ pub fn compile_graph(
 
     for (idx, (block, table)) in members.iter().enumerate() {
         work.a.bind(graph.members[idx].1);
-        emit_block(work, block, opts, first_link, *table, Some(&graph))?;
+        emit_block(work, block, opts, first_link, *table, Some(&graph), None)?;
     }
     work.a.resolve();
     let cold = work.a.code.len();
@@ -812,7 +814,7 @@ impl Gen<'_> {
             Insn => {
                 self.pc = op.imm;
                 self.done += 1;
-                if profile::sampling() { self.marks.push(((self.a.here() - self.a.origin) as u32, op.imm)); }
+                if profile::sampling() { self.marks.push((self.a.code.len() as u32, op.imm)); }
             }
             Set => {
                 let slot = op.imm as usize;
@@ -1043,7 +1045,25 @@ impl Gen<'_> {
                 // The words that the block overwrites first stay as they are
                 if start != 0 { self.a.lea(64, RAX, mem(RAX, start as i32)); }
                 if end != 0 { self.a.lea(64, RDX, mem(RDX, -(end as i32))); }
-                self.a.call_at(self.opts.thunks.forget);
+                if forgotten(&self.block.ops, op) != Some(8) { return self.a.call_at(self.opts.thunks.forget); }
+                // One word, such as each push of an x86-64 guest leaves behind
+                let (at, back) = (self.a.label(), self.a.label());
+                self.a.alu(Alu::Cmp, 64, RAX, self.slot(LIMIT));
+                self.a.jump_if(Cond::Above, at);
+                if self.opts.lanes > 1 {
+                    self.a.test_imm(8, Rm::R(RAX), 7);
+                    self.a.jump_if(Cond::NotEqual, at);
+                }
+                let perms = indexed(R13, RAX, self.opts.lanes as u8, 0);
+                self.a.load(64, RCX, perms);
+                self.a.alu(Alu::Cmp, 64, RCX, Rm::At(self.opts.thunks.fresh));
+                self.a.jump_if(Cond::Equal, back);
+                self.a.alu(Alu::Cmp, 64, RCX, Rm::At(self.opts.thunks.writable));
+                self.a.jump_if(Cond::NotEqual, at);
+                self.a.load(64, RCX, Rm::At(self.opts.thunks.fresh));
+                self.a.store(64, perms, RCX);
+                self.a.bind(back);
+                self.cold.push(Cold::Forget { at, back });
             }
             Helper => self.helper(op),
             Branch | Leave => {
@@ -1872,15 +1892,55 @@ impl Gen<'_> {
         self.leave(Reason::Interpret);
     }
 
-    fn cold_code(&mut self, link_start: usize) {
+    fn cold_code(&mut self, link_start: usize, far: Option<usize>) {
         let count = self.cold.len();
+        // Taken branches and first stores to a new stack frame still run often
+        for at in 0..count {
+            match self.cold[at] {
+                Cold::Go { at, from, target, mode, changes, edge, exit } => {
+                    self.mark_rare("exit of the block");
+                    self.a.bind(at);
+                    self.settle(exit);
+                    if let (true, Some(mode)) = (changes, mode) { self.set_slot(MODE, mode); }
+                    if let Some(index) = edge { self.count_edge(index); }
+                    match mode {
+                        Some(mode) => self.link(from, target, mode),
+                        None => {
+                            self.set_slot(PC, target);
+                            self.spill_pinned();
+                            self.a.jump_at(self.opts.thunks.dispatch);
+                        }
+                    }
+                }
+                Cold::Store { slow, back, fresh: Some(fresh), addr, val, w, .. } => {
+                    self.mark_rare("first store");
+                    // RDX still holds the permissions of the word. For groups
+                    // `locate` already verified 8-byte alignment.
+                    let scale = self.opts.lanes as u8;
+                    self.a.bind(fresh);
+                    if scale == 1 {
+                        self.a.test_imm(8, Rm::R(addr), 7);
+                        self.a.jump_if(Cond::NotEqual, slow);
+                    }
+                    self.a.alu(Alu::Cmp, 64, RDX, Rm::At(self.opts.thunks.fresh));
+                    self.a.jump_if(Cond::NotEqual, slow);
+                    self.a.load(64, RDX, Rm::At(self.opts.thunks.writable));
+                    self.a.store(64, indexed(R13, addr, scale, 0), RDX);
+                    self.put_store(w, indexed(R12, addr, scale, 0), val);
+                    self.a.jump(back);
+                }
+                _ => {}
+            }
+        }
+        if let Some(far) = far { self.a.split(far); }
         for at in 0..count {
             let cold = self.cold[at];
             self.mark_rare(match &cold {
-                Cold::Load { .. } => "load", Cold::Store { .. } => "store", Cold::Go { .. } => "exit of the block",
+                Cold::Load { .. } => "load", Cold::Store { .. } => "store", Cold::Go { .. } => continue,
                 Cold::Trap { .. } => "trap", Cold::Edge { .. } => "edge", Cold::FixNan { .. } => "NaN",
                 Cold::Again { .. } => "operation in Rust", Cold::FixInt { .. } => "integer conversion",
                 Cold::Divide { .. } => "division", Cold::Helper { .. } => "helper",
+                Cold::Forget { .. } => "new stack frame",
             });
             match cold {
                 Cold::Load { slow, back, addr, into, w, extend, wide, exit } => {
@@ -1897,23 +1957,7 @@ impl Gen<'_> {
                     }
                     self.give_up(exit);
                 }
-                Cold::Store { slow, back, fresh, bail, addr, val, w, exit } => {
-                    if let Some(fresh) = fresh {
-                        // RDX still holds the permissions of the word. For groups
-                        // `locate` already verified 8-byte alignment.
-                        let scale = self.opts.lanes as u8;
-                        self.a.bind(fresh);
-                        if scale == 1 {
-                            self.a.test_imm(8, Rm::R(addr), 7);
-                            self.a.jump_if(Cond::NotEqual, slow);
-                        }
-                        self.a.alu(Alu::Cmp, 64, RDX, Rm::At(self.opts.thunks.fresh));
-                        self.a.jump_if(Cond::NotEqual, slow);
-                        self.a.load(64, RDX, Rm::At(self.opts.thunks.writable));
-                        self.a.store(64, indexed(R13, addr, scale, 0), RDX);
-                        self.put_store(w, indexed(R12, addr, scale, 0), val);
-                        self.a.jump(back);
-                    }
+                Cold::Store { slow, back, bail, addr, val, w, exit, .. } => {
                     self.a.bind(slow);
                     self.a.mov(RAX, addr);
                     self.fetch(RDX, val);
@@ -1922,20 +1966,7 @@ impl Gen<'_> {
                     if let Some(bail) = bail { self.a.bind(bail); }
                     self.give_up(exit);
                 }
-                Cold::Go { at, from, target, mode, changes, edge, exit } => {
-                    self.a.bind(at);
-                    self.settle(exit);
-                    if let (true, Some(mode)) = (changes, mode) { self.set_slot(MODE, mode); }
-                    if let Some(index) = edge { self.count_edge(index); }
-                    match mode {
-                        Some(mode) => self.link(from, target, mode),
-                        None => {
-                            self.set_slot(PC, target);
-                            self.spill_pinned();
-                            self.a.jump_at(self.opts.thunks.dispatch);
-                        }
-                    }
-                }
+                Cold::Go { .. } => {}
                 Cold::Trap { at, stop, operand, exit } => {
                     self.a.bind(at);
                     self.put(self.slot(EXIT_ARG), operand);
@@ -1945,6 +1976,11 @@ impl Gen<'_> {
                     self.leave(Reason::Stop);
                 }
                 Cold::Edge { .. } => self.cold.push(cold),
+                Cold::Forget { at, back } => {
+                    self.a.bind(at);
+                    self.a.call_at(self.opts.thunks.forget);
+                    self.a.jump(back);
+                }
                 Cold::FixNan { at, back, rule, operands, x } => {
                     self.a.bind(at);
                     self.arguments(&operands);
@@ -2037,16 +2073,13 @@ impl Gen<'_> {
             let stub = self.a.here();
             self.a.constant(RDX, (self.first_link + at) as u64);
             self.leave(Reason::Link);
-            let field = self.links[at].at;
-            let distance = (stub as i64 - (field + 4) as i64) as i32;
-            let start = field - self.a.origin;
-            self.a.code[start..start + 4].copy_from_slice(&distance.to_le_bytes());
+            self.a.point(self.links[at].at, stub);
         }
     }
 
     // Name the rare path that starts here, for the samples of the profile
     fn mark_rare(&mut self, kind: &'static str) {
-        if profile::sampling() { self.marks.push(((self.a.here() - self.a.origin) as u32, profile::rare_kind(kind))); }
+        if profile::sampling() { self.marks.push((self.a.code.len() as u32, profile::rare_kind(kind))); }
     }
 
     fn mode_changed(&self, mode: u64) -> bool { self.opts.has_modes && mode != self.block.mode }

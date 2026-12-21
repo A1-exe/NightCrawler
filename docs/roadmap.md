@@ -1,6 +1,6 @@
 # Roadmap
 
-**Status:** All six steps have commits on branch `vectorized`. Steps 3 and 4 miss their speed targets, and the measurements of step 6 speak against all three of its ideas. Next action: take one profile of the whole system and work on whatever costs the most.
+**Status:** All six steps have commits on branch `vectorized`, and so does the work that followed the [profile of the whole system](#profile-of-the-whole-system). Steps 3 and 4 miss their speed targets, and the measurements of step 6 speak against all three of its ideas. No step is open. Next action: decide whether to merge the branch, and whether steps 3 and 4 deserve another attempt at their targets.
 
 NightCrawler runs programs for RISC-V, ARM, x86 and MIPS, each with 32 and 64 bits, on an interpreter and a scalar JIT. The work ahead makes it faster. Six steps lead there, in this order, and each one ends with numbers that a command can check.
 
@@ -137,7 +137,7 @@ The JSON parser reached a median of 34,190 cases per second against 31,250 befor
 
 `--profile places` used to abort about one run in 60 with an error from glibc's allocator. Its signal handler touched a thread-local value with a destructor, whose registration allocates memory, and it passed `sigaction` a structure in the kernel's layout instead of glibc's. After the fix, 2,300 sampled runs finished without a failure.
 
-The first target therefore stays open. Further work on it waits until all steps function and one profile of the whole system shows what costs the most.
+The first target therefore stays open. The later [profile of the whole system](#profile-of-the-whole-system) pointed to other costs, and this loop stays as it was.
 
 ## 4. Vector engine
 
@@ -145,9 +145,9 @@ One engine runs 1 to N lanes: four of 64 bits, or eight of 32 bits for guests of
 
 Done when the JSON parser and Lua run at least 1.5 times as many cases per second as on the scalar JIT. The simulation predicts a factor of 1.7 to 2.1 on translated code with four lanes.
 
-**Outcome.** Groups of four lanes run AVX2 code while they agree and scalar code while they do not. `--engine verify-vector` finds no difference between a lane and a single run on the JSON parser or on Lua for seven guests, in every mode for uninitialized memory. The step misses its speed target: vector groups reach 0.79 times the scalar JIT's cases per second on the JSON parser and 0.77 to 0.78 times on Lua. [vector.md](vector.md#results) holds the figures and their causes, and lists [where the engine departs from the directive](vector.md#differences-from-the-plan).
+**Outcome.** Groups of four lanes run AVX2 code while they agree and scalar code while they do not. `--engine verify-vector` finds no difference between a lane and a single run on the JSON parser or on Lua for seven guests, in every mode for uninitialized memory. The step misses its speed target: vector groups reach 0.79 times the scalar JIT's cases per second on the JSON parser and 0.77 to 0.78 times on Lua. [vector.md](vector.md#results) holds later figures and their causes, and lists [where the engine departs from the directive](vector.md#differences-from-the-plan). Longer sessions have since found [two faults](#errors-that-this-work-exposed) that the checks of this step missed.
 
-The first groups ran scalar code only. Vector code then took over 50% of the parser's instructions and 16% of Lua's. Further work on speed waits for the profile of the whole system, which follows step 6.
+The first groups ran scalar code only. Vector code then took over 50% of the parser's instructions and 16% of Lua's. The [profile of the whole system](#profile-of-the-whole-system) led to further gains.
 
 ## 5. Memory
 
@@ -210,22 +210,79 @@ A translated block could treat a load as a constant if no case ever wrote the lo
 
 The idea removes another 1.5% and 1.0% of the instructions. Even perfect knowledge of the registers would raise the gain to 7.4% and 2.4% only. Against that stands a check on every store for memory that code took as a constant. I did not build it.
 
+## Profile of the whole system
+
+With all steps in place, I profiled one session of the JSON parser per engine (`--profile places`, seed 2, 200,000 cases) and worked on the largest costs, one after the other:
+
+| Cost | Change | Gain in cases per second |
+| --- | --- | --- |
+| The guest's dynamic linker looked up library functions at their first call. That call comes after the snapshot, so each case repeated the work, which took two thirds of the time in translated code | The guest starts with `LD_BIND_NOW=1`, so the linker does this work before the snapshot | JIT +67%, groups +41% |
+| Collecting, comparing and clearing the edge counters took 12% | AVX2 code handles 32 counters at a time, and each group makes one pass for all lanes | +1%, and the share falls to 5% |
+| Groups changed the permissions of heap blocks and stack frames byte by byte | Whole words | Groups +5% |
+| Rare paths make up most of the host code and spread the common path over more cache lines and pages | They moved to a [region of their own](design.md#host-code) | JIT +3% to +6%, groups +1% to +9% |
+| The scheduler of a group copied a table of 1.6 KiB twice per turn | It swaps two pointers | Groups +3% |
+
+The first change helps programs that bind lazily. Ubuntu's compiler already asks for early binding, so its build of the parser gains nothing from it. The linker's own edges had also raised the totals. After 40,000 cases, seed 1 now ends at 1,409 edges instead of 1,576, and seed 2 at 1,377 instead of 1,652, so the edge counts of earlier sections do not compare with later ones.
+
+All changes together give these medians of cases per second. Each comes from five sessions of the build before and the build after, in alternation, or seven for seed 1:
+
+| Session | JIT before | JIT after | Groups before | Groups after |
+| --- | --- | --- | --- | --- |
+| JSON parser, rv64gc library, seed 1 | 40,540 | 73,810 | 32,620 | 57,000 |
+| JSON parser, rv64gc library, seed 2 | 42,450 | 66,320 | 34,120 | 49,530 |
+| JSON parser, Ubuntu's library, seed 2 | 43,750 | 49,650 | 33,670 | 40,440 |
+| Lua, RISC-V | 5,710 | 5,920 | 4,960 | 5,330 |
+| Lua, AArch64 | 6,780 | 7,160 | 5,710 | 6,100 |
+| Lua, 32-bit ARM | 5,200 | 6,020 | 4,540 | 5,430 |
+| Lua, x86-64 | 5,390 | 5,500 | 4,510 | 4,810 |
+
+Afterwards, the time of the profiled sessions divides like this:
+
+| Activity | JIT | Groups |
+| --- | --- | --- |
+| Translated code, scalar | 52.8% | 25.8% |
+| Vector code | | 17.7% |
+| Reset | 11.5% | 11.7% |
+| Heap calls | 5.8% | 7.3% |
+| Engine loop, with the scheduler of a group | 5.5% | 8.9% |
+| System calls | 5.3% | 6.1% |
+| Corpus and coverage | 5.2% | 4.5% |
+| Helpers | 4.0% | 3.4% |
+| Unaccounted | 3.4% | 6.6% |
+| Tracing and solving | 4.8% | 3.9% |
+| Everything else | 1.7% | 4.3% |
+
+Translated code stays the largest cost. An instruction takes 4.2 cycles in these short cases, against about one in a long loop, because each case walks once through a large amount of code that the caches do not hold. I tried pages of 2 MiB against that. For guest memory they gain 2% to 4% in groups and nothing in the scalar JIT, while each worker needs 20 to 35 MiB more. For host code they gain 5%, but the settings of this host grant them to private memory only. Such pages would have to accept writes and execute at the same time, which the code area avoids. Neither change is part of the code.
+
+### Errors that this work exposed
+
+The new sessions reached code that earlier checks had missed, and four older faults came to light:
+
+- **Uninitialized stack bytes on x86-64.** Below the stack pointer lies a red zone of 128 bytes, and a new stack frame must also forget the bytes that earlier pushes moved out of that zone. The front end counted those pushes within one block only, so the result depended on where blocks begin, and groups cut blocks at other places. Each push now forgets its own word. This costs the scalar JIT 5% on Lua for x86-64 and nothing on other guests.
+- **A false crash in groups.** If the lanes disagree about an address, vector code leaves for a slower path. It did so before it moved another value out of a register to make room, and the slower path never made that move. Lua on AArch64 then read through a wrong pointer: 52 of 10,000 cases crashed that end normally in a single run.
+- **Wrong registers after a fault in groups.** Vector code noted where each register's value lies before the last values had moved. A failing access could then restore a wrong value.
+- **The wrong input in a crash report.** The fuzzer shortens each new corpus entry by cutting parts out. If such a shorter input crashed, the fuzzer saved the input as it was before the cut, and that one does not crash. This fault dates from the first version of the fuzzer.
+
+My sessions of `--engine verify-vector` had 3,000 to 5,000 cases for Lua, too few to reach the second fault. They now run 20,000 cases for each of seven guests and five seeds, and a second check compares the corpus, the edges and the faults of whole sessions between both engines. New tests reproduce all four faults.
+
 ## Measurements
 
 All numbers come from one thread of a Ryzen 7 5800X, which supports AVX2 but not AVX-512.
 
-| Measurement | `f038d0e` | Step 1 | Step 2 | rv64gc baseline | Baseline again | Step 3 | Target |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| JSON parser, cases per second | 19,000 | 18,960 | 43,270 | 46,700 | 31,250 | 34,190 | 37,500 |
-| JSON parser, share of translated code | 44% | 43% | 45% | 56% | | 61% | 75% |
-| `bench/bench.c`, instructions per second | 1.8 billion | 1.8 billion | 1.8 billion | 1.8 billion | 1.6 billion | 1.8 billion | 3.5 billion |
-| Lua script, seconds | 0.12 | 0.16 | 0.16 | 0.155 | 0.115 | 0.103 | |
-| Lua script, share of translation | | 59% | 58% | 60% | 65% | 55% | |
-| Translated code per guest instruction | 51 bytes | 50 bytes | 59 bytes | 64 bytes | | 65 bytes | |
+| Measurement | `f038d0e` | Step 1 | Step 2 | rv64gc baseline | Baseline again | Step 3 | After the profile | Target |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| JSON parser, cases per second | 19,000 | 18,960 | 43,270 | 46,700 | 31,250 | 34,190 | 73,810 | 37,500 |
+| JSON parser, share of translated code | 44% | 43% | 45% | 56% | | 61% | 47% | 75% |
+| `bench/bench.c`, instructions per second | 1.8 billion | 1.8 billion | 1.8 billion | 1.8 billion | 1.6 billion | 1.8 billion | 2.0 billion | 3.5 billion |
+| Lua script, seconds | 0.12 | 0.16 | 0.16 | 0.155 | 0.115 | 0.103 | 0.08 | |
+| Lua script, share of translation | | 59% | 58% | 60% | 65% | 55% | 60% | |
+| Translated code per guest instruction | 51 bytes | 50 bytes | 59 bytes | 64 bytes | | 65 bytes | 66 bytes | |
 
 The rv64gc baseline uses the build that ends step 2, with programs and libraries from `tests/rv64gc_sysroot.sh`. The steps from here on compare against it.
 
-"Baseline again" repeats that build on the day of step 3, in alternation with the new one. Other programs ran at the same time, and the same build handled a third fewer cases than before. The baseline's Lua and `bench/bench.c` runs also carried about 10 milliseconds for reading a C library full of debug information, which `tests/rv64gc_sysroot.sh` now strips. The last two columns give the best of several runs for Lua, as user time, and for `bench/bench.c`.
+"Baseline again" repeats that build on the day of step 3, in alternation with the new one. Other programs ran at the same time, and the same build handled a third fewer cases than before. The baseline's Lua and `bench/bench.c` runs also carried about 10 milliseconds for reading a C library full of debug information, which `tests/rv64gc_sysroot.sh` now strips. The columns from there on give the best of several runs for Lua, as user time, and for `bench/bench.c`.
+
+"After the profile" shows the build that ends the [profile of the whole system](#profile-of-the-whole-system), on a quiet machine. The build before it ran `bench/bench.c` at 2.1 billion instructions per second and the Lua script in 0.08 seconds on the same day, so the work after step 6 did not cause the gain over step 3 in those two rows. The share of translated code fell because the guest no longer resolves library functions in each case.
 
 The Lua script is `t.lua` from the test programs, run with `--uninit off` on Lua 5.4.7 for RISC-V. A build of `f038d0e` takes 0.16 seconds for it as well, so the 0.12 seconds of the plan came from another setup.
 

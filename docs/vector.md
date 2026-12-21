@@ -135,27 +135,32 @@ The appendix of [roadmap.md](roadmap.md) holds the original directive. The engin
 
 ## Results
 
-The engine works and matches single runs, but it does not make fuzzing faster yet. The table gives the median cases per second of five sessions for the JSON parser and three for Lua, in alternation, on an otherwise idle machine:
+The engine works and matches single runs, but it does not make fuzzing faster yet. The table gives the median cases per second of five sessions for each engine, in alternation, all with seed 2:
 
 | Program | Scalar JIT | Vector groups | Ratio |
 | --- | --- | --- | --- |
-| JSON parser, rv64gc library | 40,310 | 32,000 | 0.79 |
-| JSON parser, Ubuntu's library | 49,590 | 26,930 | 0.54 |
-| Lua, RISC-V | 5,120 | 3,980 | 0.78 |
-| Lua, AArch64 | 6,010 | 4,620 | 0.77 |
-| Lua, 32-bit ARM | 4,990 | 3,860 | 0.77 |
+| JSON parser, rv64gc library | 66,320 | 49,530 | 0.75 |
+| JSON parser, Ubuntu's library | 49,650 | 40,440 | 0.81 |
+| Lua, RISC-V | 5,920 | 5,330 | 0.90 |
+| Lua, AArch64 | 7,160 | 6,100 | 0.85 |
+| Lua, 32-bit ARM | 6,020 | 5,430 | 0.90 |
+| Lua, x86-64 | 5,500 | 4,810 | 0.88 |
 
-Both engines build the same corpus and find the same edges and faults. The profiles of the JSON parser with the rv64gc library and of Lua on RISC-V show three causes:
+These figures come from the final code of the [roadmap](roadmap.md). When the engine first worked, the ratios lay between 0.54 and 0.79. The [profile of the whole system](roadmap.md#profile-of-the-whole-system) led to changes that sped up both engines.
 
-- **Vector code runs too rarely.** It executes half of the parser's instructions, but only 16% of Lua's. The rest runs one lane at a time.
-- **Vector code costs too much.** An instruction takes 3.96 cycles per lane in the parser, against 5.47 in the scalar JIT's own session, so a vector step costs 16 cycles where the test loop needs about one. In Lua, an instruction costs as much as in scalar code.
-- **Scalar code gets slower inside a group.** An instruction costs 6.55 cycles instead of 5.47 in the parser and 10.61 instead of 8.66 in Lua. Those blocks end at every meeting point and compare their keys there.
+Both engines build the same corpus and find the same edges and faults. One difference remains: a group counts all four cases before it adds the first of them to the corpus. If a session ends at a case limit, the cases left may no longer suffice for its last corpus entry.
+
+The profiles of the JSON parser with the rv64gc library and of Lua on RISC-V show three causes for the ratios:
+
+- **Vector code runs too rarely.** It executes half of the parser's instructions and 28% of Lua's, while the simulation above expects 77% and 78%. The rest runs one lane at a time.
+- **Vector code costs too much.** An instruction takes 3.7 cycles per lane in the parser and 5.2 in Lua, against 4.2 and 7.3 in the scalar JIT's own sessions. A vector step in the parser therefore costs about 15 cycles, where the test loop needs about one.
+- **Scalar code gets slower inside a group.** An instruction costs 5.3 cycles instead of 4.2 in the parser and 8.0 instead of 7.3 in Lua. Those blocks end at every meeting point and compare their keys there.
 
 The scalar JIT therefore stays the default for `fuzz`.
 
 ## Testing
 
-1. **`--engine verify-vector`** runs each group of fuzz cases again, lane by lane, in the interpreter. It compares exits, registers, memory, undefined bits, instruction counts and coverage.
-2. **A stress mode** in the unit tests returns to the scheduler at random points, so the rare paths run often.
-3. **Unit tests** run every operation with different operands in each lane, and loads and stores at all offsets with all permissions, against the interpreter.
-4. **Sessions with one seed** must reach the same corpus and the same edges as the scalar JIT.
+1. **`--engine verify-vector`** runs each group of fuzz cases again, lane by lane, in the interpreter. It compares exits, registers, memory, undefined bits, instruction counts and coverage. Short sessions miss rare paths: a [false crash](roadmap.md#errors-that-this-work-exposed) stayed hidden in sessions of 5,000 Lua cases, so a full check runs 20,000 cases for each guest and several seeds.
+2. **Whole sessions** with one seed must reach the same corpus, edges and faults as the scalar JIT.
+3. **A stress mode** in the unit tests returns to the scheduler at random points, so the rare paths run often.
+4. **Unit tests** run every operation with different operands in each lane, and loads and stores at all offsets with all permissions, against the interpreter. One of them fills all registers first, so that each access must move values to memory (`accesses_keep_values_under_register_pressure`).

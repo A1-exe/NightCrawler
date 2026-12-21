@@ -627,7 +627,7 @@ pub fn prepare_slots(emu: &mut Emulator) {
     }
     if bank.lanes > 1 {
         emu.regs.set(ROW_COUNTS, bank.counts(0) as u64);
-        emu.regs.set(GROUP_TOUCHED, bank.group_touched() as u64);
+        emu.regs.set(GROUP_TOUCHED, bank.touched() as u64);
     }
     const { assert!(MAP_SIZE <= 1 << 16) };
 }

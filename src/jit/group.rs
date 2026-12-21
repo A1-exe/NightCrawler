@@ -21,7 +21,7 @@ pub struct Group {
     pub lanes: Vec<Emulator>,
     engine: Option<Box<Engine>>,
     vector: Box<VectorEngine>,
-    blocks: Blocks,
+    blocks: Box<Blocks>,
     joins: Option<HashSet<u64>>,
 }
 
@@ -34,7 +34,7 @@ impl Group {
         }
         let engine = Some(Box::new(Engine::new(&lanes[0])));
         let vector = Box::new(VectorEngine::new(&lanes[0]));
-        Self { lanes, engine, vector, blocks: Blocks::default(), joins: Some(HashSet::new()) }
+        Self { lanes, engine, vector, blocks: Box::default(), joins: Some(HashSet::new()) }
     }
 
     #[cfg(test)]
@@ -42,16 +42,15 @@ impl Group {
         self.vector.opts.stress = stress;
     }
 
-    pub fn collect_coverage(&mut self) {
-        let [a, b, c, d] = &mut self.lanes[..] else { unreachable!() };
-        Coverage::collect_group(&mut [&mut a.coverage, &mut b.coverage, &mut c.coverage, &mut d.coverage]);
+    pub fn coverage(&self) -> [&Coverage; LANES] {
+        std::array::from_fn(|lane| &self.lanes[lane].coverage)
     }
 
     pub fn reset(&mut self, base: &Emulator) {
         for lane in &mut self.lanes { lane.reset(base); }
         let _scope = profile::scope(Activity::Reset);
         let [a, b, c, d] = &mut self.lanes[..] else { unreachable!() };
-        Coverage::clear_group(&mut [&mut a.coverage, &mut b.coverage, &mut c.coverage, &mut d.coverage]);
+        Coverage::clear(&mut [&mut a.coverage, &mut b.coverage, &mut c.coverage, &mut d.coverage]);
     }
 
     // Run all lanes until each one is finished. `settle` handles an exit of a
@@ -258,7 +257,6 @@ mod tests {
                 lane.set_reg(Register::A1, val);
             }
             let exits = group.run(|_, _, exit| Some(exit));
-            group.collect_coverage();
 
             for (i, &(count, val)) in round.iter().enumerate() {
                 single.reset(&base);
@@ -266,7 +264,6 @@ mod tests {
                 single.set_reg(Register::A0, count);
                 single.set_reg(Register::A1, val);
                 let expected_exit = single.run();
-                single.coverage.collect();
 
                 let lane = &group.lanes[i];
                 assert_eq!(exits[i], expected_exit, "lane {i}");

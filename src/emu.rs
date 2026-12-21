@@ -199,7 +199,7 @@ pub struct Emulator {
 
     pub engine: EngineKind,
     pub jit: Option<Box<Engine>>,
-    pub blocks: Blocks,
+    pub blocks: Box<Blocks>,
     // Addresses where lanes of a group may meet, so blocks end before them
     pub joins: Option<HashSet<u64>>,
     pub scratch: Scratch,
@@ -257,7 +257,7 @@ impl Emulator {
             brk_region: 0..0,
             engine: EngineKind::Interpreter,
             jit: None,
-            blocks: Blocks::default(),
+            blocks: Box::default(),
             joins: None,
             scratch: Scratch::default(),
         }
@@ -306,7 +306,7 @@ impl Emulator {
                 brk_region: self.brk_region.clone(),
                 engine: self.engine,
                 jit: None,
-                blocks: Blocks::default(),
+                blocks: Box::default(),
                 joins: (count > 1).then(HashSet::new),
                 scratch: Scratch::default(),
             }
@@ -323,7 +323,7 @@ impl Emulator {
         self.fflags = other.fflags;
         if self.arch.is_riscv() { self.vector.clone_from(&other.vector); }
         if self.arch.is_x86() { self.x87.clone_from(&other.x87); }
-        if self.regs.bank().lanes == 1 { self.coverage.clear(); }
+        if self.regs.bank().lanes == 1 { Coverage::clear(&mut [&mut self.coverage]); }
         self.jump_source = other.jump_source;
         self.instret = other.instret;
         self.process.reset(&other.process);
@@ -534,6 +534,42 @@ mod tests {
 
         let (exit, src) = copy_struct(UninitMode::Strict);
         assert_eq!(exit, EmuExit::UninitFault(VirtAddr(src.0 + 1)));
+    }
+
+    // Pushes and a new frame move bytes out of the red zone. The same ones must
+    // lose their contents whether one block holds the prologue or several.
+    #[test]
+    fn prologues_forget_the_same_bytes_in_any_block() {
+        let code = [
+            0x41, 0x55, // push r13
+            0x41, 0x54, // push r12
+            0x55, // push rbp
+            0x53, // push rbx
+            0x48, 0x83, 0xEC, 0x18, // sub rsp, 24
+            0x0F, 0x05, // syscall
+        ];
+        const FRAME: usize = 4 * 8 + 24;
+        let runs = [u64::MAX, 1].map(|step| {
+            let mut emu = Emulator::new(Arch::X86_64, 1024 * 1024, UninitMode::Word);
+            let base = emu.memory.reserve(code.len(), 16).unwrap();
+            let rx = Perm(PermBit::Read as u8 | PermBit::Execute as u8);
+            emu.memory.map(base, code.len(), &code, rx).unwrap();
+            let stack = emu.memory.alloc(1024).unwrap();
+            emu.memory.write_from(stack, &[7; 1024]).unwrap();
+            emu.set_pc(base.0 as u64);
+            emu.regs.set(crate::lift::x86::RSP, stack.0 as u64 + 512);
+            loop {
+                emu.instret_limit = emu.instret.saturating_add(step);
+                match emu.run() {
+                    EmuExit::Timeout => continue,
+                    exit => break assert_eq!(exit, EmuExit::Syscall),
+                }
+            }
+            (0..1024).filter(|at| emu.memory.read::<u8>(VirtAddr(stack.0 + at)).is_err()).collect::<Vec<_>>()
+        });
+        let zone = 512 - 128;
+        let expected: Vec<usize> = (zone - FRAME..zone).collect();
+        assert_eq!(runs, [expected.clone(), expected]);
     }
 
     // Callers may report an uninitialized read and let the guest continue

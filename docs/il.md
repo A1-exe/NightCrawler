@@ -52,7 +52,7 @@ Results that are no number differ as well. Each floating-point operation names a
 | --- | --- |
 | `Load` | Reads memory. Faults unless every byte allows reading |
 | `Store` | Writes memory. Faults unless every byte allows writing |
-| `Forget` | The stack pointer moved down, so the bytes below it lose their contents. `imm` leaves out the words at either end that the block overwrites before anything reads them |
+| `Forget` | The stack pointer moved down, so the bytes below it lose their contents. `imm` leaves out the words at either end that the block overwrites before anything reads them. On x86-64, the 128 bytes of the red zone keep their contents, and each push forgets the word that leaves the zone |
 | `Helper` | Runs a Rust function on the registers and memory |
 | `Trap` | Stops with a fault if its operand is not zero |
 | `Require` | Reports a decision that depends on undefined bits |

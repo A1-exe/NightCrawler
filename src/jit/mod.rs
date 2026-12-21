@@ -21,6 +21,7 @@ use crate::emu::{EmuExit, Emulator};
 use crate::hash::FastMap;
 use crate::host::CodePages;
 use crate::il::{Block, Code, Stop};
+use crate::jit::asm::Asm;
 use crate::jit::runtime::*;
 use crate::profile::{self, Activity, Amount};
 use crate::state::MODE;
@@ -60,15 +61,43 @@ impl Cache {
     }
 }
 
+// One half of the code area
+pub(crate) struct Region {
+    pub start: usize,
+    pub used: usize,
+    pub end: usize,
+    // End of the bytes already faulted into both mappings
+    ready: usize,
+}
+
+impl Region {
+    fn new(start: usize, end: usize) -> Self { Self { start, used: start, end, ready: start } }
+
+    fn append(&mut self, pages: &CodePages, code: &[u8]) -> usize {
+        let at = self.used;
+        let end = at + code.len();
+        assert!(end <= self.end);
+        if end > self.ready {
+            let next = end.next_multiple_of(POPULATE_CHUNK).min(self.end);
+            pages.populate(self.ready, next - self.ready);
+            self.ready = next;
+        }
+        // SAFETY: the assertion keeps the copy inside the mapping
+        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), pages.write.add(at), code.len()); }
+        self.used = end.next_multiple_of(16);
+        at
+    }
+}
+
 // Code area, translation caches, links and overflow generation shared by the
 // scalar and vector engines
 pub(crate) struct Core {
     pub pages: CodePages,
-    pub used: usize,
-    // Bytes of `pages` already faulted into both mappings
-    pub ready: usize,
-    // End of the thunks, where the blocks start
-    pub start: usize,
+    // Most of the host code for a block runs rarely: slow paths of memory
+    // accesses, exits to the engine. It lies in a region of its own, so that the
+    // rest shares fewer cache lines and pages with it.
+    pub near: Region,
+    pub far: Region,
     pub caches: FastMap<(u64, u64), Cache>,
     pub links: Vec<Link>,
     // Number of times that the code area overflowed
@@ -76,30 +105,33 @@ pub(crate) struct Core {
 }
 
 impl Core {
-    pub fn new() -> Self {
-        Self {
-            pages: CodePages::new(CODE_SIZE),
-            used: 0,
-            ready: 0,
-            start: 0,
-            caches: FastMap::default(),
-            links: Vec::new(),
-            generation: 0,
-        }
+    // Start with the thunks, which stay when the area overflows
+    pub fn new(thunks: &[u8]) -> Self {
+        let pages = CodePages::new(CODE_SIZE);
+        let (mut near, far) = (Region::new(0, CODE_SIZE / 2), Region::new(CODE_SIZE / 2, CODE_SIZE));
+        near.append(&pages, thunks);
+        near.start = near.used;
+        Self { pages, near, far, caches: FastMap::default(), links: Vec::new(), generation: 0 }
     }
 
-    pub fn append(&mut self, code: &[u8]) -> usize {
-        let at = self.used;
-        let end = at + code.len();
-        assert!(end <= self.pages.len);
-        if end > self.ready {
-            let next = end.next_multiple_of(POPULATE_CHUNK).min(self.pages.len);
-            self.pages.populate(self.ready, next - self.ready);
-            self.ready = next;
+    // Where the two parts of the next translation go
+    pub fn next(&self) -> (usize, usize) { (self.near.used, self.far.used) }
+
+    // Copy a translation into the area and return the offset of its first part.
+    // `rare` and `marks` describe the code to the profile.
+    pub fn install(&mut self, a: &Asm, links: &[Link], rare: usize, marks: &mut Vec<(u32, u64)>, name: &'static str) -> usize {
+        profile::amount(Amount::Bytes, a.code.len() as u64);
+        let (near, far) = a.parts();
+        let (at, beyond) = (self.near.append(&self.pages, near), self.far.append(&self.pages, far));
+        self.links.extend_from_slice(links);
+        if profile::sampling() {
+            let cut = near.len();
+            let split = marks.partition_point(|&(at, _)| (at as usize) < cut);
+            let rest = marks[split..].iter().map(|&(at, mark)| (at - cut as u32, mark)).collect();
+            marks.truncate(split);
+            profile::code(self.exec(at), rare.min(cut), cut, std::mem::take(marks), name);
+            if !far.is_empty() { profile::code(self.exec(beyond), 0, far.len(), rest, name); }
         }
-        // SAFETY: the assertion keeps the copy inside the mapping
-        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), self.pages.write.add(at), code.len()); }
-        self.used = end.next_multiple_of(16);
         at
     }
 
@@ -110,11 +142,11 @@ impl Core {
     }
 
     pub fn needs_reset(&self) -> bool {
-        self.used + RESERVE > self.pages.len
+        [&self.near, &self.far].iter().any(|region| region.used + RESERVE > region.end)
     }
 
     pub fn reset(&mut self) {
-        self.used = self.start;
+        for region in [&mut self.near, &mut self.far] { region.used = region.start; }
         self.caches.clear();
         self.links.clear();
         self.generation += 1;
@@ -154,9 +186,8 @@ impl Engine {
         if emu.regs.bank().lanes == 1 {
             opts.hot = hot.as_ptr() as u64;
         }
-        let mut core = Core::new();
         let thunks = write_thunks(&mut opts, 0);
-        core.append(&thunks);
+        let core = Core::new(&thunks);
         if profile::sampling() {
             let t = &opts.thunks;
             let mut starts = vec![
@@ -171,7 +202,6 @@ impl Engine {
                 profile::code(core.exec(start), end - start, end - start, Vec::new(), name);
             }
         }
-        core.start = core.used;
         Self {
             opts,
             core,
@@ -183,10 +213,6 @@ impl Engine {
             single: false,
             last: None,
         }
-    }
-
-    fn append_work(&mut self) -> usize {
-        self.core.append(self.work.code())
     }
 
     fn version(&self, emu: &Emulator) -> (u64, u64) {
@@ -212,18 +238,12 @@ impl Engine {
         profile::amount(Amount::Operations, block.ops.len() as u64);
         let table = self.opts.watch_taint.then(|| written_table(&block));
         let table_addr = table.as_ref().map_or(0, |t| t.as_ptr().wrapping_add(1) as u64);
-        if let Some(unit) = scalar::compile(&mut self.work, &block, &self.opts, self.core.used, self.core.links.len(), table_addr) {
+        if let Some(unit) = scalar::compile(&mut self.work, &block, &self.opts, self.core.next(), self.core.links.len(), table_addr) {
             let _scope = profile::scope(Activity::Install);
-            let len = self.work.code().len();
-            profile::amount(Amount::Bytes, len as u64);
-            let at = self.append_work();
+            let at = self.core.install(&self.work.a, &self.work.links, unit.cold, &mut self.work.marks, "translated code");
             entry.code = self.core.exec(at);
             entry.body = unit.body as u64;
             entry.table = table;
-            if profile::sampling() {
-                profile::code(entry.code, unit.cold, len, std::mem::take(&mut self.work.marks), "translated code");
-            }
-            self.core.links.extend_from_slice(&self.work.links);
         }
         if !self.core.caches.contains_key(&version) {
             self.hot.fill(HOT_START);
