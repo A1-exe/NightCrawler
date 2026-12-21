@@ -1,6 +1,6 @@
 # Roadmap
 
-**Status:** Steps 1 to 5 have commits on branch `vectorized`. Next action: record the measurements of step 6, then take one profile of the whole system and work on whatever costs the most.
+**Status:** All six steps have commits on branch `vectorized`. Steps 3 and 4 miss their speed targets, and the measurements of step 6 speak against all three of its ideas. Next action: take one profile of the whole system and work on whatever costs the most.
 
 NightCrawler runs programs for RISC-V, ARM, x86 and MIPS, each with 32 and 64 bits, on an interpreter and a scalar JIT. The work ahead makes it faster. Six steps lead there, in this order, and each one ends with numbers that a command can check.
 
@@ -177,10 +177,38 @@ The first version of the window made 32-bit guests up to 40% slower. Its permiss
 
 ## 6. Later
 
-Each of these waits for a measurement:
+The directive names three ideas and asks for a measurement before each one: coverage from comparisons, coverage from registers that differ between lanes, and snapshot memory as a constant. I built a trial version of each on the interpreter, in a branch that never joins this one, and measured what it would gain.
 
-- Coverage from comparisons that match byte by byte, and from registers that differ between lanes.
-- Snapshot memory as a constant until somebody writes it. Recorded runs must first show the gain.
+**Outcome.** None of the three pays on the two real programs, so the fuzzer keeps edge coverage and ordinary loads.
+
+### Coverage from comparisons and registers
+
+The trial for comparisons gives a new corpus entry to each input that matches more bytes of a comparison of 16 bits or more than any input before. The trial for registers imitates a group: it compares each case with its neighbour among four mutations of one entry, at the first four visits of each conditional branch, and counts each register that differs. Every cell below holds the mean number of edges over the seeds 1 to 5, with the lowest and the highest value in brackets. The JSON parser ran 40,000 cases per seed, and Lua 20,000:
+
+| Program | Edges alone | With comparisons | With registers |
+| --- | --- | --- | --- |
+| JSON parser | 1,590 (1,499 to 1,652) | 1,471 (1,407 to 1,528) | 1,508 (1,400 to 1,612) |
+| Lua | 3,600 (3,479 to 3,692) | 3,511 (3,383 to 3,573) | 3,462 (3,407 to 3,556) |
+
+Both signals add corpus entries that reach no new code, and the fuzzer then spends its cases on them. A trial that compares registers at the first visit only did no better, with 1,503 and 3,416 edges.
+
+Comparisons do help one kind of program. A test program for this measurement transforms each field of its input before it compares it: it swaps the bytes, adds a constant, or applies an exclusive or. The solver that copies compared values into the input cannot pass such a check. In sessions of 1,000,000 cases with three seeds, plain edge coverage and register coverage stopped at 178 edges. Comparison coverage passed the first check with every seed, after 283,000 to 873,000 cases, and reached 180, 192 and 192 edges. No session reached the crash behind the sixth check. An option that switches this signal on would serve such targets, and the trial shows that it must stay off by default.
+
+The same sessions question an existing part. Without the solver, Lua reaches 3,887 edges instead of 3,600, and the JSON parser 1,624 instead of 1,590. The solver earns its place on magic values, where it finds a crash that mutation alone misses, but it takes too many cases from programs without them.
+
+### Snapshot memory as a constant
+
+A translated block could treat a load as a constant if no case ever wrote the loaded word. I recorded 5,000 cases of each program and counted:
+
+| Measurement | JSON parser | Lua |
+| --- | --- | --- |
+| Loads from words that no case wrote | 36.6% | 15.3% |
+| Such loads as a share of all instructions | 8.6% | 3.9% |
+| Instructions that constant folding removes without the idea | 11.7% | 11.6% |
+| Instructions that it removes with the idea | 13.2% | 12.6% |
+| The same two figures if each block knew all registers at its entry | 17.2% and 24.5% | 15.1% and 17.5% |
+
+The idea removes another 1.5% and 1.0% of the instructions. Even perfect knowledge of the registers would raise the gain to 7.4% and 2.4% only. Against that stands a check on every store for memory that code took as a constant. I did not build it.
 
 ## Measurements
 

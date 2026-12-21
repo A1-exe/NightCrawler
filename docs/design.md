@@ -1,43 +1,39 @@
 # Design: one emulator for many instruction sets
 
-NightCrawler will translate every guest instruction set into one intermediate language (IL). An interpreter, a scalar JIT and a vector JIT then execute that language. This document records the decisions behind the plan and the evidence for each one. Three companions cover the details:
+NightCrawler translates the machine code of every guest into one intermediate language (IL). Guests may use RISC-V, AArch64, 32-bit ARM, x86-64, i386 or MIPS. An interpreter, a scalar JIT and a vector engine execute the language on x86-64 Linux hosts. This document records the decisions, the evidence for each one, and the structure that came out of them. Three companions cover the details:
 
-- [il.md](il.md) specifies the language.
+- [il.md](il.md) specifies the intermediate language and the graph tier.
 - [vector.md](vector.md) describes vectorized emulation.
-- [roadmap.md](roadmap.md) orders the work and defines when each step counts as finished.
-
-Only RISC-V exists today. Every other part of this document describes work that has not started.
+- [roadmap.md](roadmap.md) tracks the performance steps and measurements.
 
 ## Decisions
 
 | Question | Decision |
 | --- | --- |
-| Custom IL or an existing one? | Custom, and small |
-| Who writes the front ends? | We write RISC-V by hand. Ghidra's SLEIGH specifications supply AArch64, x86, ARM and MIPS |
-| Which code generator? | Our own, for x86-64 hosts |
-| What comes first? | The scalar JIT. The vector engine builds on it |
+| Custom IL or an existing one? | Custom, and small (`src/il/`) |
+| Who writes the front ends? | We write every front end by hand in Rust (`src/lift/`), after dropping the earlier plan to read Ghidra's SLEIGH specifications |
+| Which code generator? | Our own x86-64 and AVX2 emitter (`src/jit/`) |
+| What comes first? | The scalar JIT first, then loop graphs, then the AVX2 vector engine |
 
 ### Why the language is custom
 
-Vectorized emulation puts demands on a language that general-purpose ones do not meet. One translated block runs for several virtual machines at once, so a branch inside a block, a hidden fault or an undefined shift result becomes a correctness problem in every lane. The IL must also state the checks that make this project a fuzzer: byte permissions, undefined bits and coverage.
+Vectorized emulation puts demands on a language that general-purpose ones do not meet. One translated block runs for four virtual machines at once, so a branch inside a block, a hidden fault or an undefined shift result becomes a correctness problem in every lane. The IL must also state the checks that make this project a fuzzer: byte permissions, undefined bits and coverage.
 
 | Candidate | Strength | Reason against it |
 | --- | --- | --- |
-| LLVM IR | Best optimizer | Compiles slowly, and it gives overflowing shifts and similar cases no fixed result. Precise guest faults fight its memory model |
+| LLVM IR | Best optimizer | Compiles slowly, and gives overflowing shifts and similar cases no fixed result. Precise guest faults fight its memory model |
 | Cranelift IR | Fast, written in Rust | The x64 back end rejects any vector wider than 128 bits, so it can never produce the vector engine's code |
 | VEX | Covers many instruction sets | Large, with hundreds of operations that each back end must support, and written in C |
 | QEMU TCG | Mature front ends | Ties the project to QEMU's build and its scalar execution model |
-| P-code | Small, with over 35 processor families | Allows jumps within an instruction, and its reference names no rounding modes, exception flags or vector operations |
+| P-code | Small, with over 35 processor families | Allows jumps within an instruction, and its reference names no rounding modes, exception flags, or vector operations |
 
 P-code comes closest. Icicle, an open-source fuzzing emulator in Rust, proves that the route from SLEIGH through P-code to a JIT works. Its JIT relies on Cranelift and runs one guest at a time, which is where our goals part ways.
 
-gamozolabs made the same choice and wrote FalkIL. His MMU article calls it "a simple SSA IL", and his introduction announces an article on its "specific designs for vectorized emulation". His blog lists no such article, and he keeps the emulator closed, so we can follow his ideas but not his code.
+gamozolabs made the same choice and wrote FalkIL. His MMU article calls it "a simple SSA IL", and his introduction announces an article on its "specific designs for vectorized emulation". His blog lists no such article, and he keeps the emulator closed, so NightCrawler follows his ideas rather than his code.
 
-### Why the front ends are not custom
+### Why we write the front ends by hand
 
-A small IL costs little. A correct x86 decoder with semantics costs a great deal, and rewriting one teaches nothing about fuzzing. Ghidra's specifications carry the Apache 2.0 licence, and Icicle's `sleigh-compile`, `sleigh-runtime` and `pcode` crates read them under the MIT or Apache 2.0 licence. Those crates have few dependencies and need no other part of Icicle.
-
-SLEIGH does not finish the job. It leaves many instructions as calls to a named but undefined operation. I counted the instructions that contain such a call in Ghidra commit `795a611`:
+The original plan proposed writing only RISC-V by hand and reading Ghidra's SLEIGH specifications through Icicle's `sleigh-compile`, `sleigh-runtime`, and `pcode` crates for AArch64, x86, ARM, and MIPS. Counting named but undefined operations in Ghidra commit `795a611` showed how much SLEIGH leaves unfinished:
 
 | Specification | Instructions | With an undefined operation |
 | --- | --- | --- |
@@ -51,30 +47,26 @@ SLEIGH does not finish the job. It leaves many instructions as calls to a named 
 | x86 AVX2 | 149 | 134 |
 | RISC-V vector | 475 | 475 |
 
-A text search produced these numbers, so treat them as estimates. They lead to three conclusions:
+A text search produced these numbers, so treat them as estimates. About a quarter of the instructions or more in every specification, and the whole vector extension of RISC-V, would still need code of our own.
 
-1. **RISC-V keeps a hand-written front end.** SLEIGH marks its whole vector extension as unimplemented, while our interpreter already executes it and matches QEMU.
-2. **AArch64 comes second.** It offers good coverage, fixed-length instructions, the same system call numbers as RISC-V and a compiler in Ubuntu.
-3. **Every front end needs helpers.** The undefined operations become Rust functions that the IL calls, and [il.md](il.md#helpers) defines how.
+The project therefore uses no part of SLEIGH, and `elf` is its only dependency. The front ends in `src/lift/` translate directly into the IL. Helpers in Rust take the instructions that the IL does not express, such as RISC-V vectors, x87 arithmetic and the rare forms of NEON, as [il.md](il.md#helpers) describes.
 
 ### Why the code generator is custom
 
-The vector engine needs an AVX2 emitter in any case, because Cranelift cannot serve it. One emitter for both engines then shares the register allocator, the code cache and the fault handling. Blocks contain straight-line code only, which keeps the allocator simple. GNU `objdump` checks the encodings, as it does for the RISC-V tests today.
+The vector engine needs an AVX2 emitter in any case, because Cranelift cannot serve it. One assembler, `src/jit/asm.rs`, now serves the scalar and the vector engine, and both share the code cache, the runtime routines and the treatment of faults. Blocks contain straight-line code only, which keeps the register allocator simple. Unit tests check the encodings, and `--engine verify` and `--engine verify-vector` compare generated code with the interpreter on whole programs.
 
-Cranelift remains the fallback for the scalar engine if our emitter takes too long to reach the exit criteria in the roadmap.
+### Why the scalar JIT came first
 
-### Why the scalar JIT comes first
-
-Four measurements on this machine, a Ryzen 7 5800X, decide the order:
+Four measurements on this machine, a Ryzen 7 5800X, set the build order:
 
 | Engine | Guest instructions per second | Source |
 | --- | --- | --- |
-| Interpreter today | 118 million | `bench/bench.c`, 218 million instructions in 1.85 s |
+| Original interpreter | 118 million | `bench/bench.c`, 218 million instructions in 1.85 s |
 | QEMU | 1.1 billion | The same program in 0.19 s |
 | Ideal scalar JIT code | 5.2 billion | `bench/lanes.rs`, a hand-written loop with every check |
 | Ideal AVX2 code, 4 lanes | 20 billion | The same loop in 4 virtual machines |
 
-QEMU shows that an ordinary JIT gains about ten times. Vectorization multiplies that by little more than two on realistic programs, at best, as [vector.md](vector.md#expected-gain) shows. The vector engine also needs the scalar one, because a lane that leaves the group runs fastest as ordinary scalar code.
+QEMU shows that an ordinary JIT gains about ten times. Vectorization multiplies that by a factor of two at best on realistic programs, as [vector.md](vector.md#expected-gain) shows. Our scalar JIT reaches 1.8 billion instructions per second on `bench/bench.c`. The vector engine also needs the scalar one, because lanes that travel alone run scalar code.
 
 ## Architecture
 
@@ -82,75 +74,92 @@ QEMU shows that an ordinary JIT gains about ten times. Vectorization multiplies 
  guest code
      |
      v
- front end ----- RISC-V by hand; others from SLEIGH through P-code
+ front ends ---- hand-written in src/lift/ (RISC-V, AArch64, ARM, x86, MIPS)
      |
      v
- IL block -----> verifier, in debug builds
+ IL block ------ src/il/mod.rs (constant folding, register forwarding, deferred Sets)
      |
      v
- passes -------- instruction count, coverage, comparisons, undefined bits,
-     |           then constant folding and removal of dead code
+ analysis ------ src/il/opt.rs (dead-code skipping, fused branches, sign-extension
+     |           aliases, waiting register writes, shared memory checks)
      |
-     +---------> IL interpreter: the reference for every other engine
-     +---------> scalar x86-64 code
-     +---------> AVX2 code, later AVX-512
+     +---------> IL interpreter (src/il/interp.rs, src/il/taint.rs):
+     |             reference semantics, undefined-bit tracking, comparison tracing
+     +---------> scalar JIT tier 1 (src/jit/scalar.rs):
+     |             single-block x86-64 code, generating 1-lane or 4-lane layouts
+     +---------> scalar JIT tier 2 (src/jit/graph.rs + src/jit/scalar.rs):
+     |             hot loops (up to 16 blocks), pinning up to 4 GPRs and 4 FP halves
+     +---------> vector groups (src/jit/group.rs + src/jit/vector.rs):
+                   4-lane AVX2 blocks when all lanes match on (SP, PC, MODE, version),
+                   switching to 4-lane scalar code on divergence or floating point
 
- All engines share one lane state, one set of helpers and the guest kernel.
+ All engines share one interleaved lane state, one set of helpers, and the guest kernel.
 ```
 
 ### Lane state
 
-All engines work on the same structure, with the number of lanes as a constant parameter. The interpreter and the scalar JIT use one lane, and the AVX2 engine uses four.
+All engines work on the same structure (`src/state.rs`, `src/mmu.rs`), using lane count `L = 1` for standalone runs and `L = 4` for vector groups.
 
-- **Registers:** `regs[slot][lane]`. Every register, flag and status field of an instruction set occupies one or more 64-bit slots.
-- **Memory:** 8-byte words of all lanes alternate, so the word at one guest address lies side by side for all of them. With one lane, this equals the flat layout of today.
-- **Permissions:** One byte per guest byte, in the same layout and with the meaning that `src/mmu.rs` defines.
+- **Registers (`src/state.rs`):** `Bank` lays out 128 guest slots and 128 host slots of 64 bits each, interleaved across lanes (`slot * L + lane`), followed by interleaved per-edge coverage counters and `Touched` edge lists. With four lanes, one 256-bit load reads a guest register of the whole group.
+- **Memory (`src/mmu.rs`):** 8-byte words alternate across lanes at `(a / 8) * 8 * L + n * 8 + a % 8`. With one lane, this matches a flat byte array. Guests with 32-bit registers reserve a 4 GiB flat window per lane (removing bounds checks); 64-bit guests (and MIPS n32) pair a flat window with up to 256 MiB of far memory in 1 MiB pieces below `1 << 47`.
+- **Permissions (`src/mmu.rs`):** One byte per guest byte in the same interleaved layout, encoding `Execute`, `Write`, `Read`, `ReadAfterWrite`, `Tail`, `Freed`, `Shadowed`, and `Clean`.
 
-The scalar JIT takes the lane count as a parameter of code generation from its first version. It can then run a single lane inside the memory of a vector group, which [vector.md](vector.md#two-kinds-of-code) depends on.
+`src/jit/scalar.rs` and `src/jit/runtime.rs` parameterize code generation by `opts.lanes` (`1` or `4`). One shared scalar engine can therefore run a lone diverging lane directly inside a four-lane group's interleaved memory and register bank without copying state ([vector.md](vector.md#two-kinds-of-code)).
 
-### What an instruction set must provide
+### What an instruction set provides
 
-The IL covers instructions. A Linux program needs more, and each architecture describes the rest in one Rust trait:
+The IL covers instructions. A Linux program needs more, and each architecture describes the rest in these places:
 
-| Part | Differences to expect |
+| Interface | Location | What each architecture supplies |
+| --- | --- | --- |
+| `Arch`, `Abi`, `SignalFrame` | `src/arch.rs` | ELF identification (`Arch::of`), pointer and register widths, byte order, `uname` machine string, stack pointer, syscall and function-call registers, link register, thread-pointer slot, signal frame offsets, `rt_sigreturn` trampoline bytes, MIPS signal remapping, and default sysroot search paths |
+| `FrontEnd` trait | `src/lift/mod.rs` | `lift` (translate one instruction into `Builder`), `mode` (decoder mode word), and `finish` (flush lazy condition flags at block end) |
+| System call tables and glue | `src/syscalls.rs`, `src/sys.rs` | Per-ABI syscall tables (`tests/syscall_table.py` generates `src/syscalls.rs`), MIPS `a3` error flag and errno remapping, `open` flag translation, `stat` and `time` structure layouts, and `clone` argument order |
+| Loader metadata | `src/loader.rs` | `AT_HWCAP` bits, RISC-V `Tag_RISCV_arch` parsing, MIPS `PT_MIPS_ABIFLAGS`/`e_flags` FPU mode detection, and heap guard-gap sizes (64 bytes on x86, 16 bytes elsewhere) |
+| Special addresses and TLS | `src/lift/*.rs`, `src/sys.rs` | 32-bit ARM intercepts Linux `kuser` helpers (`0xFFFF_0FA0`, `0xFFFF_0FC0`, `0xFFFF_0FE0`) in `src/lift/arm.rs`; x86-64 has no vsyscall page here. RISC-V keeps TLS in `tp` (`x4`), while the others keep it in `TLS` or `TLS2` slots; guests set those slots through `arch_prctl`, `set_thread_area`, `set_tls`, or `clone` and read them via segment prefixes, `mrs`/`mrc`, or `rdhwr 29` |
+
+### Modules under `src/`
+
+| Path | Responsibility |
 | --- | --- |
-| ELF | Machine number, 32 or 64 bits, byte order |
-| System calls | Numbers, argument registers and error convention. MIPS reports errors in a separate register |
-| Structures | Layout of `stat`, `termios` and signal frames. 32-bit guests also use older time formats |
-| Process start | Width of the stack words and the auxiliary vector |
-| Fixed addresses | x86-64's vsyscall page and ARM's kernel helpers lie outside guest memory, so the engine must catch jumps to them |
-| Thread pointer | A register on RISC-V, a system call on x86-64 and ARM, an instruction that traps on MIPS |
-
-### What happens to the existing code
-
-| Files | Future |
-| --- | --- |
-| `mmu.rs`, `heap.rs`, `files.rs`, `threads.rs`, `fuzz.rs`, `mutate.rs`, `coverage.rs` | Stay. `mmu.rs` gains the lane parameter |
-| `sys.rs`, `loader.rs` | Stay, and lose their RISC-V assumptions to the architecture trait |
-| `softfloat.rs`, `float.rs`, `vector.rs`, `crypto.rs` | Become RISC-V helpers. `softfloat.rs` serves every architecture |
-| `taint.rs` | Its rules move into an IL pass, which makes them work for every instruction set |
-| `emu.rs` | The instruction loop remains as a second opinion until AArch64 works, then goes |
-
-The new modules are `src/il/`, `src/lift/`, `src/jit/` and `src/arch/`.
+| `src/main.rs` | CLI parsing, program loading, single-run execution, and fault exit-code mapping |
+| `src/lib.rs` | Xorshift RNG, `Prim` marker trait, host `rdtsc`, and thread affinity |
+| `src/arch.rs` | Guest `Arch` enum, ABI register maps, signal frame layouts, trampolines, and sysroot lookup |
+| `src/state.rs` | Interleaved `Bank`, `Registers`, `Taint` masks, and slot assignments |
+| `src/emu.rs` | `Emulator` state, `EmuExit` types, block cache (`Blocks`), and top-level run loop |
+| `src/mmu.rs` | Interleaved guest memory, per-byte permissions, dirty-block reset, far-memory page table, and uninitialized-byte shadows |
+| `src/heap.rs` | ELF symbol discovery and helper replacements for `malloc`, `free`, and related allocators |
+| `src/loader.rs` | ELF segment mapping, dynamic linker loading, stack and auxiliary vector setup |
+| `src/sys.rs`, `src/syscalls.rs` | Linux system call dispatch, structure encoding, and per-ABI syscall number tables |
+| `src/threads.rs` | Cooperative thread scheduler, futexes, signals, and deterministic virtual clocks/timers |
+| `src/files.rs` | Copy-on-write in-memory file system, descriptors, and pipes shadowing host files |
+| `src/fuzz.rs`, `src/mutate.rs`, `src/coverage.rs` | Snapshot fuzzing loop, corpus management, comparison solver, mutator, and edge-coverage maps |
+| `src/profile.rs` | Per-thread TSC activity scopes, `SIGPROF` PC sampling, and profile reports |
+| `src/host.rs`, `src/hash.rs` | Direct `mmap`/`madvise` wrappers (`Pages`, `CodePages`) and fast non-cryptographic hash maps |
+| `src/softfloat.rs` | Integer-based IEEE 754 arithmetic for half, bfloat16, single, double, and quad precision |
+| `src/il/` | IL definitions and builder (`mod.rs`), SSE-backed FP ops (`fp.rs`), interpreter (`interp.rs`), block analysis (`opt.rs`), and undefined-bit propagation (`taint.rs`) |
+| `src/lift/` | Block lifter (`mod.rs`), five guest front ends (`riscv.rs`, `aarch64.rs`, `arm.rs`, `x86.rs` + `sse.rs`, `mips.rs`), and lazy flag trackers (`nzcv.rs`, `cpsr.rs`, `eflags.rs`) |
+| `src/jit/` | Code cache (`mod.rs`), x86-64/AVX2 assembler (`asm.rs`), shared thunks (`runtime.rs`), scalar JIT (`scalar.rs`), loop graphs (`graph.rs`), four-lane scheduler (`group.rs`), AVX2 JIT (`vector.rs`), and differential verifier (`verify.rs`) |
+| `src/riscv/`, `src/arm/`, `src/x86/`, `src/mips/` | Architecture-specific helper functions for vectors, cryptography, floating-point corner cases, media ops, x87, and host SSE stubs |
 
 ## Invariants
 
-Every engine must preserve these properties. The test suite checks them today, and it will run against each engine.
+Every engine preserves four properties, and tests check each one:
 
-1. **Equal input gives an equal run.** Time, random numbers and thread switches depend only on the instruction count.
-2. **A fault leaves the registers as they were before the faulting instruction.** Reports of undefined memory repeat the instruction, so this includes instructions with several memory accesses.
-3. **Instruction counts and coverage match across engines.** A corpus entry then means the same thing everywhere.
-4. **A lane never observes another lane.** A vector run of one input equals its scalar run.
+1. **Equal input gives an equal run.** `src/threads.rs` derives clocks, timers, and thread switches (`QUANTUM = 10_000`) from `instret`, and `src/loader.rs` supplies a fixed `AT_RANDOM` buffer. `tests/guest.rs` (`feedback_solves_comparisons`) runs a single-job fuzz session twice with the same `--seed` and asserts identical output.
+2. **A fault leaves the registers as they were before the faulting instruction.** `Builder` (`src/il/mod.rs`) holds back every `Set` until the instruction finishes, and both JITs commit waiting writes only up to a faulting instruction before handing control to the interpreter to retry it. Unit tests in `src/emu.rs` (`guest_resumes_after_an_uninitialized_read`, `faults_carry_the_right_label`), `src/jit/verify.rs` (`thirty_two_bit_end_of_space_accesses_match`, `dominating_permission_checks_match_interpreter`), and `tests/guest.rs` (`faults_leave_hot_loops_intact`, `word_mode_reports_real_bugs`) enforce this behavior.
+3. **Instruction counts and coverage match across engines.** `--engine verify` (`src/jit/verify.rs`) compares exits, registers, undefined bits, and memory between the scalar JIT (including loop graphs) and the interpreter across short stretches. `--engine verify-vector` (`src/fuzz.rs`) repeats every lane of a four-lane group on a single emulator and compares exits, instruction counts, registers, memory, undefined bits, and coverage signatures. `tests/guest.rs` (`programs_run_on_every_architecture`, `loops_match_under_verify`, `far_memory_matches_under_verify`, `vector_fuzzer_matches_single_lane`) runs both verifiers.
+4. **A lane never observes another lane.** Each lane maintains its own dirty-block list and interleaved register and memory slots (`src/mmu.rs`, `src/state.rs`), and vector stores check permissions for all four lanes before modifying memory (`src/jit/vector.rs`). `--engine verify-vector`, `src/jit/group.rs` (`diverging_lanes_match_single_runs`), and `src/jit/vector.rs` (`stress_splits_and_stucks_match_single_runs`, which forces random scheduler splits) verify lane isolation.
 
 ## Risks
 
-| Risk | Response |
+| Risk | Status and outcome |
 | --- | --- |
-| SLEIGH semantics contain errors | Compare random instructions with QEMU for each instruction set, as `tests/isa_diff.py` does for RISC-V. x86-64 guests can also run directly on the host processor |
-| The vector engine gains too little on AVX2 | [roadmap.md](roadmap.md) sets a measured limit, and the project keeps the scalar JIT if the engine misses it |
-| This processor lacks AVX-512 | AVX2 comes first. The AVX-512 version needs other hardware for any performance claim |
-| Floating-point flags differ between lanes | Blocks with floating point run in scalar code, as [vector.md](vector.md#vector-code) explains |
-| A change breaks RISC-V unnoticed | Every step must pass the complete suite with each engine |
+| Front-end semantics contain errors | Open for as long as front ends change. `tests/isa_diff.py` (RISC-V), `tests/random_diff.py` (AArch64, ARM, Thumb, x86-64, i386, MIPS32/64 against QEMU or the host), and `tests/guest.rs` (`programs_run_on_every_architecture`) catch mismatches |
+| The vector engine gains too little on AVX2 | This happened. The goal was 1.5 times the speed of the scalar JIT, and groups reach less than its speed so far. The scalar JIT stays the default, and [vector.md](vector.md#results) names the causes |
+| This processor lacks AVX-512 | No AVX-512 back end exists. `src/jit/vector.rs` targets AVX2 only, because the Ryzen 7 5800X development machine cannot run or test AVX-512 code |
+| Floating-point flags differ between lanes | Avoided. Blocks with floating point run in scalar code, lane by lane, as [vector.md](vector.md#vector-code) explains |
+| A change breaks one guest or engine unnoticed | Open. Every change must pass `cargo test`, `--engine verify`, `--engine verify-vector`, `tests/isa_diff.py`, and `tests/random_diff.py` |
 
 ## Sources
 
@@ -158,3 +167,4 @@ Every engine must preserve these properties. The test suite checks them today, a
 - Icicle: [paper](https://arxiv.org/abs/2301.13346), [repository](https://github.com/icicle-emu/icicle-emu), commit `ee87d6c`
 - [P-code reference](https://ghidra.re/ghidra_docs/languages/html/pcoderef.html) and [Ghidra](https://github.com/NationalSecurityAgency/ghidra), commit `795a611`
 - Cranelift's limit: `rc_for_type` in `cranelift/codegen/src/isa/x64/inst/mod.rs` of [Wasmtime](https://github.com/bytecodealliance/wasmtime), commit `150776e`
+- Sylvain Collange: "Stack-less SIMT reconvergence at low cost" (2011)

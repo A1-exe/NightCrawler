@@ -1,85 +1,131 @@
 # NightCrawler
-A Rust-based RISC-V emulator for snapshot fuzzing Linux ELF binaries.
+NightCrawler is a snapshot fuzzer and emulator, written in Rust, for Linux programs built for RISC-V, ARM, x86 and MIPS. It translates guest code into one intermediate language. An interpreter, a scalar JIT and a vector engine that runs four inputs at once execute that language.
+
 Heavily derived from the work of Brandon Falk (gamozolabs).
 
 ## Usage
-Fuzz a program that reads from stdin, or run it once in this terminal:
+Build a Linux binary for any supported guest, then fuzz it over stdin or run it once in the terminal:
 
 ```sh
 riscv64-linux-gnu-gcc program.c -o program
 cargo run --release -- fuzz ./program
 cargo run --release -- run ./program arg1 arg2
+
+aarch64-linux-gnu-gcc program.c -o program-arm64
+cargo run --release -- run ./program-arm64
 ```
 
-`cargo run --release -- --help` lists every option. Without arguments, NightCrawler fuzzes `./test_overflow`.
+NightCrawler reads the ELF header (`e_machine`, class, byte order, and MIPS ABI flags) to pick the guest architecture automatically. Running `cargo run --release -- --help` prints the command summary. Without a program path, NightCrawler fuzzes `./test_overflow`.
 
-Shared libraries come from `/usr/riscv64-linux-gnu`, where Ubuntu's cross compiler installs them. Use `--sysroot` to select another directory.
+Dynamic binaries load shared libraries from a sysroot. NightCrawler checks candidate directories in order and picks the first one that contains a `lib` subdirectory: `/` first for x86-64 guests, then the Buildroot toolchain path under `target/toolchains/<toolchain>/<triple>-buildroot-linux-gnu[eabihf]/sysroot`, and finally the host cross-compiler directory such as `/usr/riscv64-linux-gnu` or `/usr/aarch64-linux-gnu`. Pass `--sysroot` to choose another directory.
+
+The host must run Linux on an x86-64 processor with AVX2, FMA, BMI, LZCNT and POPCNT, such as Intel Haswell or AMD Zen and anything later. NightCrawler checks for them when it starts.
+
+## Options
+| Option | Default | Effect |
+| --- | --- | --- |
+| `--uninit <off\|word\|precise\|strict>` | `word` | Sets the policy for reads of uninitialized memory |
+| `--heap <on\|off>` | `on` | Intercepts `malloc`, `free`, and related calls to check heap bounds and lifetimes |
+| `--sysroot <dir>` | First existing candidate | Sets the root directory for guest shared libraries and shadowed system paths |
+| `--mem <MiB>` | `64` | Sets guest memory beyond the program, or caps allocations inside a 32-bit guest's 4 GiB window |
+| `--engine <interpreter\|jit\|vector\|verify\|verify-vector>` | `jit` | Chooses the execution engine for both `fuzz` and `run` |
+| `--strace <on\|off>` | `off` | Prints every guest system call and its result to stderr |
+| `--profile <off\|on\|places>` | `off` | Reports host TSC cycle shares by activity, and hot addresses under `places` |
+| `--max-instrs <n>` | Unlimited (`run`); 50x slowest corpus entry (`fuzz`) | Caps guest instructions per run or case (`fuzz` clamps the automatic limit between 1,000,000 and 1,000,000,000) |
+| `--corpus <dir>` | None | (`fuzz`) Loads initial seed files from `<dir>` in sorted name order |
+| `--output <dir>` | None | (`fuzz`) Saves corpus entries to `<dir>/corpus` and fault inputs to `<dir>/faults`; later runs resume from `<dir>/corpus` |
+| `--max-len <n>` | `4096` | (`fuzz`) Caps fuzz input length in bytes |
+| `--jobs <n>` | `2` | (`fuzz`) Sets the number of worker threads |
+| `--cases <n>` | Unlimited | (`fuzz`) Stops the session after `<n>` cases |
+| `--seed <n>` | Host `rdtsc` | (`fuzz`) Seeds the RNG; equal seeds with `--jobs 1` repeat a session exactly |
+
+| Engine | Effect |
+| --- | --- |
+| `interpreter` | Runs the intermediate language step by step. Slow, and the reference for the others |
+| `jit` | Translates code for one input at a time. The default, and the fastest engine today |
+| `vector` | Fuzzes with groups of four inputs. `run` has a single guest and uses the scalar JIT instead |
+| `verify` | Runs the JIT, repeats each stretch in the interpreter, and stops at the first difference |
+| `verify-vector` | Fuzzes with groups, repeats each lane in the interpreter, and stops at the first difference |
+
+Guests with 32-bit registers (RV32, i386, 32-bit ARM, and MIPS o32) reserve a 4 GiB flat address window when the host permits it, and `--mem` caps how much memory the allocator hands out. Guests with 64-bit registers use `--mem` to size the flat window beyond the program image.
+
+With `--strace on`, NightCrawler writes one line per system call to stderr, showing the thread ID, call name, decoded ASCII string arguments, and return value. Passing `--profile on` prints host time-stamp counter cycles, entry counts, guest instruction counts, translation metrics, memory-check counts, and estimated clock overhead. For address-level detail, `--profile places` starts a 100-microsecond `ITIMER_PROF` sampling timer (`SIGPROF`) that maps host program-counter samples back to Rust binaries, rare JIT paths, and guest addresses, then lists the costliest `(activity, guest PC)` pairs. Two environment variables tune `places`: `NIGHTCRAWLER_SAMPLES` writes host Rust-code samples (`<count> <offset_hex> <activity>\t<file>`) to the given path, and `NIGHTCRAWLER_PLACES` sets how many hot places the report prints (default `40`).
 
 ## Fuzzing
-NightCrawler runs the program up to its first read from stdin and takes a snapshot there. Each case starts from that snapshot with a new input.
+NightCrawler executes the target until its first `read`, `readv`, or `pread64` from stdin and takes a snapshot there. Each fuzz case resets to that snapshot with a fresh input buffer.
 
-Branches and indirect jumps report coverage. An input that reaches new code joins the corpus, and later cases mutate it. The fuzzer also watches the values that the program compares, and writes them into the input. Magic numbers, strings and length fields therefore rarely stop it.
+Conditional branches and indirect jumps report edge coverage. When an input hits new edges, the worker trims unused bytes, adds it to the shared corpus, and replays it under tracing to solve recorded comparisons and harvest tokens. Magic numbers, strings, and length checks therefore seldom block progress.
 
 ```sh
 nightcrawler fuzz --corpus seeds --output session ./program
 nightcrawler run ./program < session/faults/WriteFault-11f48
 ```
 
-With `--output`, the session saves its corpus to `session/corpus` and one input for each fault to `session/faults`. File names carry the kind of fault and the code address. A later session with the same directory continues from its corpus. Without `--output`, the fuzzer writes no files.
+With `--output`, the fuzzer stores corpus files in `session/corpus` (using each input's 64-bit FNV-1a hash as the file name) and saves one trimmed reproducer per unique fault kind and address in `session/faults`. File names carry the fault kind and hexadecimal address (using the jump source for `ExecFault`). Starting another session with the same directory reloads its corpus. Without `--output`, NightCrawler writes no files.
 
-## Guest support
-NightCrawler executes 64-bit user-mode programs, including those that Ubuntu's `riscv64-linux-gnu-gcc` builds with default flags. It implements:
+## Guests
+| Architecture | Supported | Lacks |
+| --- | --- | --- |
+| RISC-V (`RV64`, `RV32`) | RV64I/RV32I, M, A, C, B, Zicond, Zacas, Zabha, Zalasr; half, single, double, quad, and bfloat16 FP; V 1.0 (128-bit registers, Zvbb, Zvbc, Zvfh, Zvfbfmin, Zvfbfwma); scalar and vector crypto (AES, SHA-2, SM3, SM4, GHASH) | RV32E, privileged instructions |
+| AArch64 | ARMv8 base, ARMv8.1 atomics, scalar FP, base NEON/ASIMD | Cryptography extensions, SVE, privileged instructions |
+| 32-bit ARM | ARMv7 A32 and Thumb-2, VFPv4 (16 double registers), packed/saturating media ops, Linux `kuser` helpers (`0xFFFF0FA0`, `0xFFFF0FC0`, `0xFFFF0FE0`) | NEON, privileged instructions |
+| x86-64 and i386 | Base integer set, MMX, SSE through SSE4.2, POPCNT, x87 | AVX, AVX2, x86-64 vsyscall page, privileged instructions |
+| MIPS (`o32`, `n32`, `n64`, big and little endian) | MIPS32 and MIPS64 releases 1 to 5 (tests run against R2 toolchains), 32- and 64-bit FPU modes, legacy and IEEE 754-2008 NaNs | Release 6, MSA, DSP, microMIPS, MIPS16, privileged instructions |
 
-- **Integers:** RV64I with the M, A, C and B extensions, conditional operations, compare-and-swap, and byte and halfword atomics
-- **Floating point:** half, single, double and quad precision, and bfloat16 conversions
-- **Vectors:** version 1.0 with 128-bit registers, plus half precision, bfloat16, bit manipulation and carry-less multiplication
-- **Cryptography:** the scalar and vector instructions for AES, SHA-2, SM3, SM4 and GHASH
+The kernel layer (`src/sys.rs`, `src/threads.rs`, `src/files.rs`, `src/loader.rs`) supports threads via `clone` (`CLONE_VM | CLONE_THREAD`, up to 1,024 threads), futexes, signals with alternate stacks and `rt_sigreturn` trampolines, pipes, files, and interval timers. Guest threads take turns on one host thread in 10,000-instruction slices. Virtual clocks, thread switches, `getrandom`, and the loader's fixed `AT_RANDOM` bytes depend solely on the instruction count, so identical input produces an identical run.
 
-Guests may create threads, handle signals, and use files, pipes and timers. Threads take turns on one host thread. Time and random numbers depend only on the instruction count, so equal input gives an equal run.
+These kernel limits remain:
+- Guests have no privileged mode, so NightCrawler cannot boot a kernel.
+- Guests cannot start other processes (`fork` and `execve` do not exist, and `clone` without `CLONE_VM | CLONE_THREAD` returns `ENOSYS`).
+- Guests read host files, while file writes, creations, and deletions stay in memory (up to 256 MiB written and 1,024 open descriptors) and vanish when the guest exits.
+- Any memory fault ends the run as a crash, even if the guest installs a `SIGSEGV` handler.
 
-These limits remain:
-- The privileged architecture, RV32 and RV32E do not exist here, so NightCrawler cannot boot a kernel.
-- Guests cannot start other processes.
-- Guests read the files of the host. Their changes to files stay in memory and disappear when the guest ends.
-- A memory fault ends the case as a crash, even if the guest handles `SIGSEGV`.
+## Memory checks and uninitialized memory
+Every byte of guest memory carries its own permission byte, so a one-byte overflow past an allocation faults immediately.
 
-## Memory checks
-Every byte of guest memory has its own permissions, so an access one byte behind an allocation faults.
+NightCrawler replaces `malloc`, `calloc`, `realloc`, `free`, `memalign`, `aligned_alloc`, `posix_memalign`, `valloc`, `pvalloc`, and `malloc_usable_size`. It places an inaccessible gap behind every block (16 bytes, or 64 bytes on x86-64 and i386) and holds freed blocks in quarantine before reuse. Fault reports distinguish `UseAfterFree`, `DoubleFree`, and `InvalidFree`. Interception depends on ELF symbol tables, so it skips stripped static binaries. Pass `--heap off` to run the C library's allocator instead, which matters when a guest inspects `errno` after a failed allocation.
 
-NightCrawler serves `malloc`, `free` and related functions itself. It leaves a gap behind each allocation and delays the reuse of freed memory. Reports tell apart use after free, double free and invalid free. The check needs the symbol names of these functions, so it skips a stripped static binary. `--heap off` runs the C library's own functions instead, which matters for programs that inspect `errno` after a failed allocation.
+Beyond the flat window, 64-bit guests may map up to 256 MiB of far memory (`FAR_SIZE`) in 1 MiB pieces at addresses below `1 << 47` (`src/mmu.rs`: `reach`).
 
-### Uninitialized memory
-NightCrawler also tracks which bytes a program has written. Compilers copy unwritten bytes on purpose, for example in the padding of a structure. Undefined values may therefore travel through registers and memory, and a report appears only once such a value decides a branch, an address, an allocation size or a system call. `--uninit` selects the policy:
+NightCrawler also tracks which bytes the guest wrote. Compilers copy padding inside structures with wide loads, so undefined bits travel through registers and memory until they decide a branch, an address, an allocation size, or a system call. `--uninit` selects the policy:
 
 | Mode | Effect |
 | --- | --- |
 | `off` | Never reports uninitialized memory |
-| `word` (default) | A store also initializes unwritten bytes in the same 8-byte word. Library functions that compare whole words cause no reports, but a bug hides if the unwritten field shares a word with a written one |
-| `precise` | A store initializes exactly its own bytes. This finds such bugs, and reports `strcmp` and similar functions that read past the end of a string |
-| `strict` | Faults at every load of an unwritten byte, harmless or not |
+| `word` (default) | A store defines every byte in the same 8-byte word, silencing whole-word library scans while hiding an unwritten field that shares a word with a written one |
+| `precise` | A store defines only its own bytes, catching sub-word bugs while flagging `strcmp` and similar word-wide scans |
+| `strict` | Reports every load of an unwritten byte, harmless or not |
 
 A report never stops the guest, and the fuzzer counts these cases apart from crashes.
 
-## Tests
-`cargo test` runs everything. The end-to-end tests need `gcc-riscv64-linux-gnu`, `g++-riscv64-linux-gnu`, `qemu-user` and Python 3, and skip themselves if a tool is missing.
+Some functions of glibc cause false reports, because they decide branches with bytes behind the end of a string and correct the result later. I know of `strchr` and `strcmp` on i386 and of `strspn` and `strcspn` on AArch64.
 
-`tests/isa_diff.py` compares each instruction with QEMU on random operands. Run it directly for more cases:
+## Tests and toolchains
+`cargo test` runs unit tests and the integration suite in `tests/guest.rs`. The RISC-V integration tests require `gcc-riscv64-linux-gnu`, `g++-riscv64-linux-gnu`, `qemu-user`, and Python 3, and skip themselves when any tool is absent. Multi-architecture tests in `tests/guest.rs` compile `tests/guest/everywhere.c` (plus `high32.c` for i386 and ARM) with the cross toolchains in `target/toolchains/` and compare the interpreter, scalar JIT, and `--engine verify` against QEMU.
+
+Three Python scripts under `tests/` exercise instructions and tables directly:
+- `tests/isa_diff.py` compares RISC-V instructions with `qemu-riscv64` on randomized operands (`python3 tests/isa_diff.py target/release/nightcrawler --count 300 --seed 7`).
+- `tests/random_diff.py` draws random instruction words for `aarch64`, `x86_64`, `i386`, `arm`, `thumb`, `mips`, `mipsel`, `mips64`, and `mips64el` and checks them against QEMU or the host loader (`python3 tests/random_diff.py target/release/nightcrawler aarch64 --count 4000 --seed 7`).
+- `tests/syscall_table.py` regenerates `src/syscalls.rs` from the kernel headers of the installed toolchains.
+
+Two shell scripts fetch or build cross toolchains without root:
+- `tests/toolchains.sh [arch...]` downloads Bootlin Buildroot toolchains (`aarch64`, `armv7-eabihf`, `x86-64`, `x86-i686`, `mips32`, `mips32el`, `mips64el-n32`, `riscv32-ilp32d`) and Debian Trixie cross packages (`mips64`, `mips64el`) into `target/toolchains/` (about 1 GB to download, 4 GB on disk for all ten).
+- `tests/rv64gc_sysroot.sh` builds GCC 15.2.0 and glibc 2.43 for plain `rv64gc` (no RVV or Zbb instructions) and installs the compiler and stripped sysroot into `target/toolchains/riscv64-rv64gc/`.
+
+Use the verification engines to cross-check generated code against the interpreter:
 
 ```sh
-python3 tests/isa_diff.py target/release/nightcrawler --count 300 --seed 7
+nightcrawler run --engine verify ./program
+nightcrawler fuzz --engine verify-vector --jobs 1 --seed 1 --cases 200 ./program
 ```
 
 `bench/` holds the programs behind the speed figures in the design documents.
 
-## Future
-The next step replaces the direct interpreter with an intermediate language. That language will carry more instruction sets, a JIT, and a vectorized emulator that runs several guests at once:
-
-- [docs/design.md](docs/design.md) records the decisions and their evidence.
-- [docs/il.md](docs/il.md) describes the intermediate language.
-- [docs/vector.md](docs/vector.md) describes vectorized emulation.
-- [docs/roadmap.md](docs/roadmap.md) lists the milestones.
-
-Further ahead lie whole-system emulation and symbolic analysis for concolic (concrete and symbolic) fuzzing.
+## Documents
+- [docs/design.md](docs/design.md) records the architecture, design decisions, and evidence.
+- [docs/il.md](docs/il.md) specifies the intermediate language and the loop-graph tier.
+- [docs/vector.md](docs/vector.md) describes four-lane AVX2 vectorized emulation.
+- [docs/roadmap.md](docs/roadmap.md) tracks the performance steps and measurements.
 
 ## Current
 This project is an educational project, primarily centered around learning:
