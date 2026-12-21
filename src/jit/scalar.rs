@@ -45,26 +45,28 @@ const NOWHERE: Place = Place { g: NONE, x: NONE, spill: NONE, slot: NONE };
 enum Src { G(u8), X(u8), Spill(u8), Slot(u8), Const(u64) }
 
 // How to leave the block in the middle of it
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 struct Exit {
     // Instruction to continue at
     pc: u64,
     // Instructions that the block counted but did not finish
     refund: u32,
-    // Register writes that the block still owes
-    state: Vec<(u8, Src)>,
+    // Range in `Gen::states` of the register writes that the block still owes
+    start: u32,
+    end: u32,
 }
 
 #[derive(Clone, Copy)]
 enum Address { In(u8), Sum(u8, Rm), Const(u64) }
 
 // Code that goes behind the block
+#[derive(Clone, Copy)]
 enum Cold {
     Load { slow: Label, back: Label, addr: u8, into: Place, w: u8, extend: u8, wide: u64, exit: Exit },
     // `fresh` handles a word that no store has touched since a new stack frame
     Store { slow: Label, back: Label, fresh: Option<Label>, addr: u8, val: Src, w: u8, exit: Exit },
-    // Leave for another block, with the edge to report
-    Go { at: Label, target: u64, mode: Option<u64>, changes: bool, edge: Option<usize>, exit: Exit },
+    // Leave the instruction at `from` for another block, with the edge to report
+    Go { at: Label, from: u64, target: u64, mode: Option<u64>, changes: bool, edge: Option<usize>, exit: Exit },
     Trap { at: Label, stop: u64, operand: Src, exit: Exit },
     // The count of an edge went past 255
     Edge { at: Label, back: Label, counter: Rm },
@@ -76,10 +78,60 @@ enum Cold {
     Helper { at: Label, back: Option<Label>, done: Exit, failed: u32, mode: Option<u64> },
 }
 
-pub struct Gen<'a> {
-    a: Asm,
-    block: &'a Arc<Block>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pin {
+    G(u8),
+    X(u8),
+}
+
+// Reusable buffers kept by the engine across translations
+pub struct Workspace {
+    pub a: Asm,
+    pub links: Vec<Link>,
+    pub marks: Vec<(u32, u64)>,
     info: Analysis,
+    places: Vec<Place>,
+    next: Vec<u32>,
+    waiting: Vec<(u8, Val)>,
+    states: Vec<(u8, Src)>,
+    cold: Vec<Cold>,
+}
+
+impl Workspace {
+    pub fn new() -> Self {
+        Self {
+            a: Asm::new(0),
+            links: Vec::new(),
+            marks: Vec::new(),
+            info: Analysis::default(),
+            places: Vec::new(),
+            next: Vec::new(),
+            waiting: Vec::new(),
+            states: Vec::new(),
+            cold: Vec::new(),
+        }
+    }
+
+    fn reset(&mut self, origin: usize) {
+        self.a.reset(origin);
+        self.links.clear();
+        self.marks.clear();
+    }
+
+    pub fn code(&self) -> &[u8] { &self.a.code }
+}
+
+struct Graph {
+    pinned: [Option<Pin>; SLOTS],
+    pinned_g: u16,
+    pinned_x: u16,
+    members: Vec<((u64, u64), Label)>,
+}
+
+pub struct Gen<'a> {
+    a: &'a mut Asm,
+    block: &'a Arc<Block>,
+    info: &'a Analysis,
     opts: &'a Options,
     // Value in each register
     g: [Val; 16],
@@ -87,14 +139,17 @@ pub struct Gen<'a> {
     // Registers that the current operation uses
     lock_g: u16,
     lock_x: u16,
-    places: Vec<Place>,
-    next: Vec<u32>,
+    places: &'a mut Vec<Place>,
+    next: &'a mut Vec<u32>,
     // Value that each slot holds, if the block knows it
     slots: [Val; SLOTS],
-    waiting: Vec<(u8, Val)>,
+    waiting: &'a mut Vec<(u8, Val)>,
+    states: &'a mut Vec<(u8, Src)>,
     spilled: [Val; SPILLS],
-    cold: Vec<Cold>,
-    links: Vec<Link>,
+    cold: &'a mut Vec<Cold>,
+    links: &'a mut Vec<Link>,
+    // Number of the first link in the engine's list
+    first_link: usize,
     // Current operation and instruction
     i: usize,
     pc: u64,
@@ -102,50 +157,68 @@ pub struct Gen<'a> {
     mode: Option<u64>,
     failed: bool,
     // Host offsets where guest instructions start
-    marks: Vec<(u32, u64)>,
+    marks: &'a mut Vec<(u32, u64)>,
+    // Graph context when compiling a member of a loop graph
+    graph: Option<&'a Graph>,
 }
 
-// Machine code of one block
+// Offsets of a compiled unit inside `Workspace::code`
 pub struct Unit {
-    pub code: Vec<u8>,
     // Offset of the code behind the check of the instruction budget
     pub body: usize,
-    // Offset of the code that runs rarely, and where guest instructions start
+    // Offset of the code that runs rarely
     pub cold: usize,
-    pub marks: Vec<(u32, u64)>,
-    pub links: Vec<Link>,
 }
 
-// Returns None for a block with too many live values
-pub fn compile(block: &Arc<Block>, opts: &Options, origin: usize, first_link: usize, table: u64) -> Option<Unit> {
+// Emit one block into `work`, sharing links and marks across members of a graph
+fn emit_block(
+    work: &mut Workspace,
+    block: &Arc<Block>,
+    opts: &Options,
+    first_link: usize,
+    table: u64,
+    graph: Option<&Graph>,
+) -> Option<(usize, usize)> {
     let count = block.ops.len();
-    let info = {
+    {
         let _scope = profile::scope(Activity::Optimize);
-        Analysis::new(&block.ops)
-    };
+        work.info.analyze(&block.ops);
+    }
     let _scope = profile::scope(Activity::Generate);
+    work.places.clear();
+    work.places.resize(count, NOWHERE);
+    work.next.clear();
+    work.next.resize(count, NEVER);
+    work.waiting.clear();
+    work.states.clear();
+    work.cold.clear();
+    let link_start = work.links.len();
+    let origin = work.a.origin;
     let mut gen = Gen {
-        a: Asm::new(origin),
+        a: &mut work.a,
         block,
-        info,
+        info: &work.info,
         opts,
         g: [NO_OPERAND; 16],
         x: [NO_OPERAND; 16],
         lock_g: 0,
         lock_x: 0,
-        places: vec![NOWHERE; count],
-        next: vec![NEVER; count],
+        places: &mut work.places,
+        next: &mut work.next,
         slots: [NO_OPERAND; SLOTS],
-        waiting: Vec::new(),
+        waiting: &mut work.waiting,
+        states: &mut work.states,
         spilled: [NO_OPERAND; SPILLS],
-        cold: Vec::new(),
-        links: Vec::new(),
+        cold: &mut work.cold,
+        links: &mut work.links,
+        first_link,
         i: 0,
         pc: block.pc,
         done: 0,
         mode: Some(block.mode),
         failed: false,
-        marks: Vec::new(),
+        marks: &mut work.marks,
+        graph,
     };
     let bail = gen.a.label();
     gen.a.alu_imm(Alu::Sub, 64, Rm::R(R15), block.insns as i32);
@@ -161,7 +234,7 @@ pub fn compile(block: &Arc<Block>, opts: &Options, origin: usize, first_link: us
     });
     for i in 0..count { gen.operation(i); }
     let cold = gen.a.here() - origin;
-    gen.cold_code(first_link);
+    gen.cold_code(link_start);
     if let Some((at, back)) = taint {
         gen.mark_rare("check for undefined bits");
         let (fresh, clean, slow) = (gen.a.label(), gen.a.label(), gen.a.label());
@@ -219,12 +292,110 @@ pub fn compile(block: &Arc<Block>, opts: &Options, origin: usize, first_link: us
     gen.set_slot(PC, block.pc);
     gen.leave(Reason::Budget);
     if gen.failed { return None; }
-    Some(Unit { code: gen.a.finish(), body, cold, marks: gen.marks, links: gen.links })
+    Some((body, cold))
+}
+
+// Returns None for a block with too many live values
+pub fn compile(
+    work: &mut Workspace,
+    block: &Arc<Block>,
+    opts: &Options,
+    origin: usize,
+    first_link: usize,
+    table: u64,
+) -> Option<Unit> {
+    work.reset(origin);
+    let (body, cold) = emit_block(work, block, opts, first_link, table, None)?;
+    work.a.resolve();
+    Some(Unit { body, cold })
+}
+
+// Compile a loop graph: load pinned guest registers in the prologue, then emit
+// every member block with direct internal jumps and pinned host registers.
+pub fn compile_graph(
+    work: &mut Workspace,
+    members: &[(Arc<Block>, u64)],
+    pinned: &[(usize, Pin)],
+    opts: &Options,
+    origin: usize,
+    first_link: usize,
+) -> Option<Unit> {
+    if members.is_empty() { return None; }
+    work.reset(origin);
+    let mut graph = Graph {
+        pinned: [None; SLOTS],
+        pinned_g: 0,
+        pinned_x: 0,
+        members: Vec::with_capacity(members.len()),
+    };
+    let stride = opts.lanes as i32 * 8;
+    for &(slot, pin) in pinned {
+        match pin {
+            Pin::G(reg) => {
+                debug_assert!(slot < 32);
+                graph.pinned[slot] = Some(pin);
+                graph.pinned_g |= 1 << reg;
+                work.a.load(64, reg, mem(RBP, slot as i32 * stride));
+            }
+            Pin::X(reg) => {
+                debug_assert!(slot >= FP && slot < SLOTS && (slot - FP).is_multiple_of(2));
+                graph.pinned[slot] = Some(pin);
+                graph.pinned_x |= 1 << reg;
+                work.a.vmov_from(64, reg, mem(RBP, slot as i32 * stride));
+            }
+        }
+    }
+    for (block, _) in members {
+        graph.members.push(((block.pc, block.mode), work.a.label()));
+    }
+    work.a.jump(graph.members[0].1);
+
+    for (idx, (block, table)) in members.iter().enumerate() {
+        work.a.bind(graph.members[idx].1);
+        emit_block(work, block, opts, first_link, *table, Some(&graph))?;
+    }
+    work.a.resolve();
+    let cold = work.a.code.len();
+    Some(Unit { body: 0, cold })
 }
 
 impl Gen<'_> {
     fn stride(&self) -> i32 { self.opts.lanes as i32 * 8 }
-    fn slot(&self, slot: usize) -> Rm { mem(RBP, slot as i32 * self.stride()) }
+    fn slot_memory(&self, slot: usize) -> Rm { mem(RBP, slot as i32 * self.stride()) }
+    fn pin(&self, slot: usize) -> Option<Pin> { self.graph?.pinned.get(slot).copied().flatten() }
+    fn slot(&self, slot: usize) -> Rm {
+        match self.pin(slot) {
+            Some(Pin::G(reg)) => Rm::R(reg),
+            Some(Pin::X(_)) => {
+                debug_assert!(false, "slot {slot} is pinned in an XMM register");
+                self.slot_memory(slot)
+            }
+            None => self.slot_memory(slot),
+        }
+    }
+
+    fn spill_pinned(&mut self) {
+        let Some(graph) = self.graph else { return; };
+        for slot in 0..SLOTS {
+            match graph.pinned[slot] {
+                Some(Pin::G(reg)) => self.a.store(64, self.slot_memory(slot), reg),
+                Some(Pin::X(reg)) => self.a.vmov_to(64, self.slot_memory(slot), reg),
+                None => {}
+            }
+        }
+    }
+
+    fn reload_pinned(&mut self, slots: u128) {
+        let Some(graph) = self.graph else { return; };
+        for slot in 0..SLOTS {
+            if slots >> slot & 1 == 0 { continue; }
+            match graph.pinned[slot] {
+                Some(Pin::G(reg)) => self.a.load(64, reg, self.slot_memory(slot)),
+                Some(Pin::X(reg)) => self.a.vmov_from(64, reg, self.slot_memory(slot)),
+                None => {}
+            }
+        }
+    }
 
     // Store a constant into a slot
     fn set_slot(&mut self, slot: usize, val: u64) {
@@ -238,6 +409,7 @@ impl Gen<'_> {
     }
 
     fn leave(&mut self, reason: Reason) {
+        self.spill_pinned();
         self.a.constant(RAX, reason as u64);
         self.a.jump_at(self.opts.thunks.exit);
     }
@@ -271,8 +443,8 @@ impl Gen<'_> {
             Place { x, .. } if x != NONE => Src::X(x),
             Place { spill, .. } if spill != NONE => Src::Spill(spill),
             Place { slot, .. } => {
-                assert!(slot != NONE, "value {val} of operation {} got lost", self.i);
-                Src::Slot(slot)
+                assert!(self.failed || slot != NONE, "value {val} of operation {} got lost", self.i);
+                if slot == NONE { Src::Const(0) } else { Src::Slot(slot) }
             }
         }
     }
@@ -285,7 +457,10 @@ impl Gen<'_> {
             Src::G(from) => self.a.mov(g, from),
             Src::X(x) => self.a.vmov_to(64, Rm::R(g), x),
             Src::Spill(at) => self.a.load(64, g, self.spill_slot(at)),
-            Src::Slot(slot) => self.a.load(64, g, self.slot(slot as usize)),
+            Src::Slot(slot) => match self.pin(slot as usize) {
+                Some(Pin::X(p)) => self.a.vmov_to(64, Rm::R(g), p),
+                _ => self.a.load(64, g, self.slot(slot as usize)),
+            },
             Src::Const(val) => self.a.constant(g, val),
         }
     }
@@ -294,12 +469,37 @@ impl Gen<'_> {
         match from {
             Src::G(g) => self.a.store(64, to, g),
             Src::X(x) => self.a.vmov_to(64, to, x),
+            Src::Slot(s) if matches!(self.pin(s as usize), Some(Pin::X(_))) => {
+                let Some(Pin::X(p)) = self.pin(s as usize) else { unreachable!() };
+                self.a.vmov_to(64, to, p);
+            }
             Src::Const(val) if val as i64 == val as i32 as i64 => self.a.store_imm(64, to, val as i32),
             _ => {
                 self.fetch(RAX, from);
                 self.a.store(64, to, RAX);
             }
         }
+    }
+
+    fn put_slot(&mut self, slot: usize, from: Src) {
+        if let Some(Pin::X(p)) = self.pin(slot) {
+            match from {
+                Src::X(x) => if p != x { self.a.vmovq(p, x); },
+                Src::G(g) => self.a.vmov_from(64, p, Rm::R(g)),
+                Src::Const(0) => self.a.vop(false, 0xEF, p, p, Rm::R(p)),
+                Src::Const(val) => {
+                    self.a.constant(RAX, val);
+                    self.a.vmov_from(64, p, Rm::R(RAX));
+                }
+                Src::Spill(at) => self.a.vmov_from(64, p, self.spill_slot(at)),
+                Src::Slot(s) => match self.pin(s as usize) {
+                    Some(Pin::X(q)) => if p != q { self.a.vmovq(p, q); },
+                    _ => self.a.vmov_from(64, p, self.slot(s as usize)),
+                },
+            }
+            return;
+        }
+        self.put(self.slot(slot), from);
     }
 
     // ---- Register allocation ----
@@ -333,20 +533,25 @@ impl Gen<'_> {
         let place = self.places[old as usize];
         if self.alive(old) && place.g == NONE && place.x == NONE && place.spill == NONE {
             let at = self.new_spill(old);
-            self.a.load(64, RAX, self.slot(slot));
-            self.a.store(64, self.spill_slot(at), RAX);
+            match self.pin(slot) {
+                Some(Pin::X(p)) => self.a.vmov_to(64, self.spill_slot(at), p),
+                _ => {
+                    self.a.load(64, RAX, self.slot(slot));
+                    self.a.store(64, self.spill_slot(at), RAX);
+                }
+            }
         }
         self.places[old as usize].slot = NONE;
     }
 
     // Write a value to its guest register
     fn write_slot(&mut self, slot: usize, val: Val) {
-        self.waiting.retain(|&(at, _)| at as usize != slot);
+        if !self.waiting.is_empty() { self.waiting.retain(|&(at, _)| at as usize != slot); }
         if self.slots[slot] == val { return; }
         // The source may be the very slot that another one needs
         self.vacate_slot(slot);
         let from = self.source(val);
-        self.put(self.slot(slot), from);
+        self.put_slot(slot, from);
         if self.known(val).is_none() && self.places[val as usize].slot == NONE && self.alive(val) {
             self.places[val as usize].slot = slot as u8;
             self.slots[slot] = val;
@@ -373,15 +578,19 @@ impl Gen<'_> {
     }
 
     // Find a register, and evict the value with the most distant use if needed
-    fn pick(&self, regs: &[Val; 16], pool: impl Iterator<Item = u8> + Clone, locked: u16) -> u8 {
+    fn pick(&self, regs: &[Val; 16], pool: impl Iterator<Item = u8> + Clone, locked: u16) -> Option<u8> {
         let free = pool.clone().find(|&r| regs[r as usize] == NO_OPERAND && locked >> r & 1 == 0);
-        free.unwrap_or_else(|| {
-            pool.filter(|&r| locked >> r & 1 == 0).max_by_key(|&r| self.next[regs[r as usize] as usize]).expect("a free register")
+        free.or_else(|| {
+            pool.filter(|&r| locked >> r & 1 == 0).max_by_key(|&r| self.next[regs[r as usize] as usize])
         })
     }
 
     fn alloc_g(&mut self) -> u8 {
-        let g = self.pick(&self.g, G_POOL.into_iter(), self.lock_g);
+        let pinned = self.graph.map_or(0, |g| g.pinned_g);
+        let Some(g) = self.pick(&self.g, G_POOL.into_iter().filter(|&r| pinned >> r & 1 == 0), self.lock_g) else {
+            self.failed = true;
+            return RAX;
+        };
         let old = self.g[g as usize];
         if old != NO_OPERAND {
             if self.places[old as usize].x == NONE { self.save(old); }
@@ -393,7 +602,11 @@ impl Gen<'_> {
     }
 
     fn alloc_x(&mut self) -> u8 {
-        let x = self.pick(&self.x, X_POOL, self.lock_x);
+        let pinned = self.graph.map_or(0, |g| g.pinned_x);
+        let Some(x) = self.pick(&self.x, X_POOL.filter(|&r| pinned >> r & 1 == 0), self.lock_x) else {
+            self.failed = true;
+            return X_TEMP;
+        };
         let old = self.x[x as usize];
         if old != NO_OPERAND {
             if self.places[old as usize].g == NONE { self.save(old); }
@@ -434,7 +647,10 @@ impl Gen<'_> {
             Src::G(g) => self.a.vmov_from(64, x, Rm::R(g)),
             Src::X(_) => unreachable!(),
             Src::Spill(at) => self.a.vmov_from(64, x, self.spill_slot(at)),
-            Src::Slot(slot) => self.a.vmov_from(64, x, self.slot(slot as usize)),
+            Src::Slot(slot) => match self.pin(slot as usize) {
+                Some(Pin::X(p)) => self.a.vmovq(x, p),
+                _ => self.a.vmov_from(64, x, self.slot(slot as usize)),
+            },
             Src::Const(0) => self.a.vop(false, 0xEF, x, x, Rm::R(x)),
             Src::Const(val) => {
                 self.a.constant(RAX, val);
@@ -451,7 +667,9 @@ impl Gen<'_> {
         if self.known(val).is_none() && self.dies(val) {
             match self.source(val) {
                 Src::Spill(at) => return self.spill_slot(at),
-                Src::Slot(slot) => return self.slot(slot as usize),
+                Src::Slot(slot) if !matches!(self.pin(slot as usize), Some(Pin::X(_))) => {
+                    return self.slot(slot as usize);
+                }
                 _ => {}
             }
         }
@@ -493,13 +711,18 @@ impl Gen<'_> {
         self.places[self.i].x = x;
     }
 
-    fn exit_at(&self, pc: u64, finished: u32) -> Exit {
-        let state = self.waiting.iter().map(|&(slot, val)| (slot, self.source(val))).collect();
-        Exit { pc, refund: self.block.insns - finished, state }
+    fn exit_at(&mut self, pc: u64, finished: u32) -> Exit {
+        let start = self.states.len() as u32;
+        for at in 0..self.waiting.len() {
+            let (slot, val) = self.waiting[at];
+            let src = self.source(val);
+            self.states.push((slot, src));
+        }
+        Exit { pc, refund: self.block.insns - finished, start, end: self.states.len() as u32 }
     }
 
     // The exit that repeats the current instruction
-    fn retry(&self) -> Exit { self.exit_at(self.pc, self.done - 1) }
+    fn retry(&mut self) -> Exit { self.exit_at(self.pc, self.done - 1) }
 
     // ---- Operations ----
 
@@ -530,8 +753,11 @@ impl Gen<'_> {
             self.next[val as usize] = next;
             if next == NEVER { self.release(val); }
         }
-        let expired: Vec<u8> = self.info.expiries(i).collect();
-        if !expired.is_empty() { self.waiting.retain(|(slot, _)| !expired.contains(slot)); }
+        if !self.waiting.is_empty() {
+            let mut expired = 0u128;
+            for slot in self.info.expiries(i) { expired |= 1 << slot; }
+            if expired != 0 { self.waiting.retain(|&(slot, _)| expired >> slot & 1 == 0); }
+        }
     }
 
     fn emit(&mut self, op: &Op) {
@@ -555,7 +781,7 @@ impl Gen<'_> {
                 let slot = op.imm as usize;
                 if slot == MODE { self.mode = self.known(op.a); }
                 if self.info.waits[self.i] {
-                    self.waiting.retain(|&(at, _)| at as usize != slot);
+                    if !self.waiting.is_empty() { self.waiting.retain(|&(at, _)| at as usize != slot); }
                     self.waiting.push((slot as u8, op.a));
                     return;
                 }
@@ -705,11 +931,13 @@ impl Gen<'_> {
             }
             Select => {
                 let test = self.condition(op.a);
+                let cond = self.decide(test);
+                self.lock_g = 0;
+                self.lock_x = 0;
                 let (b, g) = if op.b == op.c { (self.use_rm(op.b), self.take(op.b)) } else {
                     let b = self.use_g(op.b);
                     (Rm::R(b), self.take(op.c))
                 };
-                let cond = self.decide(test);
                 self.a.cmov(cond, 64, g, b);
                 self.define_g(g);
             }
@@ -797,7 +1025,7 @@ impl Gen<'_> {
                 self.a.jump_if(cond, at);
                 let mode = if op.code == Leave && op.c as u64 != KEEP_MODE { Some(op.c as u64) } else { self.mode };
                 let changes = mode != self.mode;
-                self.cold.push(Cold::Go { at, target: op.imm, mode, changes, edge: taken, exit });
+                self.cold.push(Cold::Go { at, from: self.pc, target: op.imm, mode, changes, edge: taken, exit });
                 if let Some(index) = passed { self.count_edge(index); }
             }
             Trap => {
@@ -814,10 +1042,11 @@ impl Gen<'_> {
                 match mode {
                     Some(mode) => {
                         if self.mode != Some(mode) { self.set_slot(MODE, mode); }
-                        self.link(op.imm, mode);
+                        self.link(self.pc, op.imm, mode);
                     }
                     None => {
                         self.set_slot(PC, op.imm);
+                        self.spill_pinned();
                         self.a.jump_at(self.opts.thunks.dispatch);
                     }
                 }
@@ -1412,16 +1641,43 @@ impl Gen<'_> {
             self.count_at(counter, None);
         }
         self.set_slot(JUMP_SOURCE, self.pc);
+        self.spill_pinned();
         if self.opts.has_modes {
             self.a.jump_at(self.opts.thunks.dispatch);
             return;
         }
-        emit_dispatch(&mut self.a, self.opts, target);
+        emit_dispatch(self.a, self.opts, target);
     }
 
-    // Continue at a known block
-    fn link(&mut self, pc: u64, mode: u64) {
-        self.links.push(Link { at: self.a.here() + 1, pc, mode });
+    // Go on at a known block from the instruction at `from`
+    fn link(&mut self, from: u64, pc: u64, mode: u64) {
+        if let Some(graph) = self.graph {
+            if let Some(&(_, label)) = graph.members.iter().find(|&&(key, _)| key == (pc, mode)) {
+                self.a.jump(label);
+                return;
+            }
+            self.spill_pinned();
+        } else if self.opts.hot != 0 && pc <= from {
+            // Count the rounds of a loop. The first jump leads to the counter, until
+            // the engine has decided about a graph and lets it skip the rest.
+            let index = ((pc ^ (from << 1)).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 52) as usize & (HOT_SIZE - 1);
+            let (count, hot) = (self.a.label(), self.a.label());
+            let detour = self.a.here() + 1;
+            self.a.jump(count);
+            self.a.bind(count);
+            self.a.constant(RAX, self.opts.hot + 4 * index as u64);
+            self.a.alu_imm(Alu::Sub, 32, mem(RAX, 0), 1);
+            self.a.jump_if(Cond::Equal, hot);
+            let number = self.first_link + self.links.len();
+            self.links.push(Link { at: self.a.here() + 1, pc, mode, detour });
+            self.a.jump_at(0);
+            self.a.bind(hot);
+            self.set_slot(PC, pc);
+            self.a.constant(RDX, number as u64);
+            self.leave(Reason::Hot);
+            return;
+        }
+        self.links.push(Link { at: self.a.here() + 1, pc, mode, detour: 0 });
         // The engine fills in the distance once the target exists
         self.a.jump_at(0);
     }
@@ -1440,16 +1696,18 @@ impl Gen<'_> {
         };
         debug_assert!(matches!(following.code, Code::Insn | Code::Jump | Code::JumpTo), "{:?} after a helper", following.code);
         let failed = self.block.insns - (self.done - 1);
+        self.spill_pinned();
         self.a.constant(RAX, helper as *const crate::il::Helper as u64);
         self.a.lea(64, RDX, mem(R15, failed as i32));
         self.a.call_at(self.opts.thunks.helper);
+        self.reload_pinned(helper.writes);
         self.a.test(32, Rm::R(RAX), RAX);
         let at = self.a.label();
         self.a.jump_if(Cond::NotEqual, at);
         let refund = self.block.insns - self.done;
         // A register decides where the block goes on, so it cannot stop here
         let back = (following.code == Code::JumpTo).then(|| self.a.bound_label());
-        self.cold.push(Cold::Helper { at, back, done: Exit { pc: next, refund, state: Vec::new() }, failed, mode });
+        self.cold.push(Cold::Helper { at, back, done: Exit { pc: next, refund, start: 0, end: 0 }, failed, mode });
         if helper.writes >> MODE & 1 != 0 { self.mode = None; }
     }
 
@@ -1459,12 +1717,15 @@ impl Gen<'_> {
         let call = self.known(op.b).expect("the lifter names the allocation function");
         debug_assert!(self.waiting.is_empty());
         self.set_slot(PC, self.pc);
+        self.spill_pinned();
         self.a.constant(RAX, &crate::heap::HEAP_HELPERS[call as usize] as *const crate::il::Helper as u64);
         self.a.lea(64, RDX, mem(R15, 1));
         self.a.call_at(self.opts.thunks.helper);
+        self.reload_pinned(!0);
         self.a.test(32, Rm::R(RAX), RAX);
         let unusual = self.a.label();
         self.a.jump_if(Cond::NotEqual, unusual);
+        self.spill_pinned();
         self.a.jump_at(self.opts.thunks.dispatch);
         self.a.bind(unusual);
         // An error leaves the call unfinished. Otherwise undefined bits remain
@@ -1481,17 +1742,20 @@ impl Gen<'_> {
     // ---- Rare cases ----
 
     // Do the register writes that the block still owes
-    fn settle(&mut self, exit: &Exit) {
+    fn settle(&mut self, exit: Exit) {
+        let (start, end) = (exit.start as usize, exit.end as usize);
         // First read all slots, because the writes below may change them
         let mut pushed = 0;
-        for &(_, from) in &exit.state {
-            if let Src::Slot(slot) = from {
-                self.a.load(64, RAX, self.slot(slot as usize));
+        for at in start..end {
+            let (_, from) = self.states[at];
+            if let Src::Slot(_) = from {
+                self.fetch(RAX, from);
                 self.a.push(RAX);
                 pushed += 1;
             }
         }
-        for &(slot, from) in &exit.state {
+        for at in start..end {
+            let (slot, from) = self.states[at];
             let from = match from {
                 Src::Slot(_) => continue,
                 Src::Spill(at) => {
@@ -1500,26 +1764,29 @@ impl Gen<'_> {
                 }
                 _ => from,
             };
-            self.put(self.slot(slot as usize), from);
+            self.put_slot(slot as usize, from);
         }
-        for &(slot, from) in exit.state.iter().rev() {
+        for at in (start..end).rev() {
+            let (slot, from) = self.states[at];
             if let Src::Slot(_) = from {
                 self.a.pop(RAX);
-                self.a.store(64, self.slot(slot as usize), RAX);
+                self.put_slot(slot as usize, Src::G(RAX));
             }
         }
         if exit.refund != 0 { self.a.alu_imm(Alu::Add, 64, Rm::R(R15), exit.refund as i32); }
     }
 
     // Let the interpreter repeat an instruction
-    fn give_up(&mut self, exit: &Exit) {
+    fn give_up(&mut self, exit: Exit) {
         self.settle(exit);
         self.set_slot(PC, exit.pc);
         self.leave(Reason::Interpret);
     }
 
-    fn cold_code(&mut self, first_link: usize) {
-        for cold in std::mem::take(&mut self.cold) {
+    fn cold_code(&mut self, link_start: usize) {
+        let count = self.cold.len();
+        for at in 0..count {
+            let cold = self.cold[at];
             self.mark_rare(match &cold {
                 Cold::Load { .. } => "load", Cold::Store { .. } => "store", Cold::Go { .. } => "exit of the block",
                 Cold::Trap { .. } => "trap", Cold::Edge { .. } => "edge", Cold::FixNan { .. } => "NaN",
@@ -1537,7 +1804,7 @@ impl Gen<'_> {
                     if into.x != NONE { self.a.vmov_from(64, into.x, Rm::R(RAX)) } else { self.extended_load(into.g, Rm::R(RAX), w, extend) }
                     self.a.jump(back);
                     self.a.bind(failed);
-                    self.give_up(&exit);
+                    self.give_up(exit);
                 }
                 Cold::Store { slow, back, fresh, addr, val, w, exit } => {
                     if let Some(fresh) = fresh {
@@ -1557,17 +1824,18 @@ impl Gen<'_> {
                     self.fetch(RDX, val);
                     self.a.call_at(self.opts.thunks.store[w.trailing_zeros() as usize - 3]);
                     self.a.jump_if(Cond::AboveEqual, back);
-                    self.give_up(&exit);
+                    self.give_up(exit);
                 }
-                Cold::Go { at, target, mode, changes, edge, exit } => {
+                Cold::Go { at, from, target, mode, changes, edge, exit } => {
                     self.a.bind(at);
-                    self.settle(&exit);
+                    self.settle(exit);
                     if let (true, Some(mode)) = (changes, mode) { self.set_slot(MODE, mode); }
                     if let Some(index) = edge { self.count_edge(index); }
                     match mode {
-                        Some(mode) => self.link(target, mode),
+                        Some(mode) => self.link(from, target, mode),
                         None => {
                             self.set_slot(PC, target);
+                            self.spill_pinned();
                             self.a.jump_at(self.opts.thunks.dispatch);
                         }
                     }
@@ -1575,7 +1843,7 @@ impl Gen<'_> {
                 Cold::Trap { at, stop, operand, exit } => {
                     self.a.bind(at);
                     self.put(self.slot(EXIT_ARG), operand);
-                    self.settle(&exit);
+                    self.settle(exit);
                     self.set_slot(PC, exit.pc);
                     self.a.constant(RDX, stop);
                     self.leave(Reason::Stop);
@@ -1628,7 +1896,7 @@ impl Gen<'_> {
                     self.a.alu_imm(Alu::Add, 64, Rm::R(R15), failed as i32);
                     self.leave(Reason::Error);
                     self.a.bind(finished);
-                    self.settle(&done);
+                    self.settle(done);
                     self.set_slot(PC, done.pc);
                     if let Some(mode) = mode { if self.mode_changed(mode) { self.set_slot(MODE, mode); } }
                     self.leave(Reason::Continue);
@@ -1636,8 +1904,8 @@ impl Gen<'_> {
             }
         }
         self.mark_rare("edge");
-        for cold in std::mem::take(&mut self.cold) {
-            let Cold::Edge { at, back, counter } = cold else { unreachable!() };
+        for at in count..self.cold.len() {
+            let Cold::Edge { at, back, counter } = self.cold[at] else { unreachable!() };
             self.a.bind(at);
             // Moves leave the carry clear for the list
             self.a.store_imm(8, counter, SATURATED as i32);
@@ -1645,9 +1913,9 @@ impl Gen<'_> {
         }
         // Links that have no target yet ask the engine for it
         self.mark_rare("link");
-        for at in 0..self.links.len() {
+        for at in link_start..self.links.len() {
             let stub = self.a.here();
-            self.a.constant(RDX, (first_link + at) as u64);
+            self.a.constant(RDX, (self.first_link + at) as u64);
             self.leave(Reason::Link);
             let field = self.links[at].at;
             let distance = (stub as i64 - (field + 4) as i64) as i32;

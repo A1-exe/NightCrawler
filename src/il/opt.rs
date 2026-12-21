@@ -22,6 +22,7 @@ pub enum Plan {
     Alias,
 }
 
+#[derive(Default)]
 pub struct Analysis {
     pub plan: Vec<Plan>,
     // Values that each operation reads, with the position of their next use
@@ -38,27 +39,44 @@ pub struct Analysis {
     expiries: Vec<(u32, u8)>,
     // Whether the floating-point or packed unit wants a result
     pub for_vectors: Vec<bool>,
+    // Scratch buffers reused across blocks
+    exits: Vec<u32>,
+    held: Vec<(u32, Val)>,
+    users: Vec<u32>,
+    user: Vec<u32>,
+    for_numbers: Vec<bool>,
 }
 
 impl Analysis {
     pub fn new(ops: &[Op]) -> Self {
+        let mut info = Self::default();
+        info.analyze(ops);
+        info
+    }
+
+    pub fn analyze(&mut self, ops: &[Op]) {
         let count = ops.len();
-        let mut plan = vec![Plan::Emit; count];
-        let mut waits = vec![false; count];
-        let mut expiries = Vec::new();
+        self.plan.clear();
+        self.plan.resize(count, Plan::Emit);
+        self.waits.clear();
+        self.waits.resize(count, false);
+        self.expiries.clear();
 
         // Last operation before each position that may leave the block
-        let mut exits = Vec::with_capacity(count);
+        self.exits.clear();
+        self.exits.reserve(count);
         let mut last = NEVER;
         for (i, op) in ops.iter().enumerate() {
-            exits.push(last);
+            self.exits.push(last);
             if op.code.may_exit() { last = i as u32; }
         }
 
         // Values that an exit still needs, by position
-        let mut held: Vec<(u32, Val)> = Vec::new();
-        let mut users = vec![0u32; count];
-        let mut user = vec![NEVER; count];
+        self.held.clear();
+        self.users.clear();
+        self.users.resize(count, 0);
+        self.user.clear();
+        self.user.resize(count, NEVER);
         let mut later = [NEVER; SLOTS];
         for i in (0..count).rev() {
             let op = &ops[i];
@@ -68,34 +86,35 @@ impl Analysis {
                     let slot = op.imm as usize;
                     let next = std::mem::replace(&mut later[slot], i as u32);
                     if next != NEVER {
-                        let exit = exits[next as usize];
+                        let exit = self.exits[next as usize];
                         if exit == NEVER || exit < i as u32 {
-                            plan[i] = Plan::Skip;
+                            self.plan[i] = Plan::Skip;
                             continue;
                         }
-                        waits[i] = true;
-                        held.push((exit, op.a));
-                        expiries.push((exit, slot as u8));
+                        self.waits[i] = true;
+                        self.held.push((exit, op.a));
+                        self.expiries.push((exit, slot as u8));
                     }
                 }
-                _ if !op.is_needed() && users[i] == 0 => {
-                    plan[i] = Plan::Skip;
+                _ if !op.is_needed() && self.users[i] == 0 => {
+                    self.plan[i] = Plan::Skip;
                     continue;
                 }
                 _ => {}
             }
             for val in op.operands().into_iter().filter(|&v| v != NO_OPERAND) {
-                users[val as usize] += 1;
-                user[val as usize] = i as u32;
+                self.users[val as usize] += 1;
+                self.user[val as usize] = i as u32;
             }
         }
         // A held value must survive in its own right
-        for &(_, val) in &held { users[val as usize] += 1; }
+        for &(_, val) in &self.held { self.users[val as usize] += 1; }
 
-        let mut extend = vec![0; count];
+        self.extend.clear();
+        self.extend.resize(count, 0);
         for i in 0..count {
-            if users[i] != 1 || plan[i] != Plan::Emit { continue; }
-            let (op, at) = (&ops[i], user[i]);
+            if self.users[i] != 1 || self.plan[i] != Plan::Emit { continue; }
+            let (op, at) = (&ops[i], self.user[i]);
             let by = &ops[at as usize];
             let val = i as Val;
             match op.code {
@@ -106,51 +125,56 @@ impl Analysis {
                         Code::Select => by.a == val && by.b != val && by.c != val,
                         _ => false,
                     };
-                    if fits { plan[i] = Plan::Fused; }
+                    if fits { self.plan[i] = Plan::Fused; }
                 }
-                Code::Add if op.w >= 32 && matches!(by.code, Code::Load | Code::Store) && by.a == val => plan[i] = Plan::Fused,
+                Code::Add if op.w >= 32 && matches!(by.code, Code::Load | Code::Store) && by.a == val => self.plan[i] = Plan::Fused,
                 Code::Load if by.code == Code::Sext && by.w == op.w => {
-                    extend[i] = by.imm as u8;
-                    plan[at as usize] = Plan::Alias;
+                    self.extend[i] = by.imm as u8;
+                    self.plan[at as usize] = Plan::Alias;
                 }
                 _ => {}
             }
         }
 
-        held.sort_unstable();
-        let mut next = vec![NEVER; count];
-        let mut uses = Vec::with_capacity(count * 2);
-        let mut ranges = vec![0; count + 1];
-        let mut for_vectors = vec![false; count];
-        let mut for_numbers = vec![false; count];
+        self.held.sort_unstable();
+        self.first_use.clear();
+        self.first_use.resize(count, NEVER);
+        self.uses.clear();
+        self.ranges.clear();
+        self.ranges.resize(count + 1, 0);
+        self.for_vectors.clear();
+        self.for_vectors.resize(count, false);
+        self.for_numbers.clear();
+        self.for_numbers.resize(count, false);
         for i in (0..count).rev() {
-            let start = uses.len();
+            let start = self.uses.len();
+            let uses = &mut self.uses;
+            let first_use = &mut self.first_use;
             let mut add = |val: Val| {
-                if !uses[start..].iter().any(|&(other, _)| other == val) { uses.push((val, next[val as usize])); }
+                if !uses[start..].iter().any(|&(other, _)| other == val) { uses.push((val, first_use[val as usize])); }
             };
-            while held.last().is_some_and(|&(at, _)| at == i as u32) { add(held.pop().unwrap().1); }
+            while self.held.last().is_some_and(|&(at, _)| at == i as u32) { add(self.held.pop().unwrap().1); }
             let op = &ops[i];
-            if matches!(plan[i], Plan::Emit | Plan::Alias) {
+            if matches!(self.plan[i], Plan::Emit | Plan::Alias) {
                 let vector = op.code.is_vector() || op.code == Code::Set && op.imm as usize >= FP;
                 for val in op.operands().into_iter().filter(|&v| v != NO_OPERAND) {
-                    if plan[val as usize] == Plan::Fused {
+                    if self.plan[val as usize] == Plan::Fused {
                         for inner in ops[val as usize].operands().into_iter().filter(|&v| v != NO_OPERAND) {
                             add(inner);
-                            if ops[val as usize].code.is_vector() { for_vectors[inner as usize] = true } else { for_numbers[inner as usize] = true }
+                            if ops[val as usize].code.is_vector() { self.for_vectors[inner as usize] = true } else { self.for_numbers[inner as usize] = true }
                         }
                     } else {
                         add(val);
-                        if vector { for_vectors[val as usize] = true } else { for_numbers[val as usize] = true }
+                        if vector { self.for_vectors[val as usize] = true } else { self.for_numbers[val as usize] = true }
                     }
                 }
             }
-            for &(val, _) in &uses[start..] { next[val as usize] = i as u32; }
-            ranges[i] = uses.len() as u32;
+            for &(val, _) in &self.uses[start..] { self.first_use[val as usize] = i as u32; }
+            self.ranges[i] = self.uses.len() as u32;
         }
         // `uses` came out back to front: operation i owns ranges[i + 1]..ranges[i]
-        for (vector, number) in for_vectors.iter_mut().zip(&for_numbers) { *vector &= !number; }
-        expiries.sort_unstable();
-        Self { plan, uses, ranges, first_use: next, extend, waits, expiries, for_vectors }
+        for (vector, number) in self.for_vectors.iter_mut().zip(&self.for_numbers) { *vector &= !number; }
+        self.expiries.sort_unstable();
     }
 
     // Values that operation `i` reads, and where each one finds its next reader
@@ -254,5 +278,45 @@ mod tests {
         assert_eq!((info.plan[less as usize], info.plan[again as usize]), (Plan::Fused, Plan::Emit));
         let branch = block.ops.iter().position(|op| op.code == Code::Branch).unwrap();
         assert_eq!(info.uses(branch), [(x, again), (y, again)]);
+    }
+
+    #[test]
+    fn narrow_ops_strip_redundant_extensions_and_masks() {
+        let mut b = Builder::new(64);
+        b.begin(0);
+        let (x, y) = (b.get(1), b.get(2));
+        // Chained Zext, Sext and And that preserve the low 16 bits
+        let zx = b.zext(32, x);
+        let sx = b.sext(32, 64, zx);
+        let masked = b.and_c(sx, 0x1_0000_FFFF);
+        let sy = b.sext(16, 64, y);
+        let sum = b.add(16, masked, sy);
+        assert_eq!((b.ops[sum as usize].a, b.ops[sum as usize].b), (x, y));
+
+        let diff = b.sub(16, masked, sy);
+        assert_eq!((b.ops[diff as usize].a, b.ops[diff as usize].b), (x, y));
+
+        let prod = b.alu(Code::Mul, 16, masked, sy);
+        assert_eq!((b.ops[prod as usize].a, b.ops[prod as usize].b), (x, y));
+
+        // Shl strips `a` only, never `b`
+        let shl = b.alu(Code::Shl, 16, masked, sy);
+        assert_eq!((b.ops[shl as usize].a, b.ops[shl as usize].b), (x, sy));
+
+        // Zext and Sext strip chains too
+        let z16 = b.zext(16, masked);
+        assert_eq!((b.ops[z16 as usize].code, b.ops[z16 as usize].a), (Code::Zext, x));
+        let s16 = b.sext(16, 64, masked);
+        assert_eq!((b.ops[s16 as usize].code, b.ops[s16 as usize].a), (Code::Sext, x));
+
+        // Narrower extensions and partial masks stay intact
+        let narrow = b.zext(8, x);
+        let partial = b.and_c(y, 0xFFFE);
+        let kept = b.add(16, narrow, partial);
+        assert_eq!((b.ops[kept as usize].a, b.ops[kept as usize].b), (narrow, partial));
+
+        // Shifting by zero still clears upper bits after stripping
+        let shl0 = b.shl(16, sx, 0);
+        assert_eq!((b.ops[shl0 as usize].code, b.ops[shl0 as usize].w, b.ops[shl0 as usize].a), (Code::Zext, 16, x));
     }
 }

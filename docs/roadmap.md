@@ -1,6 +1,6 @@
 # Roadmap
 
-**Status:** Step 3, graphs as a second tier, is in progress. Next action: build hot loops into graphs that keep guest registers in host registers.
+**Status:** Step 4, the vector engine, is in progress. Next action: build the group scheduler, then the AVX2 code generator, and get both correct before any tuning.
 
 NightCrawler runs programs for RISC-V, ARM, x86 and MIPS, each with 32 and 64 bits, on an interpreter and a scalar JIT. The work ahead makes it faster. Six steps lead there, in this order, and each one ends with numbers that a command can check.
 
@@ -117,6 +117,28 @@ Today's blocks stay for cold code. A hot block becomes a graph with branches, jo
 
 Done when all tests and `--engine verify` pass, and `bench/bench.c` moves from 1.8 toward 3.5 billion instructions per second without a slower Lua script.
 
+**Outcome.** Hot loops now run as graphs that keep up to eight guest registers in host registers, and all tests and `--engine verify` pass. The step misses its speed target of 3.5 billion instructions per second by almost half: `bench/bench.c` reaches 1.8 billion at best and 1.55 billion at the median of nine runs, against 1.6 and 1.5 billion for the build before, measured in alternation on a busy machine. [il.md](il.md#graphs) describes the design and lists what the directive asks for and this step leaves out.
+
+Best user time of seven alternating runs, on programs and libraries built for rv64gc:
+
+| Program | Before | After |
+| --- | --- | --- |
+| Integer loop of `bench/bench.c` alone | 0.272 s | 0.258 s |
+| Floating-point loop alone | 0.333 s | 0.271 s |
+| Recursive `fib(37)` | 0.224 s | 0.254 s |
+| `bench/bench.c` | 0.092 s | 0.088 s |
+| Lua script | 0.115 s | 0.103 s |
+
+Loops with a chain of floating-point additions gain the most, because the running sum no longer travels through memory. The integer loop already ran at about one cycle per instruction. Recursion loses 13%: the calls of `fib` form no graph, and I have not traced what slows them down. The whole benchmark spends about 71% of its time in translated code, and translation takes most of the rest.
+
+Shorter translation became the second half of this step. The assembler, the optimizer and the register allocator now reuse their memory between blocks and write whole instructions at once. On the Lua script, the best of seven runs went from 63,400 to 33,200 cycles per block for emission, from 21,000 to 15,400 for optimizing, and from 34,100 to 32,100 for lifting. That pays for the graphs, and the Lua script gets faster rather than slower.
+
+The JSON parser reached a median of 34,190 cases per second against 31,250 before, and 35,390 against 32,150 with Ubuntu's library. The machine ran slower on the day of this comparison than for step 2, so only the ratios of 1.09 and 1.10 count. Translated code takes 61% of the parser's time, up from 56%.
+
+`--profile places` used to abort about one run in 60 with an error from glibc's allocator. Its signal handler touched a thread-local value with a destructor, whose registration allocates memory, and it passed `sigaction` a structure in the kernel's layout instead of glibc's. After the fix, 2,300 sampled runs finished without a failure.
+
+The first target therefore stays open. Further work on it waits until all steps function and one profile of the whole system shows what costs the most.
+
 ## 4. Vector engine
 
 One engine runs 1 to N lanes: four of 64 bits, or eight of 32 bits for guests of that size. [vector.md](vector.md) holds the design.
@@ -140,16 +162,18 @@ Each of these waits for a measurement:
 
 All numbers come from one thread of a Ryzen 7 5800X, which supports AVX2 but not AVX-512.
 
-| Measurement | `f038d0e` | Step 1 | Step 2 | rv64gc baseline | Target |
-| --- | --- | --- | --- | --- | --- |
-| JSON parser, cases per second | 19,000 | 18,960 | 43,270 | 46,700 | 37,500 |
-| JSON parser, share of translated code | 44% | 43% | 45% | 56% | 75% |
-| `bench/bench.c`, instructions per second | 1.8 billion | 1.8 billion | 1.8 billion | 1.8 billion | 3.5 billion |
-| Lua script, seconds | 0.12 | 0.16 | 0.16 | 0.155 | |
-| Lua script, share of translation | | 59% | 58% | 60% | |
-| Translated code per guest instruction | 51 bytes | 50 bytes | 59 bytes | 64 bytes | |
+| Measurement | `f038d0e` | Step 1 | Step 2 | rv64gc baseline | Baseline again | Step 3 | Target |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| JSON parser, cases per second | 19,000 | 18,960 | 43,270 | 46,700 | 31,250 | 34,190 | 37,500 |
+| JSON parser, share of translated code | 44% | 43% | 45% | 56% | | 61% | 75% |
+| `bench/bench.c`, instructions per second | 1.8 billion | 1.8 billion | 1.8 billion | 1.8 billion | 1.6 billion | 1.8 billion | 3.5 billion |
+| Lua script, seconds | 0.12 | 0.16 | 0.16 | 0.155 | 0.115 | 0.103 | |
+| Lua script, share of translation | | 59% | 58% | 60% | 65% | 55% | |
+| Translated code per guest instruction | 51 bytes | 50 bytes | 59 bytes | 64 bytes | | 65 bytes | |
 
 The rv64gc baseline uses the build that ends step 2, with programs and libraries from `tests/rv64gc_sysroot.sh`. The steps from here on compare against it.
+
+"Baseline again" repeats that build on the day of step 3, in alternation with the new one. Other programs ran at the same time, and the same build handled a third fewer cases than before. The baseline's Lua and `bench/bench.c` runs also carried about 10 milliseconds for reading a C library full of debug information, which `tests/rv64gc_sysroot.sh` now strips. The last two columns give the best of several runs for Lua, as user time, and for `bench/bench.c`.
 
 The Lua script is `t.lua` from the test programs, run with `--uninit off` on Lua 5.4.7 for RISC-V. A build of `f038d0e` takes 0.16 seconds for it as well, so the 0.12 seconds of the plan came from another setup.
 

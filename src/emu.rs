@@ -7,7 +7,7 @@ use crate::files::{FileType, Files};
 use crate::hash::FastMap;
 use crate::heap::HeapCall;
 use crate::il::interp::Scratch;
-use crate::il::{Block, Stop};
+use crate::il::{Block, Builder, Stop};
 use crate::jit::Engine;
 use crate::lift;
 use crate::mmu::{Mmu, MmuError, Perm, PermBit, UninitMode, VirtAddr};
@@ -93,6 +93,9 @@ pub struct Blocks {
     version: u64,
     current: FastMap<(u64, u64), Arc<Block>>,
     others: FastMap<u64, FastMap<(u64, u64), Arc<Block>>>,
+    // Reused across lifts so finished blocks stay exact-sized
+    builder: Builder,
+    seen: Vec<(u64, u64)>,
 }
 
 impl Blocks {
@@ -400,15 +403,25 @@ impl Emulator {
         }
     }
 
-    // The translation of the code at the program counter
-    pub fn translation(&mut self) -> Result<Arc<Block>, EmuExit> {
+    // The translation of the code at a specific program counter and mode
+    pub fn translation_at(&mut self, pc: u64, mode: u64) -> Result<Arc<Block>, EmuExit> {
         self.blocks.select(self.memory.code_version);
-        let key = (self.pc(), self.regs.get(MODE));
+        let key = (pc, mode);
         if let Some(block) = self.blocks.current.get(&key) { return Ok(block.clone()); }
         let _scope = profile::scope(Activity::Lift);
-        let block = Arc::new(lift::lift(self, key.0, key.1)?);
+        let mut builder = std::mem::take(&mut self.blocks.builder);
+        let mut seen = std::mem::take(&mut self.blocks.seen);
+        let result = lift::lift(self, key.0, key.1, &mut builder, &mut seen);
+        self.blocks.builder = builder;
+        self.blocks.seen = seen;
+        let block = Arc::new(result?);
         self.blocks.current.insert(key, block.clone());
         Ok(block)
+    }
+
+    // The translation of the code at the program counter
+    pub fn translation(&mut self) -> Result<Arc<Block>, EmuExit> {
+        self.translation_at(self.pc(), self.regs.get(MODE))
     }
 
     // Run until the guest needs attention. The program counter then still points

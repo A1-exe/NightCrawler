@@ -97,14 +97,16 @@ The interpreter follows these bits. Translated code keeps running while register
 
 ## Graphs
 
-Step 3 of [roadmap.md](roadmap.md) adds graphs as a second tier. Blocks stay for code that runs a few times, and a block that runs often becomes part of a graph.
+Graphs form the second tier. Every block starts in the first tier, and a loop that runs often becomes a graph: the blocks of the loop, compiled as one unit that keeps its busiest guest registers in host registers. `src/jit/graph.rs` chooses the blocks and registers, and `src/jit/scalar.rs` generates the code.
 
-**Shape.** A graph holds blocks with branches, joins and loops between them. Its blocks need not start at guest addresses, so repeated instructions and instrumentation can use internal loops. A call ends the graph and its return address starts another one. Only small callees, under a fixed limit, join the graph of their caller.
+**When a graph forms.** A jump to an earlier address, or to the block's own start, first runs through a counter. After 1,000 rounds the engine tries to build a graph for the target. It then patches the counter away, whatever the outcome, so the edge costs nothing extra from there on.
 
-**Registers.** Guest registers stay in host registers across blocks and loop back edges. The first version propagates values along the dominator tree, and the second adds block parameters at loop heads. Spilling exists from the first version on: the value whose next use lies farthest away goes to memory. Tests cover values that live across a back edge.
+**Shape.** The engine collects up to 16 blocks from the target and keeps those that lead back to it. Three kinds of code stay in the first tier: blocks that change the guest's mode, loops through indirect jumps, and loops that contain a recursive call. The jumps between members become plain host jumps. A patch of the first-tier entry then sends every visitor of the loop's start to the graph.
 
-**Exits.** Every exit carries the list of guest registers that it must write back. Tests check faults, system calls and helpers in the middle of a graph for stale registers.
+**Registers.** Up to four general registers and the low halves of up to four floating-point registers stay in host registers for the whole graph. The engine picks those with the most reads and writes on paths that stay in the loop, and each needs at least two. All other guest registers live in their slots between blocks, as in the first tier. Values inside a block share the remaining host registers, and the allocator spills the value whose next use lies farthest away.
 
-**Passes.** Each pass stays small, and the passes repeat until nothing changes. Tables indexed by number replace hash maps. Debug builds validate each graph after every pass.
+**Exits.** Every way out of a graph writes the registers back first: side exits, faults, system calls, and the exits to the interpreter. A call to a helper writes back the kept registers that the helper reads, and loads those that it wrote afterwards. `tests/guest/loops.c` covers values that live across back edges, nested loops, and loops with function calls, heap calls and system calls. `tests/guest/loop_fault.c` faults inside a graph.
 
-**Checks.** `--engine verify` compares optimized and unoptimized graphs at every exit. `--profile on` reports the time of lifting, optimizing, register allocation and emission, because a short Lua script spends 77 of its 120 milliseconds on translation.
+**Checks.** `--engine verify` repeats each run between two exits in the interpreter and compares all registers and memory, graphs included. `--profile on` counts the graphs and reports the time that building them takes.
+
+**Missing parts.** The original directive also asks for values that move along the dominator tree, parameters for more than the kept registers at loop heads, small callees inside the graph of their caller, internal loops for repeated instructions, and optimizer passes that repeat until nothing changes. None of these exists. Each optimization still sees one block at a time, and verification compares graphs with the interpreter rather than with an unoptimized graph.

@@ -73,6 +73,31 @@ fn check_against_qemu(source: &str) {
 #[test] fn cpp_runtime_matches_qemu() { check_against_qemu("exceptions.cpp"); }
 #[test] fn allocation_functions_match_qemu() { check_against_qemu("heap.c"); }
 #[test] fn threads_and_signals_match_qemu() { check_against_qemu("threads.c"); }
+#[test] fn loops_match_qemu() { check_against_qemu("loops.c"); }
+
+#[test]
+fn loops_match_under_verify() {
+    if !tools_present() { return; }
+    let program = compile("loops.c", &["-O2"]);
+    let expected = run(Command::new("qemu-riscv64").args(["-cpu", "max", "-L", SYSROOT]).arg(&program), b"");
+    assert_eq!(expected.status.code(), Some(0), "QEMU failed on loops.c");
+    let actual = run(Command::new(NIGHTCRAWLER).args(["run", "--engine", "verify"]).arg(&program), b"");
+    let context = format!("loops.c verify: {}", String::from_utf8_lossy(&actual.stderr));
+    assert_eq!(String::from_utf8_lossy(&actual.stdout), String::from_utf8_lossy(&expected.stdout), "{context}");
+    assert_eq!(actual.status.code(), expected.status.code(), "{context}");
+}
+
+#[test]
+fn faults_leave_hot_loops_intact() {
+    if !tools_present() { return; }
+    let program = compile("loop_fault.c", &["-O2"]);
+    let reports = ["interpreter", "jit", "verify"].map(|engine| {
+        let result = run(Command::new(NIGHTCRAWLER).args(["run", "--engine", engine]).arg(&program), b"");
+        assert_eq!(result.status.code(), Some(139), "{engine}: {}", String::from_utf8_lossy(&result.stderr));
+        String::from_utf8_lossy(&result.stderr).into_owned()
+    });
+    assert!(reports[0].contains("ReadFault") && reports.iter().all(|report| *report == reports[0]), "{reports:?}");
+}
 
 // QEMU really creates files, so each run needs a fresh directory. NightCrawler
 // must leave no trace of the same calls.

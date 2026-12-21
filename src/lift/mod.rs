@@ -32,47 +32,59 @@ pub trait FrontEnd {
     fn finish(&mut self, _b: &mut Builder) {}
 }
 
-fn front_end(arch: Arch, mode: u64) -> Box<dyn FrontEnd> {
-    match arch {
-        Arch::Riscv64 | Arch::Riscv32 => Box::new(riscv::Riscv::new(arch, mode)),
-        Arch::Aarch64 => Box::new(aarch64::Aarch64::new(mode)),
-        Arch::X86_64 | Arch::I386 => Box::new(x86::X86::new(arch)),
-        Arch::Mips { .. } => Box::new(mips::Mips::new(arch, mode)),
-        Arch::Arm => Box::new(arm::Arm::new(mode)),
-    }
-}
-
-pub fn lift(emu: &Emulator, pc: u64, mode: u64) -> Result<Block, EmuExit> {
-    let mut front = front_end(emu.arch, mode);
-    let mut b = Builder::new(emu.arch.register_bits());
-    let mut seen = Vec::new();
+fn lift_with<F: FrontEnd>(
+    emu: &Emulator,
+    front: &mut F,
+    b: &mut Builder,
+    seen: &mut Vec<(u64, u64)>,
+    pc: u64,
+    mode: u64,
+) -> Result<Block, EmuExit> {
     let mut at = pc;
     while !b.done {
         // Stop at a loop, so that its body becomes a block of its own
         if b.insns >= MAX_INSNS || b.ops.len() >= MAX_OPS || seen.contains(&(at, front.mode())) {
-            front.finish(&mut b);
+            front.finish(b);
             b.jump(at, front.mode());
             break;
         }
         seen.push((at, front.mode()));
         if emu.heap_calls.contains_key(&(at as usize)) {
             // The function must find its arguments in the registers
-            front.finish(&mut b);
+            front.finish(b);
             b.begin(at);
             b.stop(Stop::HeapCall, emu.heap_calls[&(at as usize)] as u64);
             break;
         }
-        match front.lift(emu, &mut b, at) {
+        match front.lift(emu, b, at) {
             Ok(next) => at = next,
             Err(exit) if b.insns == 0 => return Err(exit),
             // Only an instruction that runs may fault
             Err(_) => {
-                front.finish(&mut b);
+                front.finish(b);
                 b.jump(at, front.mode());
             }
         }
     }
-    Ok(b.finish(pc, mode))
+    Ok(b.build(pc, mode))
+}
+
+pub fn lift(
+    emu: &Emulator,
+    pc: u64,
+    mode: u64,
+    b: &mut Builder,
+    seen: &mut Vec<(u64, u64)>,
+) -> Result<Block, EmuExit> {
+    b.reset(emu.arch.register_bits());
+    seen.clear();
+    match emu.arch {
+        Arch::Riscv64 | Arch::Riscv32 => lift_with(emu, &mut riscv::Riscv::new(emu.arch, mode), b, seen, pc, mode),
+        Arch::Aarch64 => lift_with(emu, &mut aarch64::Aarch64::new(mode), b, seen, pc, mode),
+        Arch::X86_64 | Arch::I386 => lift_with(emu, &mut x86::X86::new(emu.arch), b, seen, pc, mode),
+        Arch::Mips { .. } => lift_with(emu, &mut mips::Mips::new(emu.arch, mode), b, seen, pc, mode),
+        Arch::Arm => lift_with(emu, &mut arm::Arm::new(mode), b, seen, pc, mode),
+    }
 }
 
 // Read `size` bytes of code as a little-endian integer

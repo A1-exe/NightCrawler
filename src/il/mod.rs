@@ -378,6 +378,9 @@ pub struct Mark {
     pending: usize,
 }
 
+// Size of the direct-mapped constant cache in `Builder`
+const CONST_CACHE: usize = 128;
+
 // Collects the operations of one block
 pub struct Builder {
     pub ops: Vec<Op>,
@@ -386,7 +389,7 @@ pub struct Builder {
     known: [Option<Val>; SLOTS],
     // Writes of the current instruction
     pending: Vec<(usize, Val)>,
-    constants: Vec<Val>,
+    constants: [Val; CONST_CACHE],
     pub insns: u32,
     // Width of the general registers
     pub word: u8,
@@ -395,12 +398,30 @@ pub struct Builder {
     pub done: bool,
 }
 
+impl Default for Builder {
+    fn default() -> Self {
+        Self {
+            ops: Vec::new(), helpers: Vec::new(), known: [None; SLOTS], pending: Vec::new(),
+            constants: [NO_OPERAND; CONST_CACHE], insns: 0, word: 64, pc: 0, done: false,
+        }
+    }
+}
+
 impl Builder {
     pub fn new(word: u8) -> Self {
-        Self {
-            ops: Vec::with_capacity(256), helpers: Vec::new(), known: [None; SLOTS], pending: Vec::new(),
-            constants: Vec::new(), insns: 0, word, pc: 0, done: false,
-        }
+        Self { word, ..Self::default() }
+    }
+
+    pub fn reset(&mut self, word: u8) {
+        self.ops.clear();
+        self.helpers.clear();
+        self.known.fill(None);
+        self.pending.clear();
+        self.constants.fill(NO_OPERAND);
+        self.insns = 0;
+        self.word = word;
+        self.pc = 0;
+        self.done = false;
     }
 
     pub fn begin(&mut self, pc: u64) {
@@ -415,7 +436,9 @@ impl Builder {
         let start = self.ops.iter().rposition(|op| op.code == Code::Insn).expect("an instruction has begun");
         self.ops.truncate(start + 1);
         self.helpers.truncate(self.ops.iter().filter(|op| op.code == Code::Helper).count());
-        self.constants.retain(|&c| (c as usize) <= start);
+        for c in &mut self.constants {
+            if *c != NO_OPERAND && *c as usize > start { *c = NO_OPERAND; }
+        }
         self.pending.clear();
         self.done = false;
         // Writes of earlier instructions may still wait for their exit, so a later
@@ -458,13 +481,32 @@ impl Builder {
         }
     }
 
-    pub fn finish(mut self, pc: u64, mode: u64) -> Block {
+    pub fn build(&mut self, pc: u64, mode: u64) -> Block {
         self.flush();
         debug_assert!(self.ops.last().is_some_and(|op| op.code.ends_block()));
         trim_forgets(&mut self.ops);
-        let touched = |code| self.ops.iter().filter(|op| op.code == code).fold(0, |acc, op| acc | 1 << op.imm);
-        let (reads, writes) = (touched(Code::Get), touched(Code::Set));
-        Block { pc, mode, ops: self.ops, helpers: self.helpers, insns: self.insns, reads, writes }
+        let (mut reads, mut writes) = (0u128, 0u128);
+        for op in &self.ops {
+            match op.code {
+                Code::Get => reads |= 1 << op.imm,
+                Code::Set => writes |= 1 << op.imm,
+                _ => {}
+            }
+        }
+        // Copy to exact-sized vectors so finished blocks do not retain builder capacity
+        Block {
+            pc,
+            mode,
+            ops: self.ops.as_slice().to_vec(),
+            helpers: self.helpers.as_slice().to_vec(),
+            insns: self.insns,
+            reads,
+            writes,
+        }
+    }
+
+    pub fn finish(mut self, pc: u64, mode: u64) -> Block {
+        self.build(pc, mode)
     }
 
     pub fn push(&mut self, code: Code, w: u8, a: Val, b: Val, c: Val, imm: u64) -> Val {
@@ -474,7 +516,11 @@ impl Builder {
 
     // Emit the register writes of the current instruction
     pub fn flush(&mut self) {
-        for (slot, val) in std::mem::take(&mut self.pending) { self.push(Code::Set, 64, val, 0, 0, slot as u64); }
+        for at in 0..self.pending.len() {
+            let (slot, val) = self.pending[at];
+            self.ops.push(Op { code: Code::Set, w: 64, a: val, b: 0, c: 0, imm: slot as u64 });
+        }
+        self.pending.clear();
     }
 
     pub fn constant(&self, val: Val) -> Option<u64> {
@@ -483,10 +529,11 @@ impl Builder {
     }
 
     pub fn c(&mut self, val: u64) -> Val {
-        let found = self.constants.iter().rev().take(32).find(|&&c| self.ops[c as usize].imm == val);
-        if let Some(&found) = found { return found; }
+        let slot = (val.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - CONST_CACHE.trailing_zeros())) as usize;
+        let cached = self.constants[slot];
+        if cached != NO_OPERAND && self.ops[cached as usize].imm == val { return cached; }
         let new = self.push(Code::Const, 64, 0, 0, 0, val);
-        self.constants.push(new);
+        self.constants[slot] = new;
         new
     }
 
@@ -518,8 +565,47 @@ impl Builder {
         }
     }
 
+    // Strip extensions and masks that leave the low `w` bits unchanged
+    fn strip_high(&self, mut val: Val, w: u8) -> Val {
+        let m = mask(w);
+        loop {
+            let op = self.ops[val as usize];
+            match op.code {
+                Code::Zext | Code::Sext if op.w >= w => val = op.a,
+                Code::And if self.constant(op.b).is_some_and(|c| c & m == m) => val = op.a,
+                _ => return val,
+            }
+        }
+    }
+
     // Add an integer operation, or its result if that is known already
-    fn op(&mut self, code: Code, w: u8, a: Val, b: Val, c: Val, imm: u64) -> Val {
+    fn op(&mut self, code: Code, w: u8, mut a: Val, mut b: Val, mut c: Val, imm: u64) -> Val {
+        // These operations ignore operand bits above `w` (for `Shl`, only in `a`)
+        match code {
+            Code::Add | Code::Sub | Code::Mul => {
+                a = self.strip_high(a, w);
+                b = self.strip_high(b, w);
+                c = b;
+            }
+            Code::Shl => {
+                if self.constant(b) == Some(0) && self.width(a) <= w { return a; }
+                a = self.strip_high(a, w);
+            }
+            Code::Zext => {
+                if self.width(a) <= w { return a; }
+                a = self.strip_high(a, w);
+                b = a;
+                c = a;
+            }
+            Code::Sext => {
+                let inner = self.ops[a as usize];
+                if self.width(a) < w || inner.code == Code::Sext && inner.w == w && inner.imm == imm { return a; }
+                a = self.strip_high(a, w);
+                b = a;
+                c = a;
+            }
+            _ => {}
+        }
         let values = [a, b, c].map(|v| self.constant(v));
         let op = Op { code, w, a, b, c, imm };
         if let [Some(a), Some(b), Some(c)] = values {
@@ -530,7 +616,8 @@ impl Builder {
         match (code, values[0], values[1]) {
             (Code::Add, Some(0), _) if w == 64 => return b,
             (Code::Add | Code::Sub, _, Some(0)) if w == 64 => return a,
-            (Code::Or | Code::Xor, _, Some(0)) | (Code::Shl | Code::Shr | Code::Sar | Code::Ror, _, Some(0)) => return a,
+            (Code::Shl, _, Some(0)) => return self.zext(w, a),
+            (Code::Or | Code::Xor, _, Some(0)) | (Code::Shr | Code::Sar | Code::Ror, _, Some(0)) => return a,
             (Code::Or | Code::Xor, Some(0), _) => return b,
             (Code::And, _, Some(0)) | (Code::And, Some(0), _) => return self.c(0),
             (Code::And, _, Some(val)) if val == m && w == 64 => return a,

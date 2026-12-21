@@ -44,6 +44,7 @@ activities! {
     Optimize "optimizing",
     Generate "register allocation and emission",
     Install "installing code",
+    Graph "building graphs",
     Reset "reset",
     Mutate "mutation",
     Solve "solving comparisons",
@@ -53,25 +54,24 @@ activities! {
 const COUNT: usize = ACTIVITIES.len();
 
 #[derive(Clone, Copy)]
-pub enum Amount { Blocks, Instructions, Operations, Bytes }
+pub enum Amount { Blocks, Instructions, Operations, Bytes, Graphs }
 
 #[derive(Clone, Default)]
 struct Totals {
     cycles: [u64; COUNT],
     entries: [u64; COUNT],
     instrs: [u64; COUNT],
-    amounts: [u64; 4],
+    amounts: [u64; 5],
     // Entries and cycles by place
     places: HashMap<(Activity, u64), (u64, u64)>,
 }
 
 struct Clock {
-    current: Cell<Activity>,
     since: Cell<u64>,
     cycles: [Cell<u64>; COUNT],
     entries: [Cell<u64>; COUNT],
     instrs: [Cell<u64>; COUNT],
-    amounts: [Cell<u64>; 4],
+    amounts: [Cell<u64>; 5],
     places: RefCell<Option<HashMap<(Activity, u64), (u64, u64)>>>,
 }
 
@@ -96,13 +96,15 @@ static LEVEL: AtomicU8 = AtomicU8::new(0);
 static TOTALS: Mutex<Option<Totals>> = Mutex::new(None);
 
 thread_local! {
+    // A signal handler reads this one. It has no destructor, so the first access
+    // allocates nothing, not even in the middle of a `malloc`.
+    static CURRENT: Cell<Activity> = const { Cell::new(Activity::Other) };
     static CLOCK: Clock = const { Clock {
-        current: Cell::new(Activity::Other),
         since: Cell::new(0),
         cycles: [const { Cell::new(0) }; COUNT],
         entries: [const { Cell::new(0) }; COUNT],
         instrs: [const { Cell::new(0) }; COUNT],
-        amounts: [const { Cell::new(0) }; 4],
+        amounts: [const { Cell::new(0) }; 5],
         places: RefCell::new(None),
     } };
 }
@@ -113,7 +115,7 @@ fn add(cell: &Cell<u64>, val: u64) { cell.set(cell.get() + val); }
 impl Clock {
     fn switch(&self, to: Activity) -> Activity {
         let now = now();
-        let from = self.current.replace(to);
+        let from = CURRENT.replace(to);
         add(&self.cycles[from as usize], now - self.since.replace(now));
         from
     }
@@ -147,8 +149,9 @@ pub fn rare_kind(kind: &'static str) -> u64 {
 // Every 100 microseconds of processor time, the kernel interrupts a thread, and
 // the handler notes where it was
 fn start_sampling() {
+    // glibc's layout, which differs from the kernel's
     #[repr(C)]
-    struct SigAction { handler: usize, flags: u64, restorer: usize, mask: u64 }
+    struct SigAction { handler: usize, mask: [u64; 16], flags: i32, restorer: usize }
     #[repr(C)]
     struct Timer { interval: [i64; 2], value: [i64; 2] }
     extern "C" {
@@ -158,17 +161,16 @@ fn start_sampling() {
     extern "C" fn on_sample(_: i32, _: *mut u8, context: *mut u8) {
         // The program counter in the ucontext_t of x86-64 Linux
         let pc = unsafe { (context.add(168) as *const u64).read() };
-        // The activity rides in the top byte. The clock has a constant
-        // initializer, so reading it here never allocates.
-        let activity = CLOCK.with(|clock| clock.current.get()) as u64;
+        // The activity rides in the top byte
+        let activity = CURRENT.get() as u64;
         let at = TAKEN.fetch_add(1, Relaxed);
         if at < SAMPLES { SAMPLE[at].store(pc | activity << 56, Relaxed); }
     }
     const SIGPROF: i32 = 27;
-    const SA_SIGINFO: u64 = 4;
-    const SA_RESTART: u64 = 0x1000_0000;
+    const SA_SIGINFO: i32 = 4;
+    const SA_RESTART: i32 = 0x1000_0000;
     const ITIMER_PROF: i32 = 2;
-    let action = SigAction { handler: on_sample as *const () as usize, flags: SA_SIGINFO | SA_RESTART, restorer: 0, mask: 0 };
+    let action = SigAction { handler: on_sample as *const () as usize, mask: [0; 16], flags: SA_SIGINFO | SA_RESTART, restorer: 0 };
     let timer = Timer { interval: [0, 100], value: [0, 100] };
     unsafe {
         sigaction(SIGPROF, &action, std::ptr::null_mut());
@@ -316,7 +318,7 @@ pub fn amount(amount: Amount, count: u64) {
 pub fn collect() {
     if !enabled() { return; }
     CLOCK.with(|clock| {
-        clock.switch(clock.current.get());
+        clock.switch(CURRENT.get());
         let mut totals = TOTALS.lock().unwrap();
         let totals = totals.get_or_insert_default();
         let move_all = |to: &mut [u64], from: &[Cell<u64>]| for (to, from) in to.iter_mut().zip(from) { *to += from.replace(0); };
@@ -359,10 +361,13 @@ pub fn report(emu: &Emulator) {
         let count = |n: u64| if n == 0 { String::new() } else { n.to_string() };
         eprintln!("{:6.2}% {:>14} {:>10} {:>16} {:>9}  {name}", share(cycles), count(entries), per(entries), count(instrs), per(instrs));
     }
-    let [blocks, instrs, ops, bytes] = totals.amounts;
+    let [blocks, instrs, ops, bytes, graphs] = totals.amounts;
     if blocks > 0 {
         eprintln!("Translated {blocks} blocks: {instrs} instructions, {ops} operations, {bytes} bytes, {:.1} bytes per instruction",
             bytes as f64 / instrs.max(1) as f64);
+    }
+    if graphs > 0 {
+        eprintln!("Built {graphs} graphs");
     }
     let scopes: u64 = totals.entries.iter().sum();
     eprintln!("The clock itself took about {:.1}% of the time", scopes as f64 * price() * 100.0 / all);
@@ -392,7 +397,7 @@ mod tests {
             std::hint::black_box((0..1000).sum::<u64>());
         }
         CLOCK.with(|clock| {
-            assert_eq!(clock.current.get(), Activity::Other);
+            assert_eq!(CURRENT.get(), Activity::Other);
             assert_eq!([Activity::Reset, Activity::Lift].map(|a| clock.entries[a as usize].get()), [1, 1]);
             assert!(clock.cycles[Activity::Lift as usize].get() > 0);
         });

@@ -9,10 +9,13 @@ const MAP_SHARED: c_int = 0x01;
 const MAP_PRIVATE: c_int = 0x02;
 const MAP_ANONYMOUS: c_int = 0x20;
 const MAP_NORESERVE: c_int = 0x4000;
+const MADV_POPULATE_READ: c_int = 22;
+const MADV_POPULATE_WRITE: c_int = 23;
 
 extern "C" {
     fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, offset: i64) -> *mut c_void;
     fn munmap(addr: *mut c_void, len: usize) -> c_int;
+    fn madvise(addr: *mut c_void, len: usize, advice: c_int) -> c_int;
     fn memfd_create(name: *const c_char, flags: u32) -> c_int;
     fn ftruncate(fd: c_int, len: i64) -> c_int;
     fn close(fd: c_int) -> c_int;
@@ -69,6 +72,16 @@ impl CodePages {
             let exec = check(mmap(null, len, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0), "code");
             close(fd);
             Self { write, exec, len }
+        }
+    }
+
+    // Fault in `len` bytes at `offset` on both mappings ahead of use. Ignore
+    // errors because older kernels lack MADV_POPULATE_*.
+    pub fn populate(&self, offset: usize, len: usize) {
+        debug_assert!(offset + len <= self.len);
+        unsafe {
+            madvise(self.write.add(offset) as *mut c_void, len, MADV_POPULATE_WRITE);
+            madvise(self.exec.add(offset) as *mut c_void, len, MADV_POPULATE_READ);
         }
     }
 }

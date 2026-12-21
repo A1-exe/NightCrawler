@@ -83,57 +83,59 @@ pub struct Asm {
 
 const UNBOUND: usize = usize::MAX;
 
-impl Asm {
-    pub fn new(origin: usize) -> Self {
-        Self { code: Vec::with_capacity(4096), origin, labels: Vec::new(), fixups: Vec::new() }
+// Cursor over the 16-byte spare tail of `Asm::code` for assembling one instruction
+struct Insn {
+    ptr: *mut u8,
+    len: usize,
+    base: usize,
+}
+
+impl Insn {
+    #[inline(always)]
+    fn byte(&mut self, byte: u8) {
+        debug_assert!(self.len < 16);
+        // SAFETY: `Asm::write` reserves 16 bytes and no x86-64 instruction exceeds 15 bytes
+        unsafe { *self.ptr.add(self.len) = byte; }
+        self.len += 1;
     }
 
-    // Offset of the next instruction in the code area
-    pub fn here(&self) -> usize { self.origin + self.code.len() }
-
-    pub fn label(&mut self) -> Label {
-        self.labels.push(UNBOUND);
-        Label(self.labels.len() as u32 - 1)
+    #[inline(always)]
+    fn imm16(&mut self, val: u16) {
+        debug_assert!(self.len + 2 <= 16);
+        unsafe { (self.ptr.add(self.len) as *mut u16).write_unaligned(val.to_le()); }
+        self.len += 2;
     }
 
-    pub fn bind(&mut self, label: Label) {
-        self.labels[label.0 as usize] = self.here();
+    #[inline(always)]
+    fn imm32(&mut self, val: i32) {
+        debug_assert!(self.len + 4 <= 16);
+        unsafe { (self.ptr.add(self.len) as *mut i32).write_unaligned(val.to_le()); }
+        self.len += 4;
     }
 
-    pub fn bound_label(&mut self) -> Label {
-        let label = self.label();
-        self.bind(label);
-        label
+    #[inline(always)]
+    fn imm64(&mut self, val: u64) {
+        debug_assert!(self.len + 8 <= 16);
+        unsafe { (self.ptr.add(self.len) as *mut u64).write_unaligned(val.to_le()); }
+        self.len += 8;
     }
 
-    // Fill in the distances to all labels and return the code
-    pub fn finish(mut self) -> Vec<u8> {
-        for (at, label) in std::mem::take(&mut self.fixups) {
-            let target = self.labels[label.0 as usize];
-            assert!(target != UNBOUND, "jump to an unbound label");
-            let distance = target as i64 - (self.origin + at + 4) as i64;
-            self.code[at..at + 4].copy_from_slice(&(distance as i32).to_le_bytes());
-        }
-        self.code
-    }
-
-    pub fn byte(&mut self, byte: u8) { self.code.push(byte); }
-    pub fn imm32(&mut self, val: i32) { self.code.extend(val.to_le_bytes()); }
-    pub fn imm64(&mut self, val: u64) { self.code.extend(val.to_le_bytes()); }
-
-    pub fn align(&mut self, to: usize) {
-        while self.here() % to != 0 { self.byte(0xCC); }
+    #[inline(always)]
+    fn distance(&mut self, to: usize) {
+        let next = self.base + self.len + 4;
+        self.imm32((to as i64 - next as i64) as i32);
     }
 
     // ModRM byte and what follows it. `tail` counts the immediate bytes after
     // the operand, which matters for addresses relative to the next instruction.
+    #[inline(always)]
     fn modrm(&mut self, reg: u8, rm: Rm, tail: usize) {
         let reg = (reg & 7) << 3;
         match rm {
             Rm::R(rm) => self.byte(0xC0 | reg | rm & 7),
             Rm::At(at) => {
                 self.byte(reg | 5);
-                let next = self.here() + 4 + tail;
+                let next = self.base + self.len + 4 + tail;
                 self.imm32((at as i64 - next as i64) as i32);
             }
             Rm::M { base, index, disp } => {
@@ -156,8 +158,81 @@ impl Asm {
             }
         }
     }
+}
+
+impl Asm {
+    pub fn new(origin: usize) -> Self {
+        Self { code: Vec::with_capacity(4096), origin, labels: Vec::new(), fixups: Vec::new() }
+    }
+
+    pub fn reset(&mut self, origin: usize) {
+        self.code.clear();
+        self.origin = origin;
+        self.labels.clear();
+        self.fixups.clear();
+    }
+
+    // Offset of the next instruction in the code area
+    pub fn here(&self) -> usize { self.origin + self.code.len() }
+
+    pub fn label(&mut self) -> Label {
+        self.labels.push(UNBOUND);
+        Label(self.labels.len() as u32 - 1)
+    }
+
+    pub fn bind(&mut self, label: Label) {
+        self.labels[label.0 as usize] = self.here();
+    }
+
+    pub fn bound_label(&mut self) -> Label {
+        let label = self.label();
+        self.bind(label);
+        label
+    }
+
+    // Fill in the distances to all labels in place
+    pub fn resolve(&mut self) {
+        for &(at, label) in &self.fixups {
+            let target = self.labels[label.0 as usize];
+            assert!(target != UNBOUND, "jump to an unbound label");
+            let distance = target as i64 - (self.origin + at + 4) as i64;
+            self.code[at..at + 4].copy_from_slice(&(distance as i32).to_le_bytes());
+        }
+        self.fixups.clear();
+    }
+
+    // Fill in the distances to all labels and return the code
+    pub fn finish(mut self) -> Vec<u8> {
+        self.resolve();
+        self.code
+    }
+
+    // Assemble one instruction with a single capacity check and length update
+    #[inline(always)]
+    fn write(&mut self, f: impl FnOnce(&mut Insn)) {
+        self.code.reserve(16);
+        let len = self.code.len();
+        let mut insn = Insn {
+            ptr: unsafe { self.code.as_mut_ptr().add(len) },
+            len: 0,
+            base: self.origin + len,
+        };
+        f(&mut insn);
+        debug_assert!(insn.len <= 16);
+        // SAFETY: `f` initialized `insn.len` bytes inside the 16 reserved bytes
+        unsafe { self.code.set_len(len + insn.len); }
+    }
+
+    pub fn byte(&mut self, byte: u8) { self.code.push(byte); }
+    pub fn imm32(&mut self, val: i32) { self.write(|out| out.imm32(val)); }
+    pub fn imm64(&mut self, val: u64) { self.write(|out| out.imm64(val)); }
+
+    pub fn align(&mut self, to: usize) {
+        while self.here() % to != 0 { self.byte(0xCC); }
+    }
 
     // Upper bits of the registers in an operand, as REX.X and REX.B
+    #[inline(always)]
     fn high_bits(rm: Rm) -> (u8, u8) {
         match rm {
             Rm::R(rm) => (0, rm >> 3),
@@ -168,107 +243,105 @@ impl Asm {
 
     // Legacy instruction of `w` bits. The opcode holds up to three bytes, with
     // the escape bytes on top. `low` marks register operands of 8 bits.
-    fn legacy(&mut self, prefix: u8, w: u8, low: bool, opcode: u32, reg: u8, rm: Rm, tail: usize) {
-        if w == 16 { self.byte(0x66); }
-        if prefix != 0 { self.byte(prefix); }
-        let (x, b) = Self::high_bits(rm);
-        let rex = ((w == 64) as u8) << 3 | (reg >> 3) << 2 | x << 1 | b;
-        let needs = low && (reg >= 4 || matches!(rm, Rm::R(4..)));
-        if rex != 0 || needs { self.byte(0x40 | rex); }
-        if opcode > 0xFFFF { self.byte((opcode >> 16) as u8); }
-        if opcode > 0xFF { self.byte((opcode >> 8) as u8); }
-        self.byte(opcode as u8);
-        self.modrm(reg, rm, tail);
+    fn legacy(&mut self, prefix: u8, w: u8, low: bool, opcode: u32, reg: u8, rm: Rm, tail: usize, imm: i32) {
+        self.write(|out| {
+            if w == 16 { out.byte(0x66); }
+            if prefix != 0 { out.byte(prefix); }
+            let (x, b) = Self::high_bits(rm);
+            let rex = ((w == 64) as u8) << 3 | (reg >> 3) << 2 | x << 1 | b;
+            let needs = low && (reg >= 4 || matches!(rm, Rm::R(4..)));
+            if rex != 0 || needs { out.byte(0x40 | rex); }
+            if opcode > 0xFFFF { out.byte((opcode >> 16) as u8); }
+            if opcode > 0xFF { out.byte((opcode >> 8) as u8); }
+            out.byte(opcode as u8);
+            out.modrm(reg, rm, tail);
+            match tail {
+                0 => {}
+                1 => out.byte(imm as u8),
+                2 => out.imm16(imm as u16),
+                _ => out.imm32(imm),
+            }
+        });
     }
 
     // Instruction with a VEX prefix. `long` selects 256 bits, and `wide` the
     // variant for 64-bit elements.
     pub fn vex(&mut self, prefix: u8, map: u8, wide: bool, long: bool, opcode: u8, reg: u8, other: u8, rm: Rm) {
-        self.vex_tail(prefix, map, wide, long, opcode, reg, other, rm, 0);
+        self.vex_tail(prefix, map, wide, long, opcode, reg, other, rm, None);
     }
 
     pub fn vex_imm(&mut self, prefix: u8, map: u8, wide: bool, long: bool, opcode: u8, reg: u8, other: u8, rm: Rm, imm: u8) {
-        self.vex_tail(prefix, map, wide, long, opcode, reg, other, rm, 1);
-        self.byte(imm);
+        self.vex_tail(prefix, map, wide, long, opcode, reg, other, rm, Some(imm));
     }
 
-    fn vex_tail(&mut self, prefix: u8, map: u8, wide: bool, long: bool, opcode: u8, reg: u8, other: u8, rm: Rm, tail: usize) {
-        let (x, b) = Self::high_bits(rm);
-        let last = (!other & 15) << 3 | (long as u8) << 2 | prefix;
-        if map == M0F && !wide && x | b == 0 {
-            self.byte(0xC5);
-            self.byte((reg >> 3 ^ 1) << 7 | last);
-        } else {
-            self.byte(0xC4);
-            self.byte((reg >> 3 ^ 1) << 7 | (x ^ 1) << 6 | (b ^ 1) << 5 | map);
-            self.byte((wide as u8) << 7 | last);
-        }
-        self.byte(opcode);
-        self.modrm(reg, rm, tail);
+    fn vex_tail(&mut self, prefix: u8, map: u8, wide: bool, long: bool, opcode: u8, reg: u8, other: u8, rm: Rm, imm: Option<u8>) {
+        self.write(|out| {
+            let (x, b) = Self::high_bits(rm);
+            let last = (!other & 15) << 3 | (long as u8) << 2 | prefix;
+            if map == M0F && !wide && x | b == 0 {
+                out.byte(0xC5);
+                out.byte((reg >> 3 ^ 1) << 7 | last);
+            } else {
+                out.byte(0xC4);
+                out.byte((reg >> 3 ^ 1) << 7 | (x ^ 1) << 6 | (b ^ 1) << 5 | map);
+                out.byte((wide as u8) << 7 | last);
+            }
+            out.byte(opcode);
+            out.modrm(reg, rm, imm.is_some() as usize);
+            if let Some(imm) = imm { out.byte(imm); }
+        });
     }
 
     // reg = reg op rm, or flags only for a comparison
     pub fn alu(&mut self, op: Alu, w: u8, reg: u8, rm: Rm) {
         let opcode = (op as u32) << 3 | if w == 8 { 2 } else { 3 };
-        self.legacy(0, w, w == 8, opcode, reg, rm, 0);
+        self.legacy(0, w, w == 8, opcode, reg, rm, 0, 0);
     }
 
     // rm = rm op imm
     pub fn alu_imm(&mut self, op: Alu, w: u8, rm: Rm, imm: i32) {
         match w {
-            8 => {
-                self.legacy(0, w, true, 0x80, op as u8, rm, 1);
-                self.byte(imm as u8);
-            }
+            8 => self.legacy(0, w, true, 0x80, op as u8, rm, 1, imm),
             _ if imm == imm as i8 as i32 || w == 16 && imm as u16 == imm as i8 as u16 => {
-                self.legacy(0, w, false, 0x83, op as u8, rm, 1);
-                self.byte(imm as u8);
+                self.legacy(0, w, false, 0x83, op as u8, rm, 1, imm);
             }
-            16 => {
-                self.legacy(0, w, false, 0x81, op as u8, rm, 2);
-                self.code.extend((imm as u16).to_le_bytes());
-            }
-            _ => {
-                self.legacy(0, w, false, 0x81, op as u8, rm, 4);
-                self.imm32(imm);
-            }
+            16 => self.legacy(0, w, false, 0x81, op as u8, rm, 2, imm),
+            _ => self.legacy(0, w, false, 0x81, op as u8, rm, 4, imm),
         }
     }
 
     // rm = rm op reg
     pub fn alu_store(&mut self, op: Alu, w: u8, rm: Rm, reg: u8) {
-        self.legacy(0, w, w == 8, (op as u32) << 3 | if w == 8 { 0 } else { 1 }, reg, rm, 0);
+        self.legacy(0, w, w == 8, (op as u32) << 3 | if w == 8 { 0 } else { 1 }, reg, rm, 0, 0);
     }
 
     pub fn test(&mut self, w: u8, rm: Rm, reg: u8) {
-        self.legacy(0, w, w == 8, if w == 8 { 0x84 } else { 0x85 }, reg, rm, 0);
+        self.legacy(0, w, w == 8, if w == 8 { 0x84 } else { 0x85 }, reg, rm, 0, 0);
     }
 
     pub fn test_imm(&mut self, w: u8, rm: Rm, imm: i32) {
         if w == 8 {
-            self.legacy(0, w, true, 0xF6, 0, rm, 1);
-            self.byte(imm as u8);
+            self.legacy(0, w, true, 0xF6, 0, rm, 1, imm);
         } else {
-            self.legacy(0, w, false, 0xF7, 0, rm, 4);
-            self.imm32(imm);
+            self.legacy(0, w, false, 0xF7, 0, rm, 4, imm);
         }
     }
 
     // Copy between registers, or load. Widths below 32 bits fill with zeros.
     pub fn load(&mut self, w: u8, reg: u8, rm: Rm) {
         match w {
-            8 => self.legacy(0, 32, true, 0x0FB6, reg, rm, 0),
-            16 => self.legacy(0, 32, false, 0x0FB7, reg, rm, 0),
-            _ => self.legacy(0, w, false, 0x8B, reg, rm, 0),
+            8 => self.legacy(0, 32, true, 0x0FB6, reg, rm, 0, 0),
+            16 => self.legacy(0, 32, false, 0x0FB7, reg, rm, 0, 0),
+            _ => self.legacy(0, w, false, 0x8B, reg, rm, 0, 0),
         }
     }
 
     // The same with sign extension to `to` bits
     pub fn load_signed(&mut self, w: u8, to: u8, reg: u8, rm: Rm) {
         match w {
-            8 => self.legacy(0, to, true, 0x0FBE, reg, rm, 0),
-            16 => self.legacy(0, to, false, 0x0FBF, reg, rm, 0),
-            _ => self.legacy(0, to, false, if to == 64 { 0x63 } else { 0x8B }, reg, rm, 0),
+            8 => self.legacy(0, to, true, 0x0FBE, reg, rm, 0, 0),
+            16 => self.legacy(0, to, false, 0x0FBF, reg, rm, 0, 0),
+            _ => self.legacy(0, to, false, if to == 64 { 0x63 } else { 0x8B }, reg, rm, 0, 0),
         }
     }
 
@@ -277,40 +350,42 @@ impl Asm {
     }
 
     pub fn store(&mut self, w: u8, rm: Rm, reg: u8) {
-        self.legacy(0, w, w == 8, if w == 8 { 0x88 } else { 0x89 }, reg, rm, 0);
+        self.legacy(0, w, w == 8, if w == 8 { 0x88 } else { 0x89 }, reg, rm, 0, 0);
     }
 
     // Store a constant. Stores of 64 bits extend its sign.
     pub fn store_imm(&mut self, w: u8, rm: Rm, imm: i32) {
         let size = (w as usize / 8).min(4);
-        self.legacy(0, w, false, if w == 8 { 0xC6 } else { 0xC7 }, 0, rm, size);
-        self.code.extend(&imm.to_le_bytes()[..size]);
+        self.legacy(0, w, false, if w == 8 { 0xC6 } else { 0xC7 }, 0, rm, size, imm);
     }
 
     pub fn constant(&mut self, reg: u8, val: u64) {
         if val >> 32 == 0 {
-            if reg >= 8 { self.byte(0x41); }
-            self.byte(0xB8 | reg & 7);
-            self.imm32(val as i32);
+            self.write(|out| {
+                if reg >= 8 { out.byte(0x41); }
+                out.byte(0xB8 | reg & 7);
+                out.imm32(val as i32);
+            });
         } else if val as i64 == val as i32 as i64 {
             self.store_imm(64, Rm::R(reg), val as i32);
         } else {
-            self.byte(0x48 | reg >> 3);
-            self.byte(0xB8 | reg & 7);
-            self.imm64(val);
+            self.write(|out| {
+                out.byte(0x48 | reg >> 3);
+                out.byte(0xB8 | reg & 7);
+                out.imm64(val);
+            });
         }
     }
 
-    pub fn lea(&mut self, w: u8, reg: u8, rm: Rm) { self.legacy(0, w, false, 0x8D, reg, rm, 0); }
+    pub fn lea(&mut self, w: u8, reg: u8, rm: Rm) { self.legacy(0, w, false, 0x8D, reg, rm, 0, 0); }
 
     pub fn shift_imm(&mut self, op: Shift, w: u8, rm: Rm, count: u8) {
-        self.legacy(0, w, w == 8, if w == 8 { 0xC0 } else { 0xC1 }, op as u8, rm, 1);
-        self.byte(count);
+        self.legacy(0, w, w == 8, if w == 8 { 0xC0 } else { 0xC1 }, op as u8, rm, 1, count as i32);
     }
 
     // Shift by the low byte of RCX
     pub fn shift_cl(&mut self, op: Shift, w: u8, rm: Rm) {
-        self.legacy(0, w, w == 8, if w == 8 { 0xD2 } else { 0xD3 }, op as u8, rm, 0);
+        self.legacy(0, w, w == 8, if w == 8 { 0xD2 } else { 0xD3 }, op as u8, rm, 0, 0);
     }
 
     // dst = rm shifted by `count`, without flags
@@ -325,79 +400,86 @@ impl Asm {
     }
 
     pub fn unary(&mut self, op: Unary, w: u8, rm: Rm) {
-        self.legacy(0, w, w == 8, if w == 8 { 0xF6 } else { 0xF7 }, op as u8, rm, 0);
+        self.legacy(0, w, w == 8, if w == 8 { 0xF6 } else { 0xF7 }, op as u8, rm, 0, 0);
     }
 
-    pub fn imul(&mut self, w: u8, reg: u8, rm: Rm) { self.legacy(0, w, false, 0x0FAF, reg, rm, 0); }
+    pub fn imul(&mut self, w: u8, reg: u8, rm: Rm) { self.legacy(0, w, false, 0x0FAF, reg, rm, 0, 0); }
     pub fn imul_imm(&mut self, w: u8, reg: u8, rm: Rm, imm: i32) {
-        self.legacy(0, w, false, 0x69, reg, rm, 4);
-        self.imm32(imm);
+        self.legacy(0, w, false, 0x69, reg, rm, 4, imm);
     }
 
-    pub fn lzcnt(&mut self, w: u8, reg: u8, rm: Rm) { self.legacy(0xF3, w, false, 0x0FBD, reg, rm, 0); }
-    pub fn tzcnt(&mut self, w: u8, reg: u8, rm: Rm) { self.legacy(0xF3, w, false, 0x0FBC, reg, rm, 0); }
-    pub fn popcnt(&mut self, w: u8, reg: u8, rm: Rm) { self.legacy(0xF3, w, false, 0x0FB8, reg, rm, 0); }
+    pub fn lzcnt(&mut self, w: u8, reg: u8, rm: Rm) { self.legacy(0xF3, w, false, 0x0FBD, reg, rm, 0, 0); }
+    pub fn tzcnt(&mut self, w: u8, reg: u8, rm: Rm) { self.legacy(0xF3, w, false, 0x0FBC, reg, rm, 0, 0); }
+    pub fn popcnt(&mut self, w: u8, reg: u8, rm: Rm) { self.legacy(0xF3, w, false, 0x0FB8, reg, rm, 0, 0); }
 
     pub fn bswap(&mut self, w: u8, reg: u8) {
-        let rex = ((w == 64) as u8) << 3 | reg >> 3;
-        if rex != 0 { self.byte(0x40 | rex); }
-        self.byte(0x0F);
-        self.byte(0xC8 | reg & 7);
+        self.write(|out| {
+            let rex = ((w == 64) as u8) << 3 | reg >> 3;
+            if rex != 0 { out.byte(0x40 | rex); }
+            out.byte(0x0F);
+            out.byte(0xC8 | reg & 7);
+        });
     }
 
     // Extend the sign of RAX into RDX
     pub fn sign_to_rdx(&mut self, w: u8) {
-        if w == 64 { self.byte(0x48); }
-        self.byte(0x99);
+        self.write(|out| {
+            if w == 64 { out.byte(0x48); }
+            out.byte(0x99);
+        });
     }
 
-    pub fn set(&mut self, cond: Cond, reg: u8) { self.legacy(0, 32, true, 0x0F90 | cond as u32, 0, Rm::R(reg), 0); }
-    pub fn cmov(&mut self, cond: Cond, w: u8, reg: u8, rm: Rm) { self.legacy(0, w, false, 0x0F40 | cond as u32, reg, rm, 0); }
-
-    fn target(&mut self, label: Label) {
-        self.fixups.push((self.code.len(), label));
-        self.imm32(0);
-    }
+    pub fn set(&mut self, cond: Cond, reg: u8) { self.legacy(0, 32, true, 0x0F90 | cond as u32, 0, Rm::R(reg), 0, 0); }
+    pub fn cmov(&mut self, cond: Cond, w: u8, reg: u8, rm: Rm) { self.legacy(0, w, false, 0x0F40 | cond as u32, reg, rm, 0, 0); }
 
     pub fn jump_if(&mut self, cond: Cond, label: Label) {
-        self.byte(0x0F);
-        self.byte(0x80 | cond as u8);
-        self.target(label);
+        self.fixups.push((self.code.len() + 2, label));
+        self.write(|out| {
+            out.byte(0x0F);
+            out.byte(0x80 | cond as u8);
+            out.imm32(0);
+        });
     }
 
     pub fn jump(&mut self, label: Label) {
-        self.byte(0xE9);
-        self.target(label);
-    }
-
-    fn distance(&mut self, to: usize) {
-        let next = self.here() + 4;
-        self.imm32((to as i64 - next as i64) as i32);
+        self.fixups.push((self.code.len() + 1, label));
+        self.write(|out| {
+            out.byte(0xE9);
+            out.imm32(0);
+        });
     }
 
     // Jump to an offset in the code area
     pub fn jump_at(&mut self, to: usize) {
-        self.byte(0xE9);
-        self.distance(to);
+        self.write(|out| {
+            out.byte(0xE9);
+            out.distance(to);
+        });
     }
 
     pub fn call_at(&mut self, to: usize) {
-        self.byte(0xE8);
-        self.distance(to);
+        self.write(|out| {
+            out.byte(0xE8);
+            out.distance(to);
+        });
     }
 
-    pub fn jump_rm(&mut self, rm: Rm) { self.legacy(0, 32, false, 0xFF, 4, rm, 0); }
-    pub fn call_rm(&mut self, rm: Rm) { self.legacy(0, 32, false, 0xFF, 2, rm, 0); }
+    pub fn jump_rm(&mut self, rm: Rm) { self.legacy(0, 32, false, 0xFF, 4, rm, 0, 0); }
+    pub fn call_rm(&mut self, rm: Rm) { self.legacy(0, 32, false, 0xFF, 2, rm, 0, 0); }
     pub fn ret(&mut self) { self.byte(0xC3); }
 
     pub fn push(&mut self, reg: u8) {
-        if reg >= 8 { self.byte(0x41); }
-        self.byte(0x50 | reg & 7);
+        self.write(|out| {
+            if reg >= 8 { out.byte(0x41); }
+            out.byte(0x50 | reg & 7);
+        });
     }
 
     pub fn pop(&mut self, reg: u8) {
-        if reg >= 8 { self.byte(0x41); }
-        self.byte(0x58 | reg & 7);
+        self.write(|out| {
+            if reg >= 8 { out.byte(0x41); }
+            out.byte(0x58 | reg & 7);
+        });
     }
 
     pub fn clear_carry(&mut self) { self.byte(0xF8); }

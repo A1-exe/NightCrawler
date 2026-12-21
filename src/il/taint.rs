@@ -210,4 +210,18 @@ mod tests {
         assert_eq!(undefined(&op, a, a, a), 0xFFFF_FF80);
         assert_eq!(crate::il::sext(0x80, 8), !0x7F);
     }
+
+    #[test]
+    fn narrow_ops_ignore_undefined_upper_bits() {
+        let high = Bits { val: 0xDEAD_BEEF_0000_0000, undef: 0xFFFF_FFFF_0000_0000 };
+        let clean = Bits { val: 5, undef: 0 };
+        for code in [Code::Add, Code::Sub, Code::Mul, Code::Zext, Code::Sext] {
+            let op = Op { code, w: 32, a: 0, b: 1, c: 2, imm: if code == Code::Sext { 64 } else { 0 } };
+            assert_eq!(undefined(&op, high, high, clean), 0, "{code:?}");
+            assert_eq!(undefined(&op, high, clean, clean), 0, "{code:?}");
+            assert_eq!(undefined(&op, clean, high, clean), 0, "{code:?}");
+        }
+        let shl = Op { code: Code::Shl, w: 32, a: 0, b: 1, c: 2, imm: 0 };
+        assert_eq!(undefined(&shl, high, clean, clean), 0);
+    }
 }

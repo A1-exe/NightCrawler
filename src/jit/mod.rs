@@ -7,6 +7,7 @@
 // instructions before an event.
 
 pub mod asm;
+mod graph;
 pub mod runtime;
 pub mod scalar;
 pub mod verify;
@@ -26,6 +27,8 @@ use crate::state::MODE;
 const CODE_SIZE: usize = 128 << 20;
 // Room that one block may need
 const RESERVE: usize = 1 << 20;
+// Chunk of code pages faulted in ahead of use
+const POPULATE_CHUNK: usize = 256 << 10;
 
 // Cached translation of one block
 #[derive(Clone)]
@@ -35,6 +38,8 @@ struct Entry {
     code: u64,
     // Distance to the code behind the budget check
     body: u64,
+    // Address of the tier-2 graph entry in the executable mapping, or 0
+    graph: u64,
     block: Arc<Block>,
     table: Option<Arc<[[u64; 2]]>>,
 }
@@ -57,10 +62,20 @@ pub struct Engine {
     opts: Options,
     pages: CodePages,
     used: usize,
+    // Bytes of `pages` already faulted into both mappings
+    ready: usize,
     // End of the thunks, where the blocks start
     start: usize,
     caches: FastMap<(u64, u64), Cache>,
     links: Vec<Link>,
+    work: scalar::Workspace,
+    // Back-edge counters for tier-1 code
+    hot: Box<[u32]>,
+    // (code_version, pc, mode) keys where graph formation ran or failed
+    tried: FastMap<(u64, u64, u64), ()>,
+    // Written-slot tables and blocks kept alive for graph code
+    tables: Vec<Arc<[[u64; 2]]>>,
+    graph_blocks: Vec<Arc<Block>>,
     // Number of times that the code area overflowed
     generation: u64,
     // Return after each block, and the last block that ran. `verify` uses this
@@ -77,9 +92,29 @@ const MAX_BUDGET: u64 = 1 << 48;
 impl Engine {
     pub fn new(emu: &Emulator) -> Self {
         let mut opts = Options::new(emu);
+        let hot = vec![HOT_START; HOT_SIZE].into_boxed_slice();
+        if emu.regs.bank().lanes == 1 {
+            opts.hot = hot.as_ptr() as u64;
+        }
         let pages = CodePages::new(CODE_SIZE);
         let thunks = write_thunks(&mut opts, 0);
-        let mut engine = Self { opts, pages, used: 0, start: 0, caches: FastMap::default(), links: Vec::new(), generation: 0, single: false, last: None };
+        let mut engine = Self {
+            opts,
+            pages,
+            used: 0,
+            ready: 0,
+            start: 0,
+            caches: FastMap::default(),
+            links: Vec::new(),
+            work: scalar::Workspace::new(),
+            hot,
+            tried: FastMap::default(),
+            tables: Vec::new(),
+            graph_blocks: Vec::new(),
+            generation: 0,
+            single: false,
+            last: None,
+        };
         engine.append(&thunks);
         if profile::sampling() {
             let t = &engine.opts.thunks;
@@ -99,13 +134,27 @@ impl Engine {
         engine
     }
 
-    fn append(&mut self, code: &[u8]) -> usize {
-        let at = self.used;
-        assert!(at + code.len() <= self.pages.len);
+    fn write_code(pages: &CodePages, used: &mut usize, ready: &mut usize, code: &[u8]) -> usize {
+        let at = *used;
+        let end = at + code.len();
+        assert!(end <= pages.len);
+        if end > *ready {
+            let next = end.next_multiple_of(POPULATE_CHUNK).min(pages.len);
+            pages.populate(*ready, next - *ready);
+            *ready = next;
+        }
         // SAFETY: the assertion keeps the copy inside the mapping
-        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), self.pages.write.add(at), code.len()); }
-        self.used = (at + code.len()).next_multiple_of(16);
+        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), pages.write.add(at), code.len()); }
+        *used = end.next_multiple_of(16);
         at
+    }
+
+    fn append(&mut self, code: &[u8]) -> usize {
+        Self::write_code(&self.pages, &mut self.used, &mut self.ready, code)
+    }
+
+    fn append_work(&mut self) -> usize {
+        Self::write_code(&self.pages, &mut self.used, &mut self.ready, self.work.code())
     }
 
     // Let a jump lead to `target`
@@ -128,26 +177,36 @@ impl Engine {
             self.used = self.start;
             self.caches.clear();
             self.links.clear();
+            self.tried.clear();
+            self.tables.clear();
+            self.graph_blocks.clear();
+            self.hot.fill(HOT_START);
             self.generation += 1;
         }
-        let mut entry = Entry { code: 0, body: 0, block: block.clone(), table: None };
+        let mut entry = Entry { code: 0, body: 0, graph: 0, block: block.clone(), table: None };
         profile::amount(Amount::Blocks, 1);
         profile::amount(Amount::Instructions, block.insns as u64);
         profile::amount(Amount::Operations, block.ops.len() as u64);
         let table = self.opts.watch_taint.then(|| written_table(&block));
         let table_addr = table.as_ref().map_or(0, |t| t.as_ptr().wrapping_add(1) as u64);
-        if let Some(mut unit) = scalar::compile(&block, &self.opts, self.used, self.links.len(), table_addr) {
+        if let Some(unit) = scalar::compile(&mut self.work, &block, &self.opts, self.used, self.links.len(), table_addr) {
             let _scope = profile::scope(Activity::Install);
-            profile::amount(Amount::Bytes, unit.code.len() as u64);
-            let marks = std::mem::take(&mut unit.marks);
-            let at = self.append(&unit.code);
+            let len = self.work.code().len();
+            profile::amount(Amount::Bytes, len as u64);
+            let at = self.append_work();
             entry.code = self.pages.exec as u64 + at as u64;
             entry.body = unit.body as u64;
             entry.table = table;
-            if profile::sampling() { profile::code(entry.code, unit.cold, unit.code.len(), marks, "translated code"); }
-            self.links.append(&mut unit.links);
+            if profile::sampling() {
+                profile::code(entry.code, unit.cold, len, std::mem::take(&mut self.work.marks), "translated code");
+            }
+            self.links.extend_from_slice(&self.work.links);
         }
-        self.caches.entry(version).or_insert_with(Cache::new).entries.insert(key, entry.clone());
+        if !self.caches.contains_key(&version) {
+            self.hot.fill(HOT_START);
+            self.caches.insert(version, Cache::new());
+        }
+        self.caches.get_mut(&version).unwrap().entries.insert(key, entry.clone());
         Ok(entry)
     }
 
@@ -237,6 +296,16 @@ impl Engine {
                     waiting = Some((version, self.generation, link.at));
                 }
                 Reason::Miss | Reason::Continue => {}
+                Reason::Hot => {
+                    self.build_graph(emu);
+                    // Either way, this back edge needs no counter anymore
+                    let link = self.links[second as usize];
+                    let target = self.caches[&version].entries.get(&(link.pc, link.mode)).filter(|entry| entry.code != 0);
+                    if let Some(target) = target {
+                        let code = if target.graph != 0 { target.graph } else { target.code };
+                        self.patch(link.detour, (code - self.pages.exec as u64) as usize);
+                    }
+                }
                 Reason::Budget if single => {}
                 Reason::Budget => {
                     let block = emu.translation()?;

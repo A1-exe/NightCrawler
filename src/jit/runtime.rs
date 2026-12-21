@@ -50,6 +50,9 @@ const FRAME: i32 = SPILLS as i32 * 8 + 8;
 
 // Size of the lookup table for indirect jumps, in pairs of address and code
 pub const TABLE_SIZE: usize = 1 << 12;
+// Back-edge hotness counters and executions required before forming a graph
+pub const HOT_SIZE: usize = 1 << 12;
+pub const HOT_START: u32 = 1000;
 
 // Why generated code returned
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,12 +72,14 @@ pub enum Reason {
     Error,
     // Go on at the program counter
     Continue,
+    // The back edge of link number `arg` became hot enough to build a graph
+    Hot,
 }
 
 impl Reason {
     pub fn from(number: u64) -> Self {
         use Reason::*;
-        [Link, Miss, Budget, Interpret, Stop, Error, Continue][number as usize]
+        [Link, Miss, Budget, Interpret, Stop, Error, Continue, Hot][number as usize]
     }
 }
 
@@ -85,6 +90,8 @@ pub struct Link {
     pub at: usize,
     pub pc: u64,
     pub mode: u64,
+    // The same for the jump to the counter of a back edge, or 0
+    pub detour: usize,
 }
 
 pub struct Options {
@@ -101,6 +108,8 @@ pub struct Options {
     pub has_modes: bool,
     // Alignment of instructions, as a power of two
     pub shift: u8,
+    // Address of the engine's back-edge counter array, or 0 to disable graphs
+    pub hot: u64,
     pub thunks: Thunks,
 }
 
@@ -146,6 +155,7 @@ impl Options {
                 Arch::Aarch64 | Arch::Mips { .. } => 2,
                 _ => 1,
             },
+            hot: 0,
             thunks: Thunks::default(),
         }
     }
@@ -157,7 +167,8 @@ impl Options {
 // the complement of the slots that its first n instructions write, low and high
 // half. Generated code clears these bits in LIVE when the next block starts.
 pub fn written_table(block: &Arc<Block>) -> Arc<[[u64; 2]]> {
-    let mut table = vec![[Arc::as_ptr(block) as u64, 0]];
+    let mut table = Vec::with_capacity(block.insns as usize + 2);
+    table.push([Arc::as_ptr(block) as u64, 0]);
     let mut written = 0u128;
     for op in &block.ops {
         match op.code {

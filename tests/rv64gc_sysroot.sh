@@ -365,6 +365,35 @@ stage_install_runtime_libs() {
     touch "$stamp"
 }
 
+# Stage 5b: Strip shared libraries under $SR/lib and $SR/usr/lib.
+# Debug sections made every run read and scan an 11 MB libc.
+stage_strip_libs() {
+    local stamp="$STAMPS/stage5b_strip_libs.done"
+    if [ -f "$stamp" ] && [ ! "$STAMPS/stage5_runtime_libs.done" -nt "$stamp" ]; then
+        echo "[skip] Sysroot shared libraries already stripped"
+        return 0
+    fi
+
+    local dirs=()
+    local d f
+    for d in "$SR/lib" "$SR/usr/lib"; do
+        if [ -d "$d" ]; then
+            dirs+=("$d")
+        fi
+    done
+    if [ "${#dirs[@]}" -eq 0 ]; then
+        return 0
+    fi
+
+    while IFS= read -r -d '' f; do
+        if riscv64-linux-gnu-readelf -h "$f" >/dev/null 2>&1; then
+            riscv64-linux-gnu-strip --strip-unneeded "$f"
+        fi
+    done < <(find "${dirs[@]}" -type f -name '*.so*' -print0)
+
+    touch "$stamp"
+}
+
 # Stage 6: Verify that none of the five sysroot libraries contain RVV or Zbb instructions.
 stage_check_isa() {
     local libs=(
@@ -464,6 +493,7 @@ main() {
     run_stage "3_gcc" stage_gcc
     run_stage "4_glibc_pass2" stage_glibc_pass2
     run_stage "5_runtime_libs" stage_install_runtime_libs
+    run_stage "5b_strip_libs" stage_strip_libs
     run_stage "6_check_isa" stage_check_isa
     run_stage "7_smoke_test" stage_smoke_test
     echo "All stages completed successfully."
