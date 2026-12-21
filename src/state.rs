@@ -192,6 +192,16 @@ impl Taint {
         }
     }
 
+    // Declare every slot outside of `slots` defined
+    pub fn keep_only(&mut self, slots: u128) {
+        let mut gone = self.live & !slots;
+        while gone != 0 {
+            self.bits[gone.trailing_zeros() as usize] = 0;
+            gone &= gone - 1;
+        }
+        self.live &= slots;
+    }
+
     // Integer registers of RISC-V
     pub fn x(&self, reg: usize) -> u64 { self.bits[reg] }
     pub fn origin_x(&self, reg: usize) -> usize { self.origins[reg] }

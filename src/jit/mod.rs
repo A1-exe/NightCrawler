@@ -36,6 +36,7 @@ struct Entry {
     // Distance to the code behind the budget check
     body: u64,
     block: Arc<Block>,
+    table: Option<Arc<[[u64; 2]]>>,
 }
 
 // Translations of one version of the code. Modes that only a helper can change get
@@ -86,7 +87,6 @@ impl Engine {
                 (t.enter, "thunk: enter"), (t.exit, "thunk: exit"), (t.load[0], "thunk: slow load"), (t.store[0], "thunk: slow store"),
                 (t.forget, "thunk: forget"), (t.helper, "thunk: helper"), (t.call, "thunk: call"), (t.eval, "thunk: evaluate"),
                 (t.fix_nan, "thunk: NaN"), (t.fix_int, "thunk: integer"), (t.dispatch, "thunk: dispatch"),
-                (t.taint, "thunk: undefined bits"),
                 (thunks.len(), ""),
             ];
             starts.sort();
@@ -130,17 +130,20 @@ impl Engine {
             self.links.clear();
             self.generation += 1;
         }
-        let mut entry = Entry { code: 0, body: 0, block: block.clone() };
+        let mut entry = Entry { code: 0, body: 0, block: block.clone(), table: None };
         profile::amount(Amount::Blocks, 1);
         profile::amount(Amount::Instructions, block.insns as u64);
         profile::amount(Amount::Operations, block.ops.len() as u64);
-        if let Some(mut unit) = scalar::compile(&block, &self.opts, self.used, self.links.len()) {
+        let table = self.opts.watch_taint.then(|| written_table(&block));
+        let table_addr = table.as_ref().map_or(0, |t| t.as_ptr().wrapping_add(1) as u64);
+        if let Some(mut unit) = scalar::compile(&block, &self.opts, self.used, self.links.len(), table_addr) {
             let _scope = profile::scope(Activity::Install);
             profile::amount(Amount::Bytes, unit.code.len() as u64);
             let marks = std::mem::take(&mut unit.marks);
             let at = self.append(&unit.code);
             entry.code = self.pages.exec as u64 + at as u64;
             entry.body = unit.body as u64;
+            entry.table = table;
             if profile::sampling() { profile::code(entry.code, unit.cold, unit.code.len(), marks, "translated code"); }
             self.links.append(&mut unit.links);
         }
@@ -180,8 +183,8 @@ impl Engine {
             }
             // Undefined bits in registers that the block reads leave it to the
             // interpreter. Helpers follow undefined bits themselves, and the
-            // blocks behind this one check for them on their own. Without those
-            // checks, generated code returns after one block.
+            // blocks behind this one clear written slots and check for overlap
+            // inline. Without those checks, generated code returns after one block.
             let tainted = emu().taint.any();
             let block = &entry.block;
             let watched = self.opts.watch_taint;
@@ -190,7 +193,8 @@ impl Engine {
                 emu().interpret_as(Activity::Undefined, block, left)?;
                 continue;
             }
-            emu().regs.set(TAINTED, tainted as u64);
+            emu().publish_taint();
+            emu().regs.set(RUN_TABLE, 0);
             emu().regs.set(TABLE, table);
             let source = emu().jump_source;
             emu().regs.set(JUMP_SOURCE, source);
@@ -222,6 +226,7 @@ impl Engine {
             } else {
                 emu.instret = base + spent;
             }
+            if self.opts.watch_taint { emu.sync_taint(); }
             emu.finish_tainted(emu.instret);
             profile::instructions(Activity::Translated, emu.instret - base);
 

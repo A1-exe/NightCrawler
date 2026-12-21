@@ -14,14 +14,37 @@ use crate::il::fp;
 use crate::mmu::VirtAddr;
 use crate::state::{FP, MXCSR, RESERVED, RESERVED_SIZE};
 
-// The running kernel would report these extensions: IMAFDCBV and IMAFDC
-pub const fn hwcap(arch: Arch) -> u64 {
-    let letters: &[u8] = if matches!(arch, Arch::Riscv64) { b"IMAFDCBV" } else { b"IMAFDC" };
-    let mut bits = 0;
-    let mut i = 0;
-    while i < letters.len() {
-        bits |= 1 << (letters[i] - b'A');
-        i += 1;
+// Extensions for AT_HWCAP: IMAFDC, plus B and V where the architecture attribute
+// of the libraries names them. Without an attribute, RV64 reports IMAFDCBV and
+// RV32 reports IMAFDC.
+pub fn hwcap(arch: Arch, isa: Option<&str>) -> u64 {
+    let bit = |c: u8| 1u64 << (c - b'A');
+    let mut bits = b"IMAFDC".iter().fold(0, |acc, &c| acc | bit(c));
+    match isa {
+        None => {
+            if matches!(arch, Arch::Riscv64) {
+                bits |= bit(b'B') | bit(b'V');
+            }
+        }
+        Some(isa) => {
+            let (mut b, mut zba, mut zbb, mut zbs, mut v) = (false, false, false, false, false);
+            for ext in isa.split('_').skip(1) {
+                match ext.trim_end_matches(|c: char| c.is_ascii_digit() || c == 'p') {
+                    "b" => b = true,
+                    "zba" => zba = true,
+                    "zbb" => zbb = true,
+                    "zbs" => zbs = true,
+                    "v" => v = true,
+                    _ => {}
+                }
+            }
+            if b || (zba && zbb && zbs) {
+                bits |= bit(b'B');
+            }
+            if v {
+                bits |= bit(b'V');
+            }
+        }
     }
     bits
 }
@@ -596,4 +619,36 @@ fn op_32(funct7: u32, funct3: u32, a: u64, b: u64) -> Option<u64> {
         _ => return None,
     };
     Some(sext_w(result as u64))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bits(letters: &[u8]) -> u64 {
+        letters.iter().fold(0, |acc, &c| acc | 1 << (c - b'A'))
+    }
+
+    #[test]
+    fn hwcap_from_isa() {
+        assert_eq!(
+            hwcap(
+                Arch::Riscv64,
+                Some("rv64i2p1_m2p0_a2p1_f2p2_d2p2_c2p0_zicsr2p0_zifencei2p0_zmmul1p0_zaamo1p0_zalrsc1p0_zca1p0_zcd1p0"),
+            ),
+            bits(b"IMAFDC"),
+        );
+        assert_eq!(
+            hwcap(
+                Arch::Riscv64,
+                Some("rv64i2p1_m2p0_a2p1_f2p2_d2p2_c2p0_b1p0_v1p0_zicsr2p0_zba1p0_zbb1p0_zbs1p0_zvl128b1p0"),
+            ),
+            bits(b"IMAFDCBV"),
+        );
+        assert_eq!(
+            hwcap(Arch::Riscv64, Some("rv64i2p1_m2p0_a2p1_f2p2_d2p2_c2p0_zba1p0_zbb1p0_zbs1p0")),
+            bits(b"IMAFDCB"),
+        );
+        assert_eq!(hwcap(Arch::Riscv64, None), bits(b"IMAFDCBV"));
+    }
 }

@@ -87,13 +87,13 @@ A call costs about 23 nanoseconds even when the work itself takes none. In a loo
 
 `src/heap.rs` serves `malloc`, `free` and the other allocation functions through helpers as well, so translated code handles them without a full exit.
 
-The vector instructions that glibc's string functions use still run as helpers on RISC-V. A translation needs room for the 32 vector registers, 64 more slots, while helper declarations, block summaries and the masks of undefined bits all hold the 128 existing slots in one `u128`.
+The vector instructions that glibc's string functions use still run as helpers on RISC-V. A translation needs room for the 32 vector registers, 64 more slots, while helper declarations, block summaries and the masks of undefined bits all hold the 128 existing slots in one `u128`. The C library from `tests/rv64gc_sysroot.sh` contains no vector instructions, so the baseline of [roadmap.md](roadmap.md) cannot gain from wider masks, and they stay as they are.
 
 ## Undefined bits
 
 `src/il/taint.rs` gives every value a second value with its undefined bits. The rules stay exact for copies and bit manipulation, and turn pessimistic for multiplication and the like. A report appears once such a bit decides a branch, an address, an allocation size or a system call.
 
-The interpreter follows these bits. Translated code keeps running while registers hold some, as long as it reads none of them. A host slot tells each block that undefined bits exist. The block then asks the engine whether it reads an affected register: if so, the interpreter runs it, and otherwise the block goes on and its writes count as defined.
+The interpreter follows these bits. Translated code keeps running while registers hold some, as long as it reads none of them. A host slot tells each block that undefined bits exist, and two more hold a copy of the mask of affected registers. A block that starts first clears the registers that the previous block wrote: a table per block lists them for each count of finished instructions. It then tests its own register mask against the copy. If they overlap, the interpreter runs the block, and otherwise the block goes on and its writes count as defined. Rust brings its own record up to date from the copy whenever control returns to it, at exits and in helpers.
 
 ## Graphs
 

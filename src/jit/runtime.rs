@@ -1,10 +1,12 @@
 // What generated code shares: its options, the host slots behind the guest's
 // registers, and the thunks that every block calls for its rare cases.
 
+use std::sync::Arc;
+
 use crate::arch::Arch;
 use crate::coverage::{Mode, MAP_SIZE};
 use crate::emu::Emulator;
-use crate::il::{self, fp, Code, Helper, Op};
+use crate::il::{self, fp, Block, Code, Helper, Op};
 use crate::jit::asm::*;
 use crate::mmu::{UninitMode, VirtAddr};
 use crate::profile::{self, Activity};
@@ -20,13 +22,20 @@ pub const JUMP_SOURCE: usize = MXCSR + 3;
 pub const TABLE: usize = MXCSR + 4;
 // Edge counters of this lane
 pub const COUNTS: usize = MXCSR + 5;
+// Zero, or entry 1 of the written-slot table of the block that runs now
+pub const RUN_TABLE: usize = MXCSR + 6;
+// Budget register R15 plus the block's instruction count when that block started
+pub const RUN_START: usize = MXCSR + 7;
 pub const BUDGET: usize = MXCSR + 9;
 pub const HOST_MXCSR: usize = MXCSR + 10;
 // Last address where every access stays inside of memory
 pub const LIMIT: usize = MXCSR + 11;
-// Not zero while registers hold undefined bits. Each block then asks Rust
+// Not zero while registers hold undefined bits. Each block then checks inline
 // whether it may run.
 pub const TAINTED: usize = MXCSR + 12;
+// Low and high 64 bits of a copy of `taint.live` that generated code reads and
+// clears (occupies LIVE and LIVE + 1)
+pub const LIVE: usize = MXCSR + 13;
 // Operands for thunks
 pub const ARGS: usize = MXCSR + 16;
 
@@ -115,8 +124,6 @@ pub struct Thunks {
     pub eval: usize,
     pub fix_nan: usize,
     pub fix_int: usize,
-    // Block in RAX, remaining instructions in RDX. Returns a status in RAX.
-    pub taint: usize,
     // Continue at the program counter in its slot
     pub dispatch: usize,
     // Constants: permissions of ordinary data, and of data without a store
@@ -146,6 +153,23 @@ impl Options {
 
 // ---- Functions that the thunks call ----
 
+// What a block defines: entry 0 holds the address of the block, and entry 1 + n
+// the complement of the slots that its first n instructions write, low and high
+// half. Generated code clears these bits in LIVE when the next block starts.
+pub fn written_table(block: &Arc<Block>) -> Arc<[[u64; 2]]> {
+    let mut table = vec![[Arc::as_ptr(block) as u64, 0]];
+    let mut written = 0u128;
+    for op in &block.ops {
+        match op.code {
+            Code::Insn => table.push([!written as u64, !(written >> 64) as u64]),
+            Code::Set => written |= 1 << op.imm,
+            _ => {}
+        }
+    }
+    table.push([!written as u64, !(written >> 64) as u64]);
+    table.into()
+}
+
 // A block that runs although some registers hold undefined bits. None of them
 // feeds the generated code, which therefore computes defined values only.
 // Helpers still see the registers, so the slots that the block wrote before a
@@ -161,6 +185,34 @@ pub struct TaintedRun {
 }
 
 impl Emulator {
+    // Generated code clears slots in LIVE as blocks define them, and names the block
+    // that runs in RUN_TABLE. Bring the taint and the tainted run up to date.
+    pub fn sync_taint(&mut self) {
+        let live = (self.regs.get(LIVE + 1) as u128) << 64 | self.regs.get(LIVE) as u128;
+        self.taint.keep_only(live);
+        let table = self.regs.get(RUN_TABLE);
+        if table == 0 { return; }
+        // SAFETY: entry 0 of the table sits just before RUN_TABLE, and the engine holds the block
+        let block = unsafe { *((table - 16) as *const u64) } as usize;
+        let start = self.budget_end.wrapping_sub(self.regs.get(RUN_START));
+        if !matches!(self.tainted_run, Some(run) if run.block == block && run.start == start) {
+            self.tainted_run = Some(TaintedRun { block, next: 0, start });
+        }
+    }
+
+    // Show the taint to generated code
+    pub fn publish_taint(&mut self) {
+        let live = self.taint.live().0;
+        self.regs.set(LIVE, live as u64);
+        self.regs.set(LIVE + 1, (live >> 64) as u64);
+        let any = self.taint.any();
+        self.regs.set(TAINTED, any as u64);
+        if !any {
+            self.regs.set(RUN_TABLE, 0);
+            self.tainted_run = None;
+        }
+    }
+
     // The block of the tainted run stopped at instruction count `now`: the
     // slots that it wrote now hold defined values
     pub fn finish_tainted(&mut self, now: u64) {
@@ -227,15 +279,20 @@ extern "C" fn run_helper(emu: *mut Emulator, helper: *const Helper, remaining: u
     let (version, mode) = (emu.memory.code_version, emu.regs.get(MODE));
     // Without undefined bits, the helper runs as it is
     let result = if emu.taint.any() || emu.tainted_run.is_some() {
+        emu.sync_taint();
         emu.define_before(helper);
         let before = emu.taint.live();
         let result = emu.run_helper(unsafe { &*helper });
+        emu.publish_taint();
         if result.is_ok() && emu.taint.added_since(before) { return 2; }
         result
     } else {
         let helper = unsafe { &*helper };
         let result = (helper.run)(emu, helper.args);
-        if result.is_ok() && emu.taint.any() { return 2; }
+        if result.is_ok() && emu.taint.any() {
+            emu.publish_taint();
+            return 2;
+        }
         result
     };
     match result {
@@ -246,23 +303,6 @@ extern "C" fn run_helper(emu: *mut Emulator, helper: *const Helper, remaining: u
         Ok(()) if (emu.memory.code_version, emu.regs.get(MODE)) != (version, mode) => 2,
         Ok(()) => 0,
     }
-}
-
-// A block starts while registers hold undefined bits. Returns 1 if it reads
-// any of them, so that the interpreter has to run it, and 0 otherwise.
-extern "C" fn enter_tainted(emu: *mut Emulator, block: *const crate::il::Block, remaining: u64) -> u64 {
-    let emu = unsafe { &mut *emu };
-    let _scope = profile::scope(Activity::Tainted);
-    let start = emu.budget_end.wrapping_sub(remaining);
-    // The block before this one ran to its end
-    emu.finish_tainted(start);
-    if !emu.taint.any() {
-        emu.regs.set(TAINTED, 0);
-        return 0;
-    }
-    if emu.taint.overlaps(unsafe { &*block }.reads) { return 1; }
-    emu.tainted_run = Some(TaintedRun { block: block as usize, next: 0, start });
-    0
 }
 
 extern "C" fn evaluate(op: *const Op, a: u64, b: u64, c: u64) -> u64 {
@@ -508,17 +548,6 @@ pub fn write_thunks(opts: &mut Options, origin: usize) -> Vec<u8> {
     w.a.load(64, RDI, w.slot(EMU));
     w.a.mov(RSI, RAX);
     w.call(run_helper as *const () as usize);
-    w.restore();
-    w.a.ldmxcsr(w.slot(MXCSR));
-    w.a.ret();
-
-    t.taint = start(&mut w);
-    w.save();
-    w.a.stmxcsr(w.slot(MXCSR));
-    w.a.ldmxcsr(w.slot(HOST_MXCSR));
-    w.a.load(64, RDI, w.slot(EMU));
-    w.a.mov(RSI, RAX);
-    w.call(enter_tainted as *const () as usize);
     w.restore();
     w.a.ldmxcsr(w.slot(MXCSR));
     w.a.ret();

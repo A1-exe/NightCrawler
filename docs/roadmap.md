@@ -1,6 +1,6 @@
 # Roadmap
 
-**Status:** Step 2, cheaper exits, is in progress. Next action: build glibc 2.43 for rv64gc into a sysroot and measure the JSON parser against it.
+**Status:** Step 3, graphs as a second tier, is in progress. Next action: build hot loops into graphs that keep guest registers in host registers.
 
 NightCrawler runs programs for RISC-V, ARM, x86 and MIPS, each with 32 and 64 bits, on an interpreter and a scalar JIT. The work ahead makes it faster. Six steps lead there, in this order, and each one ends with numbers that a command can check.
 
@@ -49,7 +49,7 @@ Twice the speed in translated code would therefore gain a factor of 1.29 overall
 
 Done when the JSON parser reaches 37,500 cases per second on one thread and spends at least 75% of its time in translated code.
 
-**Outcome.** The parser now handles 43,270 cases per second, which meets the first condition. Translated code takes 45% of the time, so the step misses the second one by a wide margin. These changes produced the gain, roughly in the order of their effect:
+**Outcome.** The parser now handles 43,270 cases per second, which meets the first condition. Translated code takes 45% of the time, so the step misses the second one by a wide margin. With the C library built for rv64gc, described below, the share rises to 56% and still misses: corpus and coverage take 10.4%, reset 8.4%, heap calls 5.4%, helpers 3.7% and system calls 3.2%. These changes produced the gain, roughly in the order of their effect:
 
 - **Coverage.** Each edge of a branch gets a fixed counter when the JIT translates its block, so the counters of one case share a few cache lines and a short scan finds them. Indirect jumps hash into the other half of the map, and translated code lists such an edge on its first visit without a branch. Finding the edges of a case used to take 12% of the time.
 - **Undefined bits.** A block that reads no affected register stays in translated code. The interpreter's share for this reason fell from 13% to 0.4%, and the checks in translated code cost another 1.5%.
@@ -72,7 +72,30 @@ The profile of the final build:
 
 The profile's own clock took 14% of that time. `--profile places` puts RISC-V vector instructions at about 15% and heap calls at about 9% with their helper path. A translation of the vector instructions needs room for 32 more registers, which the slot masks of the IL cannot describe yet ([il.md](il.md#helpers)).
 
-The other guests show a different pattern. Their string functions need no helpers, which take under 0.05% of the Lua script's time on each of them. Undefined bits cost them instead. While any register holds such bits, every block entry asks the engine whether the block reads them. With `--uninit word`, those questions take 27.6% of the Lua script's time on AArch64, 17.4% on 32-bit ARM and 15.5% on i386. A block could compare its own register mask with the mask of undefined registers inline and clear the registers it writes. This step leaves that open.
+The other guests show a different pattern. Their string functions need no helpers, which take under 0.05% of the Lua script's time on each of them. Undefined bits cost them instead: while any register held such bits, every block entry asked the engine whether the block read them. With `--uninit word`, those questions took 27.6% of the Lua script's time on AArch64, 17.4% on 32-bit ARM and 15.5% on i386.
+
+Each block now answers the question itself. Generated code keeps a copy of the mask of undefined registers in two host slots. On entry, a block clears the registers that the previous block wrote, using a table of written registers per instruction count, and then tests its own register mask against the copy. Only a block that reads an affected register leaves for the interpreter, and Rust brings its own record up to date whenever control returns to it. The Lua script, median of five runs with `--uninit word`:
+
+| Guest | Before | After |
+| --- | --- | --- |
+| AArch64 | 0.275 s | 0.200 s |
+| 32-bit ARM | 0.32 s | 0.29 s |
+| i386 | 0.38 s | 0.34 s |
+
+With `--uninit off` the times stay the same, and the profile of AArch64 no longer lists the check at all. Every block carries the check, so the code per guest instruction grows by about 5 bytes in word mode: from 76.0 to 80.7 bytes for the Lua script on AArch64, and from 59.8 to 64.1 bytes for the parser.
+
+**A C library without vector instructions.** `tests/rv64gc_sysroot.sh` builds GCC 15.2 and glibc 2.43 for plain rv64gc, and installs glibc, libgcc_s and libstdc++ into `target/toolchains/riscv64-rv64gc/sysroot`. objdump finds no `vsetvli`, no `orc.b` and no other vector instruction in ld.so, libc, libm, libgcc_s or libstdc++. The loader reads the architecture attribute of ld.so, or of a static program, and reports only IMAFDC in `AT_HWCAP` when the attribute names neither B nor V. The benchmarks now come from that compiler as well.
+
+The same parser binary, built with `-march=rv64gc`, ran against both libraries. Medians of two rounds of five runs:
+
+| C library | Cases per second | Translated code | Helpers | Guest instructions for 40,000 cases |
+| --- | --- | --- | --- | --- |
+| Ubuntu, RVA23 | 31,800 | 43% | 31% | 444 million |
+| rv64gc | 46,700 | 56% | 3.7% | 525 million |
+
+The rv64gc library becomes the baseline for the steps that follow. It is a new starting point, not a speedup: the scalar string functions run more guest instructions, and the parser compiled for RVA23 against Ubuntu's library still reaches 49,800 cases per second on the same build. The corpora also differ, because each library has its own branches. Ubuntu's library ran 8.8 million helpers per 40,000 cases, the rv64gc one 1.3 million.
+
+Vector instructions take about 15% of the time with Ubuntu's library and none with the baseline. A translation would need wider slot masks, and the baseline cannot gain from it, so the masks keep their 128 slots and the vector instructions keep their helpers.
 
 Translated code itself now runs at about 610 million guest instructions per second, or 6.9 cycles of the 4.2 GHz time-stamp counter per instruction, up from 270 million. The loops of `bench/bench.c` reach about 2.5 billion by the same measure. 4,405 samples of the host's program counter over 200,000 cases split the time of translated code and its thunks this way:
 
@@ -117,31 +140,37 @@ Each of these waits for a measurement:
 
 All numbers come from one thread of a Ryzen 7 5800X, which supports AVX2 but not AVX-512.
 
-| Measurement | `f038d0e` | Step 1 | Step 2 | Target |
-| --- | --- | --- | --- | --- |
-| JSON parser, cases per second | 19,000 | 18,960 | 43,270 | 37,500 |
-| JSON parser, share of translated code | 44% | 43% | 45% | 75% |
-| `bench/bench.c`, instructions per second | 1.8 billion | 1.8 billion | 1.8 billion | 3.5 billion |
-| Lua script, seconds | 0.12 | 0.16 | 0.16 | |
-| Lua script, share of translation | | 59% | 58% | |
-| Translated code per guest instruction | 51 bytes | 50 bytes | 59 bytes | |
+| Measurement | `f038d0e` | Step 1 | Step 2 | rv64gc baseline | Target |
+| --- | --- | --- | --- | --- | --- |
+| JSON parser, cases per second | 19,000 | 18,960 | 43,270 | 46,700 | 37,500 |
+| JSON parser, share of translated code | 44% | 43% | 45% | 56% | 75% |
+| `bench/bench.c`, instructions per second | 1.8 billion | 1.8 billion | 1.8 billion | 1.8 billion | 3.5 billion |
+| Lua script, seconds | 0.12 | 0.16 | 0.16 | 0.155 | |
+| Lua script, share of translation | | 59% | 58% | 60% | |
+| Translated code per guest instruction | 51 bytes | 50 bytes | 59 bytes | 64 bytes | |
+
+The rv64gc baseline uses the build that ends step 2, with programs and libraries from `tests/rv64gc_sysroot.sh`. The steps from here on compare against it.
 
 The Lua script is `t.lua` from the test programs, run with `--uninit off` on Lua 5.4.7 for RISC-V. A build of `f038d0e` takes 0.16 seconds for it as well, so the 0.12 seconds of the plan came from another setup.
 
-The JSON figures from step 2 on are medians of seven runs pinned to one core. The seven single runs of the final build ranged from 39,360 to 45,060, so comparisons between two builds alternate their runs. `e5167c4`, the commit after step 1, reaches 19,756 cases per second this way. Seed 1 now builds a corpus of 296 entries and 1,341 edges instead of 308 and 1,366. Branch edges get their counters in the order in which code first runs, so a change to that order also changes the corpus. Over seeds 2 to 6, the old hash and the numbering both averaged 1,307 edges.
+The JSON figures from step 2 on are medians of runs pinned to one core, and comparisons between two builds alternate their runs. The seven runs behind the 43,270 of step 2 ranged from 39,360 to 45,060. Later, on a quieter machine, ten runs of the same build ranged from 49,130 to 50,890, with a median of 50,300, so the machine's state moves these figures by more than some of the changes they compare. `e5167c4`, the commit after step 1, reaches 19,756 cases per second this way. Seed 1 now builds a corpus of 296 entries and 1,341 edges instead of 308 and 1,366. Branch edges get their counters in the order in which code first runs, so a change to that order also changes the corpus. Over seeds 2 to 6, the old hash and the numbering both averaged 1,307 edges.
 
 `bench/bench.c` counts all guest instructions over the wall time of the run, translation included. The code per guest instruction grew with the code for undefined bits: with `--uninit off`, `bench/bench.c` stays at 49.9 bytes, as before.
 
 The same build of `f038d0e` fuzzes the JSON parser at 20,950 cases per second. Since commit `1ca608c`, the session covers 1,366 edges instead of 1,332 and runs longer inputs. It does more work per case, while its speed rose from 143 to 150 million instructions per second. With `--profile on`, the clock itself costs between 0.2% and 7% of the time, and the report says how much.
 
-These commands produce them:
+These commands produce the figures of the rv64gc baseline:
 
 ```sh
-riscv64-linux-gnu-gcc -O2 bench/json.c -o /tmp/json
-nightcrawler fuzz --engine jit --jobs 1 --seed 1 --cases 40000 --corpus bench/json --profile on /tmp/json
-riscv64-linux-gnu-gcc -O2 -march=rv64gc bench/bench.c -o /tmp/bench
-nightcrawler run --profile on /tmp/bench
+tests/rv64gc_sysroot.sh
+TC=target/toolchains/riscv64-rv64gc
+$TC/gcc/bin/riscv64-linux-gnu-gcc -O2 bench/json.c -o /tmp/json
+nightcrawler fuzz --engine jit --jobs 1 --seed 1 --cases 40000 --corpus bench/json --sysroot $TC/sysroot --profile on /tmp/json
+$TC/gcc/bin/riscv64-linux-gnu-gcc -O2 bench/bench.c -o /tmp/bench
+nightcrawler run --sysroot $TC/sysroot --profile on /tmp/bench
 ```
+
+Earlier columns used Ubuntu's `riscv64-linux-gnu-gcc` and its libraries in `/usr/riscv64-linux-gnu`, with `-march=rv64gc` for `bench/bench.c` only.
 
 ## Appendix: Original directive
 

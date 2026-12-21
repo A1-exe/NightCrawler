@@ -31,7 +31,6 @@ activities! {
     SlowLoad "slow loads",
     SlowStore "slow stores",
     Forget "new stack frames",
-    Tainted "undefined bits in translated code",
     Undefined "interpreter: undefined bits",
     Trace "interpreter: tracing",
     Retry "interpreter: access that failed",

@@ -117,7 +117,7 @@ pub struct Unit {
 }
 
 // Returns None for a block with too many live values
-pub fn compile(block: &Arc<Block>, opts: &Options, origin: usize, first_link: usize) -> Option<Unit> {
+pub fn compile(block: &Arc<Block>, opts: &Options, origin: usize, first_link: usize, table: u64) -> Option<Unit> {
     let count = block.ops.len();
     let info = {
         let _scope = profile::scope(Activity::Optimize);
@@ -151,7 +151,7 @@ pub fn compile(block: &Arc<Block>, opts: &Options, origin: usize, first_link: us
     gen.a.alu_imm(Alu::Sub, 64, Rm::R(R15), block.insns as i32);
     gen.a.jump_if(Cond::Sign, bail);
     let body = gen.a.here() - origin;
-    // While registers hold undefined bits, Rust decides whether the block may run
+    // While registers hold undefined bits, check inline whether the block may run
     let taint = opts.watch_taint.then(|| {
         let (at, back) = (gen.a.label(), gen.a.label());
         gen.a.alu_imm(Alu::Cmp, 64, gen.slot(TAINTED), 0);
@@ -164,13 +164,51 @@ pub fn compile(block: &Arc<Block>, opts: &Options, origin: usize, first_link: us
     gen.cold_code(first_link);
     if let Some((at, back)) = taint {
         gen.mark_rare("check for undefined bits");
+        let (fresh, clean, slow) = (gen.a.label(), gen.a.label(), gen.a.label());
+        let insns = block.insns as i32;
         gen.a.bind(at);
-        gen.a.constant(RAX, Arc::as_ptr(block) as u64);
-        gen.a.lea(64, RDX, mem(R15, block.insns as i32));
-        gen.a.call_at(opts.thunks.taint);
-        gen.a.test(32, Rm::R(RAX), RAX);
-        gen.a.jump_if(Cond::Equal, back);
-        gen.a.alu_imm(Alu::Add, 64, Rm::R(R15), block.insns as i32);
+        gen.a.load(64, RDX, gen.slot(RUN_TABLE));
+        gen.a.test(64, Rm::R(RDX), RDX);
+        gen.a.jump_if(Cond::Equal, fresh);
+        // Clear the slots that the previous block defined before it left
+        gen.a.load(64, RAX, gen.slot(RUN_START));
+        gen.a.lea(64, RCX, mem(R15, insns));
+        gen.a.alu(Alu::Sub, 64, RAX, Rm::R(RCX));
+        gen.a.shift_imm(Shift::Shl, 64, Rm::R(RAX), 4);
+        gen.a.alu(Alu::Add, 64, RDX, Rm::R(RAX));
+        gen.a.load(64, RCX, mem(RDX, 0));
+        gen.a.alu_store(Alu::And, 64, gen.slot(LIVE), RCX);
+        gen.a.load(64, RCX, mem(RDX, 8));
+        gen.a.alu_store(Alu::And, 64, gen.slot(LIVE + 1), RCX);
+        gen.a.bind(fresh);
+        gen.a.load(64, RAX, gen.slot(LIVE));
+        gen.a.load(64, RCX, gen.slot(LIVE + 1));
+        gen.a.mov(RDX, RAX);
+        gen.a.alu(Alu::Or, 64, RDX, Rm::R(RCX));
+        gen.a.jump_if(Cond::Equal, clean);
+        let (reads_lo, reads_hi) = (block.reads as u64, (block.reads >> 64) as u64);
+        if reads_lo != 0 {
+            gen.a.constant(RDX, reads_lo);
+            gen.a.test(64, Rm::R(RAX), RDX);
+            gen.a.jump_if(Cond::NotEqual, slow);
+        }
+        if reads_hi != 0 {
+            gen.a.constant(RDX, reads_hi);
+            gen.a.test(64, Rm::R(RCX), RDX);
+            gen.a.jump_if(Cond::NotEqual, slow);
+        }
+        gen.a.constant(RAX, table);
+        gen.a.store(64, gen.slot(RUN_TABLE), RAX);
+        gen.a.lea(64, RAX, mem(R15, insns));
+        gen.a.store(64, gen.slot(RUN_START), RAX);
+        gen.a.jump(back);
+        gen.a.bind(clean);
+        gen.a.store_imm(64, gen.slot(TAINTED), 0);
+        gen.a.store_imm(64, gen.slot(RUN_TABLE), 0);
+        gen.a.jump(back);
+        gen.a.bind(slow);
+        gen.a.store_imm(64, gen.slot(RUN_TABLE), 0);
+        gen.a.alu_imm(Alu::Add, 64, Rm::R(R15), insns);
         gen.set_slot(PC, block.pc);
         gen.leave(Reason::Continue);
     }

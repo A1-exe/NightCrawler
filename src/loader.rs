@@ -36,9 +36,9 @@ pub const STACK_SIZE: usize = 1024 * 1024;
 const PIE_BASE: usize = 0x10_0000;
 
 // Features of the processor that C libraries look for
-fn hwcap(arch: Arch) -> u64 {
+fn hwcap(arch: Arch, riscv_arch: Option<&str>) -> u64 {
     match arch {
-        Arch::Riscv64 | Arch::Riscv32 => crate::riscv::hwcap(arch),
+        Arch::Riscv64 | Arch::Riscv32 => crate::riscv::hwcap(arch, riscv_arch),
         // CPUID leaf 1 reports the same bits in EDX
         Arch::X86_64 | Arch::I386 => crate::x86::FEATURES_EDX as u64,
         /* FP and ASIMD */ Arch::Aarch64 => 0b11,
@@ -83,6 +83,19 @@ struct Image {
     heap_calls: Vec<(usize, HeapCall)>,
     // Decoder mode of its code
     mode: u64,
+    // Value of the Tag_RISCV_arch attribute for RISC-V ELF files
+    riscv_arch: Option<String>,
+}
+
+// Read the Tag_RISCV_arch attribute from a RISC-V ELF file.
+fn riscv_arch(file: &ElfBytes<AnyEndian>) -> Option<String> {
+    const SHT_RISCV_ATTRIBUTES: u32 = 0x7000_0003;
+    let section = file.section_headers()?.iter().find(|s| s.sh_type == SHT_RISCV_ATTRIBUTES)?;
+    let (data, None) = file.section_data(&section).ok()? else { return None };
+    let start = data.windows(4).position(|w| w == b"rv32" || w == b"rv64")?;
+    let rest = &data[start..];
+    let end = rest.iter().position(|&b| b == 0)?;
+    std::str::from_utf8(&rest[..end]).ok().map(str::to_string)
 }
 
 // Which variant of the floating-point unit a MIPS program needs
@@ -194,6 +207,7 @@ impl Emulator {
             interpreter,
             heap_calls: heap_symbols(&contents).iter().map(|s| (bias + s.address, s.call)).collect(),
             mode: if self.arch.is_mips() { mips_mode(self.arch, &file, &contents) } else { 0 },
+            riscv_arch: self.arch.is_riscv().then(|| riscv_arch(&file)).flatten(),
         })
     }
 
@@ -221,7 +235,7 @@ impl Emulator {
             }
         }
 
-        let (entry, interpreter_base) = match &program.interpreter {
+        let (entry, interpreter_base, riscv_arch) = match &program.interpreter {
             Some(name) => {
                 let image = self.map_image(&self.host_path(name)).map_err(|e| match e {
                     EmuExit::LoadError(e) => load_error(format!("{e} (set --sysroot to a root directory for {})", self.arch.name())),
@@ -231,9 +245,9 @@ impl Emulator {
                 // before libc provides malloc, so that tail must be writable
                 let rw = Perm(PermBit::Read as u8 | PermBit::Write as u8);
                 self.memory.set_perms(VirtAddr(image.end), page_align(image.end) - image.end, rw)?;
-                (image.entry, image.bias)
+                (image.entry, image.bias, image.riscv_arch)
             }
-            None => (program.entry, 0),
+            None => (program.entry, 0, program.riscv_arch),
         };
 
         // Signal handlers return to this code
@@ -282,7 +296,7 @@ impl Emulator {
             (AT_GID, 1000),
             (AT_EGID, 1000),
             (AT_PLATFORM, platform),
-            (AT_HWCAP, hwcap(self.arch)),
+            (AT_HWCAP, hwcap(self.arch, riscv_arch.as_deref())),
             (AT_SECURE, 0),
             (AT_RANDOM, random),
             (AT_EXECFN, exec_name),
