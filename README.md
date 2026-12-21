@@ -135,6 +135,7 @@ nightcrawler fuzz --engine verify-vector --cores 0 --seed 1 --cases 200 ./progra
 - [docs/il.md](docs/il.md) specifies the intermediate language and the loop-graph tier.
 - [docs/vector.md](docs/vector.md) describes four-lane AVX2 vectorized emulation.
 - [docs/roadmap.md](docs/roadmap.md) tracks the performance steps and measurements.
+- [docs/snapshots.md](docs/snapshots.md) sketches a future way to fuzz user programs and kernel code from external snapshots.
 
 ## Current
 This project is an educational project, primarily centered around learning:
