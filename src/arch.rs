@@ -61,7 +61,92 @@ const MIPS32: Abi = Abi {
 };
 const MIPS64: Abi = Abi { machine: "mips64", syscall_args: &[4, 5, 6, 7, 8, 9], ..MIPS32 };
 
+// Where a function finds one of its integer arguments
+pub enum Argument {
+    Register(usize),
+    // Distance from the stack pointer at the first instruction
+    Stack(u64),
+}
+
+const RISCV_NAMES: [&str; 32] = [
+    "zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2", "s0", "s1", "a0", "a1", "a2", "a3", "a4", "a5",
+    "a6", "a7", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11", "t3", "t4", "t5", "t6",
+];
+const X86_NAMES: [&str; 8] = ["ax", "cx", "dx", "bx", "sp", "bp", "si", "di"];
+const MIPS_NAMES: [&str; 32] = [
+    "zero", "at", "v0", "v1", "a0", "a1", "a2", "a3", "t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7",
+    "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "t8", "t9", "k0", "k1", "gp", "sp", "fp", "ra",
+];
+
 impl Arch {
+    // Slot of a general register, by the names that debuggers use
+    pub fn register(self, name: &str) -> Option<usize> {
+        let numbered = |prefix: &str, count: usize| {
+            name.strip_prefix(prefix)?.parse().ok().filter(|&n: &usize| n < count && name == format!("{prefix}{n}"))
+        };
+        match self {
+            Arch::Riscv64 | Arch::Riscv32 => {
+                if name == "fp" { return Some(8); }
+                RISCV_NAMES.iter().position(|&n| n == name).or_else(|| numbered("x", 32))
+            }
+            Arch::X86_64 => {
+                let old = name.strip_prefix('r').and_then(|name| X86_NAMES.iter().position(|&n| n == name));
+                old.or_else(|| numbered("r", 16).filter(|&n| n >= 8))
+            }
+            Arch::I386 => name.strip_prefix('e').and_then(|name| X86_NAMES.iter().position(|&n| n == name)),
+            Arch::Aarch64 => match name {
+                "fp" => Some(29),
+                "lr" => Some(30),
+                "sp" => Some(31),
+                _ => numbered("x", 31),
+            },
+            Arch::Arm => match name {
+                "fp" => Some(11),
+                "ip" => Some(12),
+                "sp" => Some(13),
+                "lr" => Some(14),
+                _ => numbered("r", 15),
+            },
+            Arch::Mips { abi, .. } => {
+                // The newer calling conventions call registers 8 to 11 a4 to a7,
+                // and 12 to 15 t0 to t3
+                let wide = abi != MipsAbi::O32;
+                match numbered("a", 8).filter(|&n| wide && n >= 4) {
+                    Some(n) => return Some(n + 4),
+                    None if wide => if let Some(n) = numbered("t", 8) { return (n < 4).then_some(n + 12); },
+                    None => {}
+                }
+                MIPS_NAMES.iter().position(|&n| n == name).or_else(|| numbered("r", 32))
+            }
+        }
+    }
+
+    // Where the first instruction of a function finds argument `n`, counted from
+    // zero
+    pub fn argument(self, n: usize) -> Argument {
+        let registers: &[usize] = match self {
+            Arch::Riscv64 | Arch::Riscv32 => &[10, 11, 12, 13, 14, 15, 16, 17],
+            Arch::X86_64 => &[7, 6, 2, 1, 8, 9],
+            Arch::I386 => &[],
+            Arch::Aarch64 => &[0, 1, 2, 3, 4, 5, 6, 7],
+            Arch::Arm => &[0, 1, 2, 3],
+            Arch::Mips { abi: MipsAbi::O32, .. } => &[4, 5, 6, 7],
+            Arch::Mips { .. } => &[4, 5, 6, 7, 8, 9, 10, 11],
+        };
+        if let Some(&slot) = registers.get(n) { return Argument::Register(slot); }
+        // Words below the first argument on the stack
+        let skipped = match self {
+            // The return address
+            Arch::X86_64 | Arch::I386 => 1,
+            // Room for the arguments that came in registers
+            Arch::Mips { abi: MipsAbi::O32, .. } => 4,
+            _ => 0,
+        };
+        // MIPS n32 stores arguments in the size of a register
+        let size = self.word().max(self.register_bits() as usize / 8);
+        Argument::Stack(((n - registers.len() + skipped) * size) as u64)
+    }
+
     // Identify the architecture of an ELF file
     pub fn of(header: &FileHeader<AnyEndian>) -> Option<Self> {
         const EF_MIPS_ABI2: u32 = 0x20;

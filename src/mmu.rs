@@ -855,6 +855,58 @@ impl Mmu {
         true
     }
 
+    // Give a range the same permissions in all lanes of a group
+    fn fill_group(lanes: &mut [&mut Mmu; GROUP], range: &Range<usize>, perm: Perm) {
+        assert!(range.end <= lanes[0].store.total());
+        let base = lanes[0].permissions();
+        // Whole words of all lanes follow each other
+        let (first, last) = (range.start.next_multiple_of(WORD), range.end & !(WORD - 1));
+        // SAFETY: the storage of a group holds `GROUP` words for each word of the range
+        unsafe {
+            if first < last { base.add(first * GROUP).write_bytes(perm.0, (last - first) * GROUP); }
+            for at in (range.start..first.min(range.end)).chain(last.max(first)..range.end) {
+                for lane in 0..GROUP { *base.add(lanes[0].offset(at) + lane * WORD) = perm.0; }
+            }
+        }
+        for lane in lanes {
+            lane.note_perms(range, perm);
+            lane.mark(range.clone());
+        }
+    }
+
+    // `alloc` for all lanes of a group at once. Returns None, and changes nothing,
+    // unless every lane has fresh memory at the same place.
+    pub fn alloc_group(mut lanes: [&mut Mmu; GROUP], size: usize) -> Option<VirtAddr> {
+        let first = &*lanes[0];
+        let capacity = size.checked_add(first.heap_gap + 0xF)? & !0xF;
+        let base = first.arena.start.next_multiple_of(0x10);
+        let end = base.checked_add(capacity)?;
+        if lanes.iter().any(|lane| lane.arena != first.arena) || end > first.arena.end || end > first.len() { return None; }
+        let open = if first.uninit == UninitMode::Off { PermBit::Read as u8 } else { 0 };
+        let perm = Perm(PermBit::ReadAfterWrite as u8 | PermBit::Write as u8 | open);
+        Self::fill_group(&mut lanes, &(base..base + size), perm);
+        Self::fill_group(&mut lanes, &(base + size..base + size.next_multiple_of(UNINIT_WORD)), Perm(PermBit::Tail as u8));
+        for lane in lanes {
+            lane.arena.start = end;
+            lane.log_allocation(VirtAddr(base), Some(size));
+        }
+        Some(VirtAddr(base))
+    }
+
+    // `free` for all lanes of a group at once. Returns false, and changes nothing,
+    // unless every lane has an allocation of the same size there.
+    pub fn free_group(mut lanes: [&mut Mmu; GROUP], base: VirtAddr) -> bool {
+        let Some(size) = lanes[0].get_alloc_size(base) else { return false };
+        let end = base.0 + size;
+        if end > lanes[0].len() || lanes[1..].iter().any(|lane| lane.get_alloc_size(base) != Some(size)) { return false; }
+        Self::fill_group(&mut lanes, &(base.0..end), Perm(PermBit::Freed as u8));
+        for lane in lanes {
+            lane.log_allocation(base, None);
+            lane.quarantine.push((base.0, (size + lane.heap_gap + 0xF) & !0xF));
+        }
+        true
+    }
+
     // Whether this address lies in a freed allocation
     pub fn is_freed(&self, addr: VirtAddr) -> bool {
         self.range(addr, 1, Perm(0)).is_ok_and(|r| self.perm(r.start).0 & PermBit::Freed as u8 != 0)
@@ -1642,6 +1694,45 @@ mod tests {
             let fresh = PermBit::Write as u8 | PermBit::ReadAfterWrite as u8;
             let first = if (start..start + len).contains(&99) { 100 } else { start };
             assert!((0..256).all(|i| (seen[0][i] == fresh) == (first..start + len).contains(&i)), "{len} bytes from {start}");
+        }
+    }
+
+    // Allocations for a whole group must match those of each lane alone
+    #[test]
+    fn a_group_allocates_like_single_lanes() {
+        fn group(lanes: &mut [Mmu]) -> [&mut Mmu; GROUP] {
+            lanes.iter_mut().collect::<Vec<_>>().try_into().ok().unwrap()
+        }
+        for uninit in [UninitMode::Off, UninitMode::Word] {
+            let mut base = Mmu::new(1 << 20, uninit);
+            let start = base.reserve(1 << 16, PAGE_SIZE).unwrap().0;
+            base.set_arena(start..start + 2000, 0x10);
+            let mut single = base.fork();
+            let mut lanes = base.fork_lanes(GROUP);
+            let mut places = Vec::new();
+            for size in [0, 1, 7, 8, 13, 24, 100, 5, 31, 640] {
+                let place = single.alloc(size).unwrap();
+                assert_eq!(Mmu::alloc_group(group(&mut lanes), size), Some(place), "{size}");
+                places.push(place);
+            }
+            for place in [places[3], places[6], places[0]] {
+                assert!(single.free(place) && Mmu::free_group(group(&mut lanes), place));
+                assert!(!Mmu::free_group(group(&mut lanes), place));
+            }
+            for lane in &lanes {
+                assert_eq!(lane.first_difference(&single), None);
+                assert_eq!((&lane.arena, &lane.quarantine), (&single.arena, &single.quarantine));
+            }
+            // Neither call may change anything if it cannot serve all lanes
+            assert_eq!(Mmu::alloc_group(group(&mut lanes), 1 << 12), None);
+            lanes[2].alloc(8).unwrap();
+            assert_eq!(Mmu::alloc_group(group(&mut lanes), 8), None);
+            lanes[1].free(places[4]);
+            assert!(!Mmu::free_group(group(&mut lanes), places[4]));
+            assert_eq!(lanes[0].first_difference(&single), None);
+            // A reset undoes all of it
+            Mmu::reset_group(group(&mut lanes), &base);
+            for lane in &lanes { assert_eq!(lane.first_difference(&base), None); }
         }
     }
 

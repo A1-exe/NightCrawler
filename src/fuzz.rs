@@ -20,8 +20,8 @@ use crate::mutate::{mutate, solve, tokens};
 use crate::pace::{Cost, Pace};
 use crate::profile::{self, Activity};
 use crate::state::SLOTS;
-use crate::sys::reads_fuzz_input;
-use crate::{run_guest, settle, Options};
+use crate::harness::{Harness, Placement};
+use crate::{fail, run_guest, settle, Options};
 use nightcrawler::{rdstc, set_thread_affinity, Rng};
 
 const STATS_INTERVAL: Duration = Duration::from_millis(100);
@@ -101,6 +101,7 @@ type FaultKey = (Discriminant<EmuExit>, u64);
 
 struct Session {
     base: Emulator,
+    placement: Placement,
     stats: Mutex<Stats>,
     // Cases that the workers have claimed so far
     started: AtomicU64,
@@ -122,11 +123,6 @@ struct Session {
     disk_failed: AtomicBool,
 }
 
-fn fail(message: String) -> ! {
-    eprintln!("nightcrawler: {message}");
-    std::process::exit(1);
-}
-
 // Read every file of a directory, in the order of their names
 fn read_inputs(dir: &Path, max_len: usize) -> std::io::Result<Vec<Vec<u8>>> {
     let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)?.map(|e| Ok(e?.path())).collect::<std::io::Result<_>>()?;
@@ -144,16 +140,16 @@ fn hash(data: &[u8]) -> u64 {
     data.iter().fold(0xcbf2_9ce4_8422_2325, |acc, &byte| (acc ^ byte as u64).wrapping_mul(0x0100_0000_01b3))
 }
 
-pub fn fuzz(mut base: Emulator, opts: &Options) {
-    // Run up to the first read from stdin. No earlier instruction depends on
-    // the input, so every case can start from here.
-    let exit = run_guest(&mut base, reads_fuzz_input, |emu, fault| {
+pub fn fuzz(mut base: Emulator, harness: &Harness, opts: &Options) {
+    // No instruction before the snapshot depends on the input, so every case can
+    // start from there
+    let placement = harness.reach(&mut base, |emu, fault| {
         println!("Before the snapshot: {fault:x?} at pc {}", emu.location());
-    });
-    if exit != EmuExit::Syscall {
-        fail(format!("the program stopped before it read from stdin: {exit:x?} at pc {}", base.location()));
+    }).unwrap_or_else(|e| fail(e));
+    println!("Snapshot taken after {} instructions at pc {}", base.instret, base.location());
+    if let Err(exit) = placement.place(&mut base.fork(), &vec![b'A'; opts.max_len]) {
+        fail(format!("an input of {} bytes does not fit: {exit:x?}. Lower --max-len", opts.max_len));
     }
-    println!("Snapshot taken after {} instructions", base.instret);
 
     let mut seeds = Vec::new();
     let mut saved = HashSet::new();
@@ -179,6 +175,7 @@ pub fn fuzz(mut base: Emulator, opts: &Options) {
 
     let session = Arc::new(Session {
         base,
+        placement,
         stats: Mutex::default(),
         started: AtomicU64::new(0),
         limit: opts.cases,
@@ -283,8 +280,11 @@ struct Run {
 }
 
 impl Run {
-    fn ended(&self) -> bool { matches!(self.exit, EmuExit::Exit(_)) }
+    fn ended(&self) -> bool { is_normal(&self.exit) }
 }
+
+// Whether a case ended as the program or the harness wanted
+fn is_normal(exit: &EmuExit) -> bool { matches!(exit, EmuExit::Exit(_) | EmuExit::Arrived) }
 
 // Coverage that no input reached before
 struct Found {
@@ -358,13 +358,23 @@ fn plan(cut: Cut, count: usize, odds: f64) -> Vec<Step> {
 // The case limit is exhausted
 struct Finished;
 
+// The cases of a worker by their source. Those that solve comparisons differ in a
+// few bytes, so their lanes stay together for longer than those of mutated inputs.
+#[derive(Clone, Copy)]
+enum Work {
+    Mutate,
+    Solve,
+}
+
 struct Worker<'a> {
     session: &'a Session,
     emu: Emulator,
+    // Exists from the first case that runs in a group on
     group: Option<Group>,
-    // Whether the next cases run in groups, and what decides that
+    // Whether the next cases run in groups, and what decides that for each kind
+    // of `Work`
     grouped: bool,
-    pace: Option<Pace>,
+    paces: Option<[Pace; 2]>,
     // Instructions of all cases so far
     executed: u64,
     rng: Rng,
@@ -386,14 +396,12 @@ struct Worker<'a> {
 impl<'a> Worker<'a> {
     fn new(session: &'a Session, seed: u64) -> Self {
         let engine = session.base.engine;
-        let group = matches!(engine, EngineKind::Auto | EngineKind::Vector | EngineKind::VerifyVector)
-            .then(|| Group::new(&session.base));
         Self {
             session,
             emu: session.base.fork(),
-            grouped: group.is_some() && engine != EngineKind::Auto,
-            group,
-            pace: (engine == EngineKind::Auto).then(Pace::new),
+            grouped: matches!(engine, EngineKind::Vector | EngineKind::VerifyVector),
+            group: None,
+            paces: (engine == EngineKind::Auto).then(|| [Pace::new(), Pace::new()]),
             executed: 0,
             // The generator cannot leave a state of zero
             rng: Rng::new_with_seed(if seed == 0 { 1 } else { seed }),
@@ -432,27 +440,29 @@ impl<'a> Worker<'a> {
                 self.try_input(&input)?;
                 continue;
             };
-            let plan = self.pace.as_mut().map_or([self.grouped; 2], Pace::plan);
-            let mut costs = [Cost::default(); 2];
-            for (grouped, cost) in plan.into_iter().zip(&mut costs) {
-                self.grouped = grouped;
-                let (start, executed) = (rdstc(), self.executed);
-                const { assert!(ROUNDS % (2 * LANES) == 0) };
-                for _ in 0..ROUNDS / 2 / LANES {
+            const { assert!(ROUNDS % LANES == 0) };
+            self.paced(Work::Mutate, |worker| {
+                for _ in 0..ROUNDS / LANES {
                     for slot in &mut inputs {
                         slot.clone_from(&entry.data);
                         let _scope = profile::scope(Activity::Mutate);
-                        mutate(slot, &mut self.rng, &other.data, &self.tokens, self.session.max_len);
+                        mutate(slot, &mut worker.rng, &other.data, &worker.tokens, worker.session.max_len);
                     }
-                    self.try_group(&inputs)?;
+                    worker.try_group(&inputs)?;
                 }
-                *cost = Cost { cycles: rdstc() - start, instrs: self.executed - executed };
-            }
-            if let Some(pace) = &mut self.pace {
-                pace.record(plan, costs);
-                self.grouped = pace.grouped;
-            }
+                Ok(())
+            })?;
         }
+    }
+
+    // Run some cases the way that suits this kind of work
+    fn paced(&mut self, work: Work, cases: impl FnOnce(&mut Self) -> Result<(), Finished>) -> Result<(), Finished> {
+        if let Some(paces) = &self.paces { self.grouped = paces[work as usize].grouped; }
+        let (start, executed) = (rdstc(), self.executed);
+        cases(self)?;
+        let cost = Cost { cycles: rdstc() - start, instrs: self.executed - executed };
+        if let Some(paces) = &mut self.paces { paces[work as usize].record(cost); }
+        Ok(())
     }
 
     // Copy what other workers added to the shared corpus
@@ -494,10 +504,7 @@ impl<'a> Worker<'a> {
         let run_start = rdstc();
         self.emu.coverage.mode = mode;
         self.emu.instret_limit = session.base.instret.saturating_add(session.budget.load(Relaxed));
-        // This reuses the buffer of the previous case
-        let buffer = Arc::make_mut(&mut self.emu.files.input);
-        buffer.clear();
-        buffer.extend_from_slice(input);
+        session.placement.place(&mut self.emu, input).expect("a longer input fitted before");
 
         let mut watch = Watch::new(&self.known_faults);
         let exit = run_guest(&mut self.emu, |_| false, |emu, fault| watch.uninit(emu, fault));
@@ -512,16 +519,14 @@ impl<'a> Worker<'a> {
     fn run_group(&mut self, inputs: &[&[u8]]) -> Vec<Run> {
         let session = self.session;
         let limit = session.base.instret.saturating_add(session.budget.load(Relaxed));
-        let group = self.group.as_mut().unwrap();
+        let group = self.group.get_or_insert_with(|| Group::new(&session.base));
         let reset_start = rdstc();
         group.reset(&session.base);
         let run_start = rdstc();
         for (at, lane) in group.lanes.iter_mut().enumerate() {
             lane.coverage.mode = Mode::Edges;
             lane.instret_limit = limit;
-            let buffer = Arc::make_mut(&mut lane.files.input);
-            buffer.clear();
-            buffer.extend_from_slice(inputs[at.min(inputs.len() - 1)]);
+            session.placement.place(lane, inputs[at.min(inputs.len() - 1)]).expect("a longer input fitted before");
         }
 
         let mut watches: [Watch; LANES] = std::array::from_fn(|_| Watch::new(&self.known_faults));
@@ -541,7 +546,7 @@ impl<'a> Worker<'a> {
     // Add a run to the statistics
     fn count(&mut self, run: &Run) {
         self.stats.cases += 1;
-        self.stats.crashes += matches!(run.exit, EmuExit::Exit(_) | EmuExit::Timeout) as u64 ^ 1;
+        self.stats.crashes += !(run.ended() || run.exit == EmuExit::Timeout) as u64;
         self.stats.uninits += run.uninit as u64;
         self.stats.timeouts += (run.exit == EmuExit::Timeout) as u64;
         self.stats.instrs += run.instrs;
@@ -619,9 +624,7 @@ impl<'a> Worker<'a> {
             self.emu.reset(&session.base);
             self.emu.coverage.mode = Mode::Edges;
             self.emu.instret_limit = limit;
-            let buffer = Arc::make_mut(&mut self.emu.files.input);
-            buffer.clear();
-            buffer.extend_from_slice(inputs[lane]);
+            session.placement.place(&mut self.emu, inputs[lane]).expect("a longer input fitted before");
             let expected_exit = run_guest(&mut self.emu, |_| false, |_, _| {});
 
             let got = &self.group.as_ref().unwrap().lanes[lane];
@@ -751,7 +754,9 @@ impl<'a> Worker<'a> {
         self.session.token_count.store(corpus.tokens.len(), Relaxed);
         drop(corpus);
         // These are small changes to one input as well, so they share groups
-        for inputs in inputs.chunks(LANES) { self.try_group(inputs)?; }
+        for some in inputs.chunks(ROUNDS) {
+            self.paced(Work::Solve, |worker| some.chunks(LANES).try_for_each(|inputs| worker.try_group(inputs)))?;
+        }
         Ok(())
     }
 
@@ -809,7 +814,7 @@ impl<'a> Watch<'a> {
     }
 
     fn finish(mut self, emu: &Emulator, exit: EmuExit, base: &Emulator) -> Run {
-        if !matches!(exit, EmuExit::Exit(_) | EmuExit::Timeout) { self.record(emu, &exit); }
+        if !is_normal(&exit) && exit != EmuExit::Timeout { self.record(emu, &exit); }
         Run { uninit: self.uninit, keys: self.keys, faults: self.faults, instrs: emu.instret - base.instret, exit }
     }
 }

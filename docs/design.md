@@ -1,9 +1,11 @@
 # Design: one emulator for many instruction sets
 
-NightCrawler translates the machine code of every guest into one intermediate language (IL). Guests may use RISC-V, AArch64, 32-bit ARM, x86-64, i386 or MIPS. An interpreter, a scalar JIT and a vector engine execute the language on x86-64 Linux hosts. This document records the decisions, the evidence for each one, and the structure that came out of them. Three companions cover the details:
+NightCrawler translates the machine code of every guest into one intermediate language (IL). Guests may use RISC-V, AArch64, 32-bit ARM, x86-64, i386 or MIPS. An interpreter, a scalar JIT and a vector engine execute the language on x86-64 Linux hosts. This document records the decisions, the evidence for each one, and the structure that came out of them. Five companions cover the details:
 
 - [il.md](il.md) specifies the intermediate language and the graph tier.
 - [vector.md](vector.md) describes vectorized emulation.
+- [harness.md](harness.md) explains how to choose the snapshot and place the input.
+- [targets.md](targets.md) shows how to build programs that run fast.
 - [roadmap.md](roadmap.md) tracks the performance steps and measurements.
 
 ## Decisions
@@ -91,7 +93,7 @@ QEMU shows that an ordinary JIT gains about ten times. Vectorization multiplies 
      |             hot loops (up to 16 blocks), pinning up to 4 GPRs and 4 FP halves
      +---------> vector groups (src/jit/group.rs + src/jit/vector.rs):
                    4-lane AVX2 blocks when all lanes match on (SP, PC, MODE, version),
-                   switching to 4-lane scalar code on divergence or floating point
+                   switching to 4-lane scalar code on divergence
 
  All engines share one interleaved lane state, one set of helpers, and the guest kernel.
 ```
@@ -137,6 +139,8 @@ The IL covers instructions. A Linux program needs more, and each architecture de
 | `src/sys.rs`, `src/syscalls.rs` | Linux system call dispatch, structure encoding, and per-ABI syscall number tables |
 | `src/threads.rs` | Cooperative thread scheduler, futexes, signals, and deterministic virtual clocks/timers |
 | `src/files.rs` | Copy-on-write in-memory file system, descriptors, and pipes shadowing host files |
+| `src/harness.rs` | Options `--snapshot`, `--input` and `--until`: running up to the snapshot, and placing each input |
+| `src/pace.rs` | Choice between single runs and groups for `--engine auto` |
 | `src/fuzz.rs`, `src/mutate.rs`, `src/coverage.rs` | Snapshot fuzzing loop, corpus management, comparison solver, mutator, and edge-coverage maps |
 | `src/profile.rs` | Per-thread TSC activity scopes, `SIGPROF` PC sampling, and profile reports |
 | `src/host.rs`, `src/hash.rs` | Direct `mmap`/`madvise` wrappers (`Pages`, `CodePages`) and fast non-cryptographic hash maps |
@@ -148,22 +152,23 @@ The IL covers instructions. A Linux program needs more, and each architecture de
 
 ## Invariants
 
-Every engine preserves five properties, and tests check each one:
+Every engine preserves six properties, and tests check each one:
 
 1. **Equal input gives an equal run.** `src/threads.rs` derives clocks, timers, and thread switches (`QUANTUM = 10_000`) from `instret`, and `src/loader.rs` supplies a fixed `AT_RANDOM` buffer. `tests/guest.rs` (`feedback_solves_comparisons`) runs a fuzz session on one core twice with the same `--seed` and asserts identical output.
 2. **A fault leaves the registers as they were before the faulting instruction.** `Builder` (`src/il/mod.rs`) holds back every `Set` until the instruction finishes, and both JITs commit waiting writes only up to a faulting instruction before handing control to the interpreter to retry it. Unit tests in `src/emu.rs` (`guest_resumes_after_an_uninitialized_read`, `faults_carry_the_right_label`), `src/jit/verify.rs` (`thirty_two_bit_end_of_space_accesses_match`, `dominating_permission_checks_match_interpreter`), and `tests/guest.rs` (`faults_leave_hot_loops_intact`, `word_mode_reports_real_bugs`) enforce this behavior.
 3. **Instruction counts and coverage match across engines.** `--engine verify` (`src/jit/verify.rs`) compares exits, registers, undefined bits, and memory between the scalar JIT (including loop graphs) and the interpreter across short stretches. `--engine verify-vector` (`src/fuzz.rs`) repeats every lane of a four-lane group on a single emulator and compares exits, instruction counts, registers, memory, undefined bits, and coverage signatures. `tests/guest.rs` (`programs_run_on_every_architecture`, `loops_match_under_verify`, `far_memory_matches_under_verify`, `vector_fuzzer_matches_single_lane`) runs both verifiers.
 4. **A lane never observes another lane.** Each lane has its own interleaved register and memory slots (`src/state.rs`, `src/mmu.rs`). The reset of a group restores a block in all lanes as soon as one lane changed it, which leaves the others at the snapshot's contents (`a_group_resets_together`), and vector stores check permissions for all four lanes before modifying memory (`src/jit/vector.rs`). `--engine verify-vector`, `src/jit/group.rs` (`diverging_lanes_match_single_runs`), and `src/jit/vector.rs` (`stress_splits_and_stucks_match_single_runs`, which forces random scheduler splits) verify lane isolation.
 5. **Results do not depend on where blocks begin.** Groups end blocks at points where lanes can meet, and an interrupted block goes on in a new one, so a front end may carry nothing from one instruction to the next that a later block would miss. `src/emu.rs` (`prologues_forget_the_same_bytes_in_any_block`) runs an x86-64 prologue as one block and as single instructions and compares the bytes that lose their contents.
+6. **All engines reach the same results.** Case counts, corpus, edges and faults depend on the seed and not on the engine, so `--engine auto` may change between single runs and groups whenever it likes. `tests/guest.rs` (`groups_and_single_lanes_agree_at_every_case_limit`, `a_session_that_changes_between_engines_finds_the_same`) compares whole sessions.
 
 ## Risks
 
 | Risk | Status and outcome |
 | --- | --- |
 | Front-end semantics contain errors | Open for as long as front ends change. `tests/isa_diff.py` (RISC-V), `tests/random_diff.py` (AArch64, ARM, Thumb, x86-64, i386, MIPS32/64 against QEMU or the host), and `tests/guest.rs` (`programs_run_on_every_architecture`) catch mismatches |
-| The vector engine gains too little on AVX2 | This happened. The goal was 1.5 times the speed of the scalar JIT, and groups reach 0.85 to 1.07 times, depending on the program and the length of the session. The scalar JIT stays the default, and [vector.md](vector.md#results) names the causes |
+| The vector engine gains too little on AVX2 | This happened on real programs. The goal was 1.5 times the speed of the scalar JIT. Groups reach up to 2.7 times on loops of arithmetic, but 0.85 to 1.12 times on a parser and an interpreter. The default engine `auto` measures both ways and uses the faster one, and [vector.md](vector.md#results) names the causes |
 | This processor lacks AVX-512 | No AVX-512 back end exists. `src/jit/vector.rs` targets AVX2 only, because the Ryzen 7 5800X development machine cannot run or test AVX-512 code |
-| Floating-point flags differ between lanes | Avoided. Blocks with floating point run in scalar code, lane by lane, as [vector.md](vector.md#vector-code) explains |
+| Floating-point flags differ between lanes | Solved. Vector code logs the operands, and Rust repeats the operations for each lane if a new flag appears, as [vector.md](vector.md#vector-code) explains. `floating_point_matches_interpreter` compares results and flags with the interpreter |
 | A change breaks one guest or engine unnoticed | Open. Every change must pass `cargo test`, `--engine verify`, `--engine verify-vector`, `tests/isa_diff.py`, and `tests/random_diff.py` |
 
 ## Sources

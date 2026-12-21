@@ -11,7 +11,7 @@ use crate::il::interp::Scratch;
 use crate::il::{Block, Builder, Stop};
 use crate::jit::Engine;
 use crate::lift;
-use crate::mmu::{Mmu, MmuError, Perm, PermBit, UninitMode, VirtAddr};
+use crate::mmu::{mix, Mmu, MmuError, Perm, PermBit, UninitMode, VirtAddr};
 use crate::riscv::vector::VectorState;
 use crate::profile::{self, Activity};
 use crate::state::{Bank, Registers, Taint, FP, MODE, MXCSR, MXCSR_DEFAULT, PC, RESERVED, RESERVED_SIZE};
@@ -64,6 +64,8 @@ pub enum EmuExit {
     InvalidFree(VirtAddr),
     // Write to unmapped or non-writable memory
     WriteFault(VirtAddr),
+    // The guest reached a mark (see `set_marks`)
+    Arrived,
     // A lane of a group reached the place where others wait
     Meeting,
 }
@@ -178,6 +180,13 @@ pub struct Emulator {
     // Whether to serve malloc and free, and the functions that this replaces
     pub check_heap: bool,
     pub heap_calls: FastMap<usize, HeapCall>,
+    // Addresses that stop the guest, each with the lowest stack pointer at which
+    // it does so
+    pub marks: Vec<(u64, u64)>,
+    // Instruction count at the snapshot. A mark there does not stop a new case.
+    marks_from: u64,
+    // The code under the last mark that the guest passed
+    passed: Option<((u64, u64, u64), Arc<Block>)>,
 
     pub files: Files,
 
@@ -251,6 +260,9 @@ impl Emulator {
             process: Process::new(),
             check_heap: true,
             heap_calls: FastMap::default(),
+            marks: Vec::new(),
+            marks_from: u64::MAX,
+            passed: None,
             files: Files::new(FileType::Null),
             sysroot: String::new(),
             directory: "/".to_string(),
@@ -301,6 +313,9 @@ impl Emulator {
                 process: self.process.clone(),
                 check_heap: self.check_heap,
                 heap_calls: self.heap_calls.clone(),
+                marks: self.marks.clone(),
+                marks_from: self.marks_from,
+                passed: None,
                 files: self.files.clone(),
                 sysroot: self.sysroot.clone(),
                 directory: self.directory.clone(),
@@ -411,15 +426,69 @@ impl Emulator {
     pub fn describe(&self, pc: u64) -> String {
         let pc = pc as usize;
         match self.images.iter().rev().find(|(range, ..)| range.contains(&pc)) {
-            Some((range, offset, name)) => format!("{pc:#x} ({name}+{:#x})", pc - range.start + offset),
+            Some((range, offset, path)) => {
+                let name = path.rsplit('/').next().unwrap_or(path);
+                format!("{pc:#x} ({name}+{:#x})", pc - range.start + offset)
+            }
             None => format!("{pc:#x}"),
         }
     }
 
     // Remember where the code of a file lies
     pub fn add_image(&mut self, start: usize, size: usize, offset: usize, path: &str) {
-        let name = path.rsplit('/').next().unwrap_or(path);
-        self.images.push((start..start + size, offset, name.to_string()));
+        self.images.push((start..start + size, offset, path.to_string()));
+    }
+
+    // Stop the guest at these addresses from now on, and nowhere else. The second
+    // number of each pair is the lowest stack pointer that counts. A case that
+    // starts at one of them passes it first.
+    pub fn set_marks(&mut self, marks: &[(u64, u64)]) {
+        if marks.is_empty() && self.marks.is_empty() { return; }
+        self.marks = marks.to_vec();
+        self.marks_from = self.instret;
+        // Existing translations of this code no longer apply
+        self.memory.code_version = mix(self.memory.code_version, self.instret ^ marks.len() as u64);
+    }
+
+    // Whether the mark at the program counter ends the case
+    pub fn ends_at_mark(&self) -> bool {
+        self.instret != self.marks_from && self.marks.iter().any(|&(mark, stack)| mark == self.pc() && self.sp() >= stack)
+    }
+
+    // Run the instruction under a mark, which `run` refuses to do
+    pub fn pass_mark(&mut self) -> Result<(), EmuExit> {
+        let pc = self.pc();
+        if let Some(&call) = self.heap_calls.get(&(pc as usize)) {
+            self.heap_call(call)?;
+            self.instret += 1;
+            return Ok(());
+        }
+        let key = (self.memory.code_version, pc, self.regs.get(MODE));
+        let block = match &self.passed {
+            Some((found, block)) if *found == key => block.clone(),
+            _ => {
+                let marks = std::mem::take(&mut self.marks);
+                let result = lift::lift(self, pc, key.2, &mut Builder::new(self.arch.register_bits()), &mut Vec::new(), None);
+                self.marks = marks;
+                let block = Arc::new(result?);
+                self.passed = Some((key, block.clone()));
+                block
+            }
+        };
+        self.interpret_as(Activity::Plain, &block, 1)
+    }
+
+    // Where the function that starts at the program counter returns to, and the
+    // stack pointer at that point
+    pub fn return_address(&self) -> Result<(u64, u64), EmuExit> {
+        let sp = self.sp();
+        match self.arch.abi().link {
+            Some(link) => {
+                let thumb = (self.arch == Arch::Arm) as u64;
+                Ok((self.regs.get(link) & self.word_mask() & !thumb, sp))
+            }
+            None => Ok((self.read_word(sp, 0)?, sp + self.arch.word() as u64)),
+        }
     }
 
     pub fn illegal(&self, inst: u32) -> EmuExit {
@@ -437,6 +506,7 @@ impl Emulator {
             Stop::Misaligned => EmuExit::Misaligned(VirtAddr(operand as usize)),
             Stop::HeapCall => EmuExit::HeapCall,
             Stop::Fetch => EmuExit::ExecFault(VirtAddr(operand as usize)),
+            Stop::Mark => EmuExit::Arrived,
         }
     }
 
@@ -467,19 +537,28 @@ impl Emulator {
     // at the instruction that stopped it.
     pub fn run(&mut self) -> EmuExit {
         self.plan_next_event();
+        self.run_with(|emu| match emu.engine {
+            EngineKind::Interpreter => emu.translation().and_then(|block| {
+                emu.interpret_as(Activity::Plain, &block, emu.next_event - emu.instret)
+            }),
+            EngineKind::Verify => emu.run_verified(),
+            _ => emu.run_generated(),
+        })
+    }
+
+    // Run one lane of a group until it finishes or meets the others. The caller
+    // plans the next event.
+    pub fn run_lane(&mut self, engine: &mut Engine) -> EmuExit {
+        self.run_with(|emu| engine.run(emu))
+    }
+
+    fn run_with(&mut self, mut step: impl FnMut(&mut Self) -> Result<(), EmuExit>) -> EmuExit {
         loop {
             if self.instret >= self.next_event {
                 let _scope = profile::scope(Activity::Event);
                 if let Err(exit) = self.handle_event() { return exit; }
             }
-            let result = match self.engine {
-                EngineKind::Interpreter => self.translation().and_then(|block| {
-                    self.interpret_as(Activity::Plain, &block, self.next_event - self.instret)
-                }),
-                EngineKind::Verify => self.run_verified(),
-                _ => self.run_generated(),
-            };
-            match result {
+            match step(self) {
                 Ok(()) => {}
                 Err(EmuExit::HeapCall) => {
                     let call = self.heap_calls[&(self.pc() as usize)];

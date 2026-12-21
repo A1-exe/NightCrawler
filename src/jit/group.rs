@@ -10,10 +10,8 @@
 // real progress, the lanes stay alone for longer, so a loop that vector code
 // cannot run costs little more than in a single run.
 
-use std::collections::HashSet;
-
 use crate::coverage::{Coverage, Mode};
-use crate::emu::{Blocks, EmuExit, EngineKind, Emulator};
+use crate::emu::{EmuExit, EngineKind, Emulator};
 use crate::jit::runtime::{WAIT_PC, WAIT_SP};
 use crate::jit::vector::{Turn, VectorEngine};
 use crate::jit::Engine;
@@ -31,10 +29,8 @@ const DOUBLINGS: u32 = 8;
 
 pub struct Group {
     pub lanes: Vec<Emulator>,
-    engine: Option<Box<Engine>>,
+    engine: Box<Engine>,
     vector: Box<VectorEngine>,
-    blocks: Box<Blocks>,
-    joins: Option<HashSet<u64>>,
     // How often `run` picked a lane or vector code
     #[cfg(test)]
     turns: usize,
@@ -47,9 +43,9 @@ impl Group {
             lane.engine = EngineKind::Vector;
             lane.joins = None;
         }
-        let engine = Some(Box::new(Engine::new(&lanes[0])));
+        let engine = Box::new(Engine::for_group(&lanes[0]));
         let vector = Box::new(VectorEngine::new(&lanes[0]));
-        Self { lanes, engine, vector, blocks: Box::default(), joins: Some(HashSet::new()), #[cfg(test)] turns: 0 }
+        Self { lanes, engine, vector, #[cfg(test)] turns: 0 }
     }
 
     #[cfg(test)]
@@ -72,8 +68,12 @@ impl Group {
         (1..LANES).all(|i| keys[i] == keys[0] && state(&self.lanes[i]) == first)
     }
 
-    fn run_vector(&mut self) -> Turn {
+    // Get both engines and all lanes ready for a run
+    fn prepare(&mut self) {
+        for lane in &mut self.lanes { lane.plan_next_event(); }
+        if self.lanes[0].coverage.mode == Mode::Trace { return; }
         let edges = self.lanes[0].coverage.mode == Mode::Edges;
+        if self.engine.opts.edges != edges { self.engine = Box::new(Engine::for_group(&self.lanes[0])); }
         if self.vector.opts.edges != edges {
             #[cfg(test)]
             let stress = self.vector.opts.stress;
@@ -81,7 +81,6 @@ impl Group {
             #[cfg(test)]
             { self.vector.opts.stress = stress; }
         }
-        self.vector.run(&mut self.lanes)
     }
 
     // Run all lanes until each one is finished. `settle` handles an exit of a
@@ -90,7 +89,10 @@ impl Group {
         let mut exits: [Option<EmuExit>; LANES] = std::array::from_fn(|_| None);
         let mut live = LANES;
         let mut last = LANES - 1;
+        self.prepare();
         let sp = self.lanes[0].arch.abi().stack_pointer;
+        let key = |lane: &Emulator| (lane.regs.get(sp), lane.regs.get(PC));
+        let mut keys: [_; LANES] = std::array::from_fn(|i| key(&self.lanes[i]));
         // Lanes that still have to run the block that stopped the vector code
         let mut alone = 0..0;
         // Tries in a row without progress
@@ -108,13 +110,9 @@ impl Group {
                     (lane, (u64::MAX, u64::MAX))
                 }
             } else {
-                let keys: [_; LANES] = std::array::from_fn(|i| {
-                    let regs = &self.lanes[i].regs;
-                    if exits[i].is_none() { (regs.get(sp), regs.get(PC)) } else { (0, 0) }
-                });
                 if live == LANES && self.agree(&keys) {
                     let before = self.lanes[0].instret;
-                    let turn = self.run_vector();
+                    let turn = self.vector.run(&mut self.lanes);
                     if self.lanes[0].instret - before >= PROGRESS { fruitless = 0; }
                     match turn {
                         Turn::Stuck => {
@@ -126,15 +124,22 @@ impl Group {
                             for (i, exit) in batch.into_iter().enumerate() {
                                 let Some(exit) = exit else { continue };
                                 exits[i] = settle(i, &mut self.lanes[i], exit);
+                                self.lanes[i].plan_next_event();
                                 live -= exits[i].is_some() as usize;
                             }
                         }
                     }
+                    keys = std::array::from_fn(|i| key(&self.lanes[i]));
                     continue;
                 }
-                let others = |lane: usize| (1..=LANES).map(move |step| (lane + step) % LANES);
-                let lane = others(last).filter(|&i| exits[i].is_none()).min_by_key(|&i| keys[i]).unwrap();
-                let wait = others(lane).filter(|&i| i != lane && exits[i].is_none()).map(|i| keys[i]).max();
+                // Lanes with equal keys take turns
+                let mut order = (1..=LANES).map(|step| (last + step) % LANES).filter(|&i| exits[i].is_none());
+                let mut lane = order.next().unwrap();
+                let mut wait = None;
+                for i in order {
+                    let other = if keys[i] < keys[lane] { std::mem::replace(&mut lane, i) } else { i };
+                    wait = wait.max(Some(keys[other]));
+                }
                 (lane, wait.unwrap_or((u64::MAX, u64::MAX)))
             };
             last = lane;
@@ -143,18 +148,14 @@ impl Group {
             emu.regs.set(WAIT_SP, wait.0);
             emu.regs.set(WAIT_PC, wait.1);
             emu.pause_at = pause_at;
-            emu.jit = self.engine.take();
-            std::mem::swap(&mut emu.blocks, &mut self.blocks);
-            emu.joins = self.joins.take();
-            let exit = emu.run();
-            self.joins = emu.joins.take();
-            std::mem::swap(&mut emu.blocks, &mut self.blocks);
-            self.engine = emu.jit.take();
-
+            // Traces come from the interpreter, which never meets anyone
+            let exit = if emu.coverage.mode == Mode::Trace { emu.run() } else { emu.run_lane(&mut self.engine) };
             if exit != EmuExit::Meeting {
                 exits[lane] = settle(lane, emu, exit);
+                emu.plan_next_event();
                 live -= exits[lane].is_some() as usize;
             }
+            keys[lane] = key(emu);
         }
         exits.map(Option::unwrap)
     }

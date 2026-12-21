@@ -371,6 +371,84 @@ fn a_session_that_changes_between_engines_finds_the_same() {
     assert_eq!(found, summary(&program, "jit", 150_000).0);
 }
 
+// Start cases in the middle of a program, and hand them their input in every way
+// that a harness knows
+#[test]
+fn harnesses_place_inputs_at_any_snapshot() {
+    if !tools_present() { return; }
+    let program = compile("harness.c", &["-O2"]);
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("harness-{}", std::process::id()));
+    let session = |engine: &str, cases: &str, options: &[&str], arguments: &[&str]| {
+        let _ = std::fs::remove_dir_all(&root);
+        let output = run(Command::new(NIGHTCRAWLER)
+            .args(["fuzz", "--cores", "0", "--seed", "1", "--max-len", "40", "--cases", cases, "--engine", engine])
+            .arg("--output").arg(&root).args(options).arg(&program).args(arguments), b"");
+        assert!(output.status.success(), "{options:?}: {}", String::from_utf8_lossy(&output.stderr));
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        text.lines().filter(|line| !line.starts_with('[')).map(|line| format!("{line}\n")).collect::<String>()
+    };
+    // Options, arguments of the program, input of the crash and what it causes
+    let path = "/tmp/an input that no file of the host holds";
+    let file = format!("file:{path}");
+    let harnesses: [(&[&str], &[&str], &[u8], &str); 9] = [
+        (&["--until", "exit"], &[], b"?", "Signal(6)"),
+        (&["--snapshot", "parse", "--input", "pointer=arg0,length=arg1"], &[], b"PK", "ReadFault"),
+        (&["--snapshot", "parse@3", "--input", "pointer=a0,length=a1", "--until", "return"], &[], b"PK", "ReadFault"),
+        (&["--snapshot", "parse_line", "--input", "pointer=arg0,zero"], &[], b"<", "Signal(6)"),
+        (&["--snapshot", "parse_price", "--input", "pointer=arg0,end=arg1"], &[], b"$", "ReadFault"),
+        (&["--snapshot", "serve", "--input", "pointer=[[arg0]+8],length=[[arg0]+4]:4"], &[], b"PK", "ReadFault"),
+        (&["--input", &file, "--until", "parse"], &[path], b"#", "ReadFault"),
+        (&["--snapshot", "handle_packet", "--input", "at=packet,length=[packet_size]:4"], &[], b"N", "Signal(6)"),
+        // Every round of a loop is one case
+        (&["--snapshot", "handle_packet@9", "--input", "at=packet,length=[packet_size]:4", "--until", "handle_packet"], &[], b"N", "Signal(6)"),
+    ];
+    for (options, arguments, start, fault) in harnesses {
+        let text = session("jit", "4000", options, arguments);
+        assert!(text.contains(&format!("New fault: {fault}")), "{options:?}: {text}");
+        // Both checks compare every register and every byte of memory
+        session("verify", "40", options, arguments);
+        session("verify-vector", "1000", options, arguments);
+        assert_eq!(text, session("vector", "4000", options, arguments), "{options:?}");
+
+        // The same options replay a crash
+        let kind = fault.split('(').next().unwrap();
+        let crash = std::fs::read_dir(root.join("faults")).unwrap().map(|entry| entry.unwrap().path())
+            .find(|path| path.file_name().unwrap().to_str().unwrap().starts_with(kind)).unwrap();
+        let input = std::fs::read(crash).unwrap();
+        assert!(input.starts_with(start), "{options:?}: {input:02x?}");
+        let replay = |input: &[u8]| {
+            let output = run(Command::new(NIGHTCRAWLER).arg("run").args(options).arg(&program).args(arguments), input);
+            (output.status.code().unwrap(), String::from_utf8_lossy(&output.stderr).into_owned())
+        };
+        let (code, message) = replay(&input);
+        assert!(code >= 128 && message.contains(fault), "{options:?}: {code} {message}");
+        let (code, message) = replay(b"good");
+        assert_eq!(code, 0, "{options:?}: {message}");
+        assert_eq!(message.contains("the case ended at pc"), options[1] != "exit", "{options:?}: {message}");
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_harness_that_cannot_work_says_why() {
+    if !tools_present() { return; }
+    let program = compile("harness.c", &["-O2"]);
+    for (options, message) in [
+        (&["--snapshot", "nothing"][..], "no file of the guest defines 'nothing'"),
+        (&["--snapshot", "parse@99", "--input", "pointer=arg0"], "stopped after 4 of the 99 visits"),
+        // The program calls this only after it has read its input
+        (&["--snapshot", "__printf_chk"], "uses its input at pc"),
+        (&["--snapshot", "parse", "--input", "pointer=[nowhere]"], "no file of the guest defines 'nowhere'"),
+        (&["--snapshot", "parse", "--input", "at=0x10"], "does not fit"),
+        (&["--input", "pointer=arg0"], "needs --snapshot"),
+    ] {
+        let output = run(Command::new(NIGHTCRAWLER).args(["fuzz", "--cores", "0", "--cases", "10"]).args(options).arg(&program), b"");
+        assert!(!output.status.success(), "{options:?}");
+        let text = String::from_utf8_lossy(&output.stderr);
+        assert!(text.contains(message), "{options:?}: {text}");
+    }
+}
+
 // Randomized comparison of every instruction. Run tests/isa_diff.py directly for
 // more cases or other seeds.
 #[test]

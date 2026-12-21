@@ -12,7 +12,8 @@ use elf::{endian::AnyEndian, ElfBytes};
 use crate::emu::{EmuExit, Emulator};
 use crate::files::{EINVAL, ENOMEM};
 use crate::il::Helper;
-use crate::mmu::{mix, Perm, PermBit, VirtAddr, PAGE_SIZE};
+use crate::jit::group::LANES;
+use crate::mmu::{mix, Mmu, Perm, PermBit, VirtAddr, PAGE_SIZE};
 use crate::profile::{self, Activity};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -224,6 +225,37 @@ impl Emulator {
         };
         if call != HeapCall::Free { self.set_result(result as u64); }
         self.return_from_call()
+    }
+
+    // Serve the same call for all lanes of a group at once. This handles only what
+    // most calls look like: no undefined bits, equal arguments, and heaps that
+    // agree. Otherwise it returns false and changes nothing.
+    pub fn heap_call_group(lanes: [&mut Emulator; LANES], call: HeapCall) -> bool {
+        if !matches!(call, HeapCall::Malloc | HeapCall::Free) || lanes.iter().any(|lane| lane.taint.any() || lane.tainted_run.is_some()) {
+            return false;
+        }
+        let Ok([size, ..]) = lanes[0].call_arguments(1) else { return false };
+        if lanes[1..].iter().any(|lane| !matches!(lane.call_arguments(1), Ok([other, ..]) if other == size)) { return false; }
+        // The return must not fail behind the call
+        if lanes[0].arch.abi().link.is_none() && lanes.iter().any(|lane| lane.read_word(lane.sp(), 0).is_err()) { return false; }
+        let _scope = profile::scope_at(Activity::HeapCall, lanes[0].pc());
+        let mut lanes = lanes;
+        let memories = lanes.each_mut().map(|lane| &mut lane.memory);
+        let result = match call {
+            HeapCall::Malloc => match Mmu::alloc_group(memories, size as usize) {
+                Some(base) => base.0 as u64,
+                None => return false,
+            },
+            _ => {
+                if size != 0 && !Mmu::free_group(memories, VirtAddr(size as usize)) { return false; }
+                0
+            }
+        };
+        for lane in lanes {
+            if call == HeapCall::Malloc { lane.set_result(result); }
+            lane.return_from_call().expect("the stack holds the return address");
+        }
+        true
     }
 
     // Returns zero if memory ran out

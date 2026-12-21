@@ -23,10 +23,29 @@ use nightcrawler::Rng;
 const AT_REMOVEDIR: u64 = 0x200;
 const CWD: u64 = AT_FDCWD as u64;
 
-// Whether the guest is about to read the input that the fuzzer supplies
-pub fn reads_fuzz_input(emu: &Emulator) -> bool {
-    matches!(emu.system_call().0, Some(Call::Read | Call::Readv | Call::Pread64))
-        && emu.files.get(emu.system_call().1[0] as i32).is_ok_and(|file| file.r#type == FileType::FuzzInput)
+// Whether the next system call depends on the input that the fuzzer supplies
+pub fn uses_input(emu: &Emulator) -> bool {
+    let (Some(call), [a0, a1, _, _, a4, _]) = emu.system_call() else { return false };
+    let is_open = |fd: u64| emu.files.get(fd as i32).is_ok_and(|file| match emu.files.input_node {
+        Some(node) => file.r#type == FileType::Disk && file.node == node,
+        None => file.r#type == FileType::FuzzInput,
+    });
+    let reads = matches!(call, Call::Read | Call::Readv | Call::Pread64);
+    if emu.files.input_node.is_none() { return reads && is_open(a0); }
+    // The size of a file depends on the input as well
+    let names = |directory: u64, path: u64| {
+        let path = emu.read_string(path).unwrap_or_default();
+        if path.is_empty() { return is_open(directory); }
+        emu.resolve(directory as i32, &path).is_ok_and(|path| emu.files.is_input(&path))
+    };
+    match call {
+        Call::Fstat | Call::Fstat64 | Call::Lseek | Call::Llseek => is_open(a0),
+        Call::Stat | Call::Stat64 | Call::Lstat | Call::Lstat64 => names(CWD, a0),
+        Call::Newfstatat | Call::Fstatat64 | Call::Statx => names(a0, a1),
+        Call::Mmap | Call::Mmap2 => is_open(a4),
+        Call::Sendfile => is_open(a1),
+        _ => reads && is_open(a0),
+    }
 }
 
 // How a system call continues

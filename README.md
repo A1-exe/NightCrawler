@@ -35,7 +35,10 @@ The host must run Linux on an x86-64 processor with AVX2, FMA, BMI, LZCNT and PO
 | `--heap <on\|off>` | `on` | Intercepts `malloc`, `free`, and related calls to check heap bounds and lifetimes |
 | `--sysroot <dir>` | First existing candidate | Sets the root directory for guest shared libraries and shadowed system paths |
 | `--mem <MiB>` | `64` | Sets guest memory beyond the program, or caps allocations inside a 32-bit guest's 4 GiB window |
-| `--engine <interpreter\|jit\|vector\|verify\|verify-vector>` | `jit` | Chooses the execution engine for both `fuzz` and `run` |
+| `--engine <auto\|vector\|jit\|interpreter\|verify\|verify-vector>` | `auto` | Chooses the execution engine for both `fuzz` and `run` |
+| `--snapshot <input\|place[@n]>` | `input` | Starts every case before the program first uses its input, or at the n-th visit to a function or an address |
+| `--input <stdin\|file:path\|list>` | `stdin` | Puts the input into stdin, a file, or memory, for example `pointer=arg0,length=arg1` |
+| `--until <exit\|return\|place>` | `exit`, or `return` for a function that gets its input in memory | Ends every case at the end of the process, at the return of the function, or at an address |
 | `--strace <on\|off>` | `off` | Prints every guest system call and its result to stderr |
 | `--profile <off\|on\|places>` | `off` | Reports host TSC cycle shares by activity, and hot addresses under `places` |
 | `--max-instrs <n>` | Unlimited (`run`); 50x slowest corpus entry (`fuzz`) | Caps guest instructions per run or case (`fuzz` clamps the automatic limit between 1,000,000 and 1,000,000,000) |
@@ -48,9 +51,10 @@ The host must run Linux on an x86-64 processor with AVX2, FMA, BMI, LZCNT and PO
 
 | Engine | Effect |
 | --- | --- |
+| `auto` | Measures `vector` against `jit` during the session and uses the faster one. The default |
+| `vector` | Fuzzes with groups of four inputs. In sessions of up to 25 seconds, it runs at 0.85 to 1.12 times the speed of `jit` on parsers and interpreters, and at up to 2.7 times on hashes and other loops of arithmetic. `run` has a single guest and uses the scalar JIT instead |
+| `jit` | Translates code for one input at a time |
 | `interpreter` | Runs the intermediate language step by step. Slow, and the reference for the others |
-| `jit` | Translates code for one input at a time. The default, and the fastest engine for short sessions and small programs |
-| `vector` | Fuzzes with groups of four inputs. In sessions of 60,000 cases on the Lua interpreter, it runs at 1.00 to 1.07 times the speed of `jit`. `run` has a single guest and uses the scalar JIT instead |
 | `verify` | Runs the JIT, repeats each stretch in the interpreter, and stops at the first difference |
 | `verify-vector` | Fuzzes with groups, repeats each lane in the interpreter, and stops at the first difference |
 
@@ -60,6 +64,14 @@ With `--strace on`, NightCrawler writes one line per system call to stderr, show
 
 ## Fuzzing
 NightCrawler executes the target until its first `read`, `readv`, or `pread64` from stdin and takes a snapshot there. Each fuzz case resets to that snapshot with a fresh input buffer.
+
+Three options move the snapshot, the input and the end of a case. This session starts each case at the function `parse(data, size)`, hands it the input as arguments, and stops when it returns:
+
+```sh
+nightcrawler fuzz --snapshot parse --input pointer=arg0,length=arg1 --output session ./program
+```
+
+[docs/harness.md](docs/harness.md) explains how to pick a snapshot and pair it with an input in stdin, a file, or memory. [docs/targets.md](docs/targets.md) shows which compiler flags and which parts of a program cost the most speed.
 
 Conditional branches and indirect jumps report edge coverage. When an input hits new edges, the worker trims unused bytes, adds it to the shared corpus, and replays it under tracing to solve recorded comparisons and harvest tokens. Magic numbers, strings, and length checks therefore seldom block progress.
 
@@ -128,9 +140,11 @@ nightcrawler run --engine verify ./program
 nightcrawler fuzz --engine verify-vector --cores 0 --seed 1 --cases 200 ./program
 ```
 
-`bench/` holds the programs behind the speed figures in the design documents.
+`bench/` holds the programs behind the speed figures in the design documents. `bench/engines.sh` compares the engines on six of them and fails if `auto` falls more than 5% behind the JIT.
 
 ## Documents
+- [docs/harness.md](docs/harness.md) explains how to choose the snapshot and place the input.
+- [docs/targets.md](docs/targets.md) shows how to build a target so that it runs fast.
 - [docs/design.md](docs/design.md) records the architecture, design decisions, and evidence.
 - [docs/il.md](docs/il.md) specifies the intermediate language and the loop-graph tier.
 - [docs/vector.md](docs/vector.md) describes four-lane AVX2 vectorized emulation.

@@ -246,6 +246,18 @@ impl Emulator {
         }
     }
 
+    // Generated code returned, and `instret` tells how far it came. `watched`
+    // tells whether it keeps track of undefined bits.
+    #[inline]
+    pub fn leave_code(&mut self, watched: bool) {
+        if !self.taint.any() {
+            self.tainted_run = None;
+            return;
+        }
+        if watched { self.sync_taint(); }
+        self.finish_tainted(self.instret);
+    }
+
     // Show the taint to generated code
     pub fn publish_taint(&mut self) {
         let live = self.taint.live().0;

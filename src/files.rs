@@ -123,6 +123,8 @@ pub struct Files {
 
     // Bytes that FileType::FuzzInput returns
     pub input: Arc<Vec<u8>>,
+    // File that holds the input of the fuzzer instead
+    pub input_node: Option<u64>,
 }
 
 type Result<T> = std::result::Result<T, i64>;
@@ -272,6 +274,11 @@ impl Files {
         Ok(node)
     }
 
+    // Whether this path leads to the input of the fuzzer
+    pub fn is_input(&self, path: &str) -> bool {
+        self.input_node.is_some() && self.paths.get(path) == Some(&self.input_node)
+    }
+
     pub fn exists(&self, path: &str) -> bool {
         self.paths.get(path).map_or_else(|| Path::new(path).exists(), |entry| entry.is_some())
     }
@@ -341,6 +348,21 @@ impl Files {
     pub fn open_virtual(&mut self, contents: Vec<u8>) -> Result<i64> {
         let node = self.create(S_IFREG | 0o444, contents, "");
         self.add(FileType::Disk, node, 0)
+    }
+
+    // Create an empty file for the input of the fuzzer. It hides any file of the
+    // host at the same path.
+    pub fn create_input(&mut self, path: &str) {
+        let node = self.create(S_IFREG | 0o644, Vec::new(), path);
+        self.paths.insert(path.to_string(), Some(node));
+        self.input_node = Some(node);
+    }
+
+    // The contents of that file. Every case replaces them, so a reset may leave
+    // them alone.
+    pub fn input_file(&mut self) -> &mut Arc<Vec<u8>> {
+        let node = self.input_node.expect("the harness created the file");
+        &mut self.nodes.get_mut(&node).unwrap().data
     }
 
     pub fn pipe(&mut self, flags: u32) -> Result<(i64, i64)> {

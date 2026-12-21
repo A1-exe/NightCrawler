@@ -2,7 +2,7 @@
 
 **Status:** An idea for later. No code exists. Build it when a real target needs it, and answer the [questions about that target](#questions-to-answer-for-each-target) first, because they decide which parts matter.
 
-Today, NightCrawler starts a program from its ELF file and takes its own snapshot at the first read from stdin. This document describes a second way in: load the memory and registers of a machine that another tool, usually QEMU, stopped at an interesting point, and fuzz from there. The goal covers every architecture that NightCrawler supports, for user programs and for kernel code.
+Today, NightCrawler starts a program from its ELF file and takes its own snapshot, at the first use of the input or at a place that you choose ([harness.md](harness.md)). This document describes a second way in: load the memory and registers of a machine that another tool, usually QEMU, stopped at an interesting point, and fuzz from there. The goal covers every architecture that NightCrawler supports, for user programs and for kernel code.
 
 The facts about NightCrawler below hold for commit `1ead212`. Those about QEMU and Linux come from their sources as of December 2026.
 
@@ -27,8 +27,8 @@ The fuzzer works on snapshots now, so most of it stays as it is:
 ## What is missing
 
 1. **A loader for the state.** `Emulator::load` reads ELF files only.
-2. **A place for the input.** Three spots in `src/fuzz.rs` fill `files.input`, which the guest sees through `read`. A snapshot needs the input at a given address, and its length in a register or a memory word.
-3. **An end for each case.** A run ends when the guest exits, crashes or reaches the instruction limit. A snapshot needs stop addresses, such as the return address of the function under test.
+2. **A place for the input.** Done since this document appeared: `--input` puts it at an address, and its length into a register or a memory word ([harness.md](harness.md)). An external snapshot can use the same option.
+3. **An end for each case.** Also done: `--until` ends a case at an address, or at the return of the function under test.
 4. **Replacements for functions.** A stub returns a fixed value, so the case can pass a call that would print, sleep or touch a device.
 5. **A report for missing memory.** If the guest touches a page that the snapshot lacks, NightCrawler must say so. A plain `ReadFault` would look like a bug in the target.
 6. **Fast access to scattered memory.** The section on [addresses](#addresses) explains why.

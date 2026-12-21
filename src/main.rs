@@ -4,6 +4,7 @@ pub mod coverage;
 pub mod emu;
 pub mod files;
 pub mod fuzz;
+pub mod harness;
 pub mod hash;
 pub mod heap;
 pub mod host;
@@ -27,12 +28,14 @@ pub mod x86;
 use arch::Arch;
 use emu::{EmuExit, EngineKind, Emulator};
 use files::FileType;
+use harness::Harness;
 use mmu::UninitMode;
 use nightcrawler::allowed_cores;
 use profile::Activity;
 use sys::handle_sys;
 
 use std::collections::HashSet;
+use std::io::Read;
 use std::path::PathBuf;
 
 const DEFAULT_PROGRAM: &str = "./test_overflow";
@@ -41,8 +44,9 @@ const USAGE: &str = "\
 Usage: nightcrawler [fuzz|run] [options] [program [args...]]
 
 Commands:
-  fuzz   Feed random input to the program's stdin (default)
-  run    Run the program once, connected to this terminal
+  fuzz   Feed random input to the program (default)
+  run    Run the program once, connected to this terminal. With --snapshot,
+         --input or --until, it runs one case, with stdin as the input
 
 Options:
   --uninit <off|word|precise|strict>
@@ -67,6 +71,25 @@ Options:
   --max-instrs <n>            Instruction limit per run or case (default:
                               unlimited for run; fuzz allows 50 times as many
                               as its slowest corpus entry needs)
+
+Options for the cases (docs/harness.md has the details):
+  --snapshot <input|place[@n]>
+                              Where every case starts: before the program first
+                              uses the input (default), or at the n-th visit to
+                              a place, such as parse, parse+0x1c or 0x10a3c
+  --input <stdin|file:path|list>
+                              Where the input goes: to stdin (default), into the
+                              file with this path, or into memory. The list for
+                              memory holds pointer=<where to store its address>
+                              or at=<address>, end=<where to store its end>,
+                              length=<where to store its length>, and zero for
+                              a zero byte behind it.
+                              Example: pointer=arg0,length=arg1
+  --until <exit|return|place>
+                              Where a case ends besides the end of the process.
+                              'return' stands for the return of the function at
+                              the snapshot, which is the default if that
+                              function gets its input in memory
 
 Options for fuzz:
   --corpus <dir>              Start with the files in this directory
@@ -99,6 +122,9 @@ pub struct Options {
     output: Option<PathBuf>,
     max_len: usize,
     seed: Option<u64>,
+    snapshot: Option<String>,
+    input: Option<String>,
+    until: Option<String>,
     // Program path followed by its arguments
     command: Vec<String>,
 }
@@ -139,6 +165,9 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Options, String>
         output: None,
         max_len: 4096,
         seed: None,
+        snapshot: None,
+        input: None,
+        until: None,
         command: Vec::new(),
     };
     let switch = |flag: &str, val: String| match val.as_str() {
@@ -192,6 +221,9 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Options, String>
                 "verify-vector" => EngineKind::VerifyVector,
                 _ => return Err(format!("unknown engine '{val}'")),
             }),
+            "--snapshot" => opts.snapshot = Some(val),
+            "--input" => opts.input = Some(val),
+            "--until" => opts.until = Some(val),
             "--mem" => opts.memory = number(&arg, val)? as usize,
             "--max-instrs" => opts.max_instrs = Some(number(&arg, val)?),
             "--cores" => opts.cores = parse_cores(&val, &allowed)?,
@@ -223,7 +255,9 @@ fn main() {
         std::process::exit(1);
     }
 
-    let stdin = if opts.fuzz { FileType::FuzzInput } else { FileType::HostInput };
+    // Whether this process runs one case instead of a whole session or program
+    let single = !opts.fuzz && (opts.snapshot.is_some() || opts.input.is_some() || opts.until.is_some());
+    let stdin = if opts.fuzz || single { FileType::FuzzInput } else { FileType::HostInput };
     let load = || -> Result<Emulator, EmuExit> {
         let program = loader::inspect(&opts.command[0])?;
         // Images linked above 1 GiB on 64-bit guests live in far memory so they
@@ -249,9 +283,15 @@ fn main() {
         std::process::exit(1);
     });
 
+    let harness = Harness::parse(emu.arch, opts.snapshot.as_deref(), opts.input.as_deref(), opts.until.as_deref())
+        .unwrap_or_else(|e| {
+            eprintln!("nightcrawler: {e}");
+            std::process::exit(2);
+        });
     if opts.fuzz {
-        fuzz::fuzz(emu, &opts);
+        fuzz::fuzz(emu, &harness, &opts);
     } else {
+        if single { start_case(&mut emu, &harness); }
         emu.instret_limit = opts.max_instrs.unwrap_or(u64::MAX);
         profile::begin();
         let code = run_once(&mut emu);
@@ -259,6 +299,22 @@ fn main() {
         profile::report(&emu);
         std::process::exit(code);
     }
+}
+
+fn fail(message: String) -> ! {
+    eprintln!("nightcrawler: {message}");
+    std::process::exit(1);
+}
+
+// Go to the snapshot of a harness, and place what stdin holds there
+fn start_case(emu: &mut Emulator, harness: &Harness) {
+    let placement = harness.reach(emu, |emu, fault| {
+        eprintln!("nightcrawler: warning: {fault:x?} at pc {}", emu.location());
+    }).unwrap_or_else(|e| fail(e));
+    eprintln!("nightcrawler: the case starts after {} instructions at pc {}", emu.instret, emu.location());
+    let mut input = Vec::new();
+    if let Err(e) = std::io::stdin().read_to_end(&mut input) { fail(format!("Cannot read the input: {e}")); }
+    if let Err(exit) = placement.place(emu, &input) { fail(format!("an input of {} bytes does not fit: {exit:x?}", input.len())); }
 }
 
 // Handle one exit from `emu.run()`. Returns `None` if the guest can continue,
@@ -269,6 +325,14 @@ pub fn settle(
     stop: impl Fn(&Emulator) -> bool,
     mut on_uninit: impl FnMut(&mut Emulator, &EmuExit),
 ) -> Option<EmuExit> {
+    let exit = match exit {
+        EmuExit::Arrived if emu.ends_at_mark() => return Some(EmuExit::Arrived),
+        EmuExit::Arrived => match emu.pass_mark() {
+            Ok(()) => return None,
+            Err(exit) => exit,
+        },
+        exit => exit,
+    };
     let exit = match exit {
         EmuExit::Syscall if stop(emu) => return Some(EmuExit::Syscall),
         EmuExit::Syscall => {
@@ -321,6 +385,10 @@ fn run_once(emu: &mut Emulator) -> i32 {
     });
     let signal = match exit {
         EmuExit::Exit(code) => return code & 0xff,
+        EmuExit::Arrived => {
+            eprintln!("nightcrawler: the case ended at pc {}", emu.location());
+            return 0;
+        }
         EmuExit::Signal(signal) => signal,
         EmuExit::IllegalInstruction(..) => SIGILL,
         EmuExit::Breakpoint(_) => SIGTRAP,

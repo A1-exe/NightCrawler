@@ -15,10 +15,11 @@ pub mod vector;
 pub mod verify;
 
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::coverage::Mode;
-use crate::emu::{EmuExit, Emulator};
+use crate::emu::{Blocks, EmuExit, Emulator};
 use crate::hash::FastMap;
 use crate::host::CodePages;
 use crate::il::{Block, Code, Stop};
@@ -75,10 +76,14 @@ impl Cache {
 // at every entry into generated code, where a reference count would cost more
 // than the lookup itself. Both pointers hold until the next call of `translate`,
 // because nothing else empties the caches.
+#[derive(Clone, Copy)]
 pub(crate) struct Found {
     entry: *const Entry,
     table: *mut [u64; 2],
 }
+
+// SAFETY: both pointers lead into the caches of the engine that holds the value
+unsafe impl Send for Found {}
 
 impl Found {
     // SAFETY: the caller drops the reference before it translates again
@@ -121,6 +126,17 @@ impl Region {
     }
 }
 
+// A translation that an engine looked up lately
+#[derive(Clone, Copy)]
+struct Recent {
+    version: (u64, u64),
+    key: (u64, u64),
+    found: Option<Found>,
+}
+
+// The lanes of a group switch often, so most lookups should not cost two hashes
+const RECENT: usize = 1 << 10;
+
 // Code area, translation caches, links and overflow generation shared by the
 // scalar and vector engines
 pub(crate) struct Core {
@@ -131,6 +147,7 @@ pub(crate) struct Core {
     pub near: Region,
     pub far: Region,
     pub caches: FastMap<(u64, u64), Cache>,
+    recent: Box<[Recent]>,
     pub links: Vec<Link>,
     // Number of times that the code area overflowed
     pub generation: u64,
@@ -143,7 +160,18 @@ impl Core {
         let (mut near, far) = (Region::new(0, CODE_SIZE / 2), Region::new(CODE_SIZE / 2, CODE_SIZE));
         near.append(&pages, thunks);
         near.start = near.used;
-        Self { pages, near, far, caches: FastMap::default(), links: Vec::new(), generation: 0 }
+        let recent = vec![Recent { version: (0, 0), key: (0, 0), found: None }; RECENT].into_boxed_slice();
+        Self { pages, near, far, caches: FastMap::default(), recent, links: Vec::new(), generation: 0 }
+    }
+
+    // The translation of the code at `key`, which is an address and a mode
+    #[inline]
+    pub fn find(&mut self, version: (u64, u64), key: (u64, u64)) -> Option<Found> {
+        let recent = &mut self.recent[(key.0 ^ key.0 >> 10) as usize % RECENT];
+        if recent.key == key && recent.version == version && recent.found.is_some() { return recent.found; }
+        let found = self.caches.get_mut(&version)?.found(&key)?;
+        *recent = Recent { version, key, found: Some(found) };
+        Some(found)
     }
 
     // Where the two parts of the next translation go
@@ -180,6 +208,7 @@ impl Core {
     pub fn reset(&mut self) {
         for region in [&mut self.near, &mut self.far] { region.used = region.start; }
         self.caches.clear();
+        for recent in &mut self.recent { recent.found = None; }
         self.links.clear();
         self.generation += 1;
     }
@@ -204,6 +233,16 @@ pub struct Engine {
     // to find faulty ones.
     single: bool,
     last: Option<Arc<Block>>,
+    // What the lanes of a group share
+    shared: Option<Shared>,
+}
+
+// The blocks of a group, and the addresses at which its scalar code ends a block
+// so that lanes can meet
+#[derive(Default)]
+pub(crate) struct Shared {
+    blocks: Box<Blocks>,
+    joins: Option<HashSet<u64>>,
 }
 
 pub(crate) type Enter = extern "C" fn(code: u64, slots: *mut u64, contents: *mut u8, permissions: *mut u8, budget: i64) -> Pair;
@@ -244,7 +283,25 @@ impl Engine {
             graph_blocks: Vec::new(),
             single: false,
             last: None,
+            shared: None,
         }
+    }
+
+    // An engine for the scalar code of a group
+    pub fn for_group(emu: &Emulator) -> Self {
+        Self { shared: Some(Shared { blocks: Box::default(), joins: Some(HashSet::new()) }), ..Self::new(emu) }
+    }
+
+    // The block at the program counter
+    fn block(&mut self, emu: &mut Emulator) -> Result<Arc<Block>, EmuExit> {
+        let mut swap = |emu: &mut Emulator| if let Some(shared) = &mut self.shared {
+            std::mem::swap(&mut emu.blocks, &mut shared.blocks);
+            std::mem::swap(&mut emu.joins, &mut shared.joins);
+        };
+        swap(emu);
+        let block = emu.translation();
+        swap(emu);
+        block
     }
 
     fn version(&self, emu: &Emulator) -> (u64, u64) {
@@ -254,8 +311,8 @@ impl Engine {
     // The translation of the code at the program counter
     fn translate(&mut self, emu: &mut Emulator) -> Result<Found, EmuExit> {
         let (version, key) = (self.version(emu), (emu.pc(), emu.regs.get(MODE)));
-        if let Some(found) = self.core.caches.get_mut(&version).and_then(|cache| cache.found(&key)) { return Ok(found); }
-        let block = emu.translation()?;
+        if let Some(found) = self.core.find(version, key) { return Ok(found); }
+        let block = self.block(emu)?;
         if self.core.needs_reset() {
             // Start over with an empty code area
             self.core.reset();
@@ -374,8 +431,7 @@ impl Engine {
             let spent = budget.wrapping_sub(emu.regs.get(BUDGET) as i64) as u64;
             emu.jump_source = emu.regs.get(JUMP_SOURCE);
             emu.instret = base + spent.wrapping_add(skipped);
-            if self.opts.watch_taint { emu.sync_taint(); }
-            emu.finish_tainted(emu.instret);
+            emu.leave_code(self.opts.watch_taint);
             profile::instructions(Activity::Translated, emu.instret - base);
 
             match Reason::from(first) {
@@ -398,11 +454,11 @@ impl Engine {
                 }
                 Reason::Budget if skip_entry => {}
                 Reason::Budget => {
-                    let block = emu.translation()?;
+                    let block = self.block(emu)?;
                     emu.interpret_as(Activity::Budget, &block, emu.next_event - emu.instret)?;
                 }
                 Reason::Interpret => {
-                    let block = emu.translation()?;
+                    let block = self.block(emu)?;
                     emu.interpret_as(Activity::Retry, &block, emu.next_event - emu.instret)?;
                 }
                 Reason::Stop => {

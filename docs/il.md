@@ -75,7 +75,7 @@ A fault therefore finds the registers as they were before the instruction, and t
 | `Leave` | The same without coverage, for conditions inside an instruction. It may name a new decoder mode |
 | `Jump` | Continue at a constant address in a given mode |
 | `JumpTo` | Continue at a computed address |
-| `Exit` | Stop for a system call, a breakpoint or another reason. The JIT serves a call of an allocation function itself and goes on at the return address |
+| `Exit` | Stop for a system call, a breakpoint, a mark of a [harness](harness.md) or another reason. The JIT serves a call of an allocation function itself and goes on at the return address |
 
 A conditional ARM instruction that only computes registers needs no exit: the block selects between the old and the new values. Other conditional instructions leave the block when their condition fails.
 

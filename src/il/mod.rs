@@ -143,12 +143,15 @@ pub enum Stop {
     HeapCall,
     // The instruction cannot be read
     Fetch,
+    // A place where the emulator wants to stop
+    Mark,
 }
 
 impl Stop {
     pub fn from(number: u64) -> Self {
         [
             Stop::Syscall, Stop::Breakpoint, Stop::Illegal, Stop::Divide, Stop::Misaligned, Stop::HeapCall, Stop::Fetch,
+            Stop::Mark,
         ][number as usize]
     }
 }

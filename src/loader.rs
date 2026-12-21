@@ -1,7 +1,7 @@
 // Build a Linux process image: ELF segments, program interpreter, heap and stack
 
-use elf::abi::{ET_DYN, ET_EXEC, PT_INTERP, PT_LOAD, PT_PHDR};
-use elf::{endian::AnyEndian, ElfBytes};
+use elf::abi::{ET_DYN, ET_EXEC, PF_X, PT_INTERP, PT_LOAD, PT_PHDR, SHT_DYNSYM, SHT_SYMTAB, STT_FUNC, STT_NOTYPE, STT_OBJECT};
+use elf::{endian::AnyEndian, symbol::SymbolTable, ElfBytes};
 
 use crate::arch::{Arch, MipsAbi};
 use crate::emu::{EmuExit, Emulator};
@@ -70,6 +70,43 @@ pub fn inspect(path: &str) -> Result<Program, EmuExit> {
         if end > limit { return Err(load_error(format!("{path}: segments lie too high"))); }
     }
     Ok(Program { arch, end: page_align(end as usize) })
+}
+
+// Find the address of a symbol in the files that the guest has mapped so far, the
+// program first. The name of a file stands for its first byte, so that the places
+// which `Emulator::describe` prints work as well.
+pub fn find_symbol(emu: &Emulator, name: &str) -> Option<u64> {
+    let defined = emu.images.iter().find_map(|(range, offset, path)| {
+        let contents = std::fs::read(path).ok()?;
+        let file = ElfBytes::<AnyEndian>::minimal_parse(&contents).ok()?;
+        let offset = *offset as u64;
+        // Every address of the file moved by the same distance as this segment
+        let segment = file.segments()?.iter().find(|s| {
+            let start = s.p_offset & !(PAGE_SIZE as u64 - 1);
+            s.p_type == PT_LOAD && s.p_flags & PF_X != 0 && (start..s.p_offset + s.p_filesz).contains(&offset)
+        })?;
+        let bias = (range.start as u64).wrapping_sub(segment.p_vaddr.wrapping_add(offset).wrapping_sub(segment.p_offset));
+        let sections = file.section_headers()?;
+        for section in sections.iter().filter(|s| s.sh_type == SHT_SYMTAB || s.sh_type == SHT_DYNSYM) {
+            let Ok(strings) = sections.get(section.sh_link as usize) else { continue };
+            let (Ok(strings), Ok((data, _))) = (file.section_data_as_strtab(&strings), file.section_data(&section)) else { continue };
+            let symbols = SymbolTable::new(file.ehdr.endianness, file.ehdr.class, data);
+            let found = symbols.iter().find(|symbol| {
+                symbol.st_shndx != 0 && matches!(symbol.st_symtype(), STT_FUNC | STT_OBJECT | STT_NOTYPE)
+                    && strings.get(symbol.st_name as usize).is_ok_and(|found| found == name)
+            });
+            if let Some(symbol) = found {
+                // The lowest bit of an ARM function marks Thumb code
+                let thumb = (emu.arch == Arch::Arm && symbol.st_symtype() == STT_FUNC) as u64;
+                return Some(bias.wrapping_add(symbol.st_value & !thumb));
+            }
+        }
+        None
+    });
+    defined.or_else(|| {
+        let (range, offset, _) = emu.images.iter().find(|(_, _, path)| path.rsplit('/').next() == Some(name))?;
+        Some((range.start as u64).wrapping_sub(*offset as u64))
+    })
 }
 
 struct Image {

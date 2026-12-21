@@ -1,6 +1,6 @@
 # Roadmap
 
-**Status:** All six steps have commits on branch `vectorized`, and so do the [profile of the whole system](#profile-of-the-whole-system) and the round that moved [most instructions into vector code](#most-instructions-in-vector-code). Steps 3 and 4 miss their speed targets, and the measurements of step 6 speak against all three of its ideas. No step is open. Next action: decide whether to merge the branch, and whether `fuzz` should use `--engine vector` by default.
+**Status:** All six steps have commits on branch `vectorized`, and so do the [profile of the whole system](#profile-of-the-whole-system) and two later rounds: [most instructions in vector code](#most-instructions-in-vector-code) and [groups in everyday use](#groups-in-everyday-use). The last one also added [snapshots at any place](harness.md). Steps 3 and 4 miss their speed targets on real programs, and the measurements of step 6 speak against all three of its ideas. No step is open. Next action: decide whether to merge the branch into `main`.
 
 NightCrawler runs programs for RISC-V, ARM, x86 and MIPS, each with 32 and 64 bits, on an interpreter and a scalar JIT. The work ahead makes it faster. Six steps lead there, in this order, and each one ends with numbers that a command can check.
 
@@ -314,6 +314,47 @@ Three faults came to light:
 - **A race in the test suite.** Two tests compiled the same program to the same file at once, and one of them could read it half written. The compiler now writes to a private file, and the test renames it.
 
 [`demo/`](../demo/README.md) shows the result on all twelve guests: groups find a heap overflow in a small image parser on each of them.
+
+## Groups in everyday use
+
+After the round above, groups ran most instructions in vector code and still lost to the JIT in ordinary sessions. An experiment with programs built for groups then exposed something worse: a loop of floating-point operations ran at 474 cases per second in groups and at 8,410 in the JIT. This round set two goals. Groups must not fall behind in everyday use, and no kind of program may slow down as badly as that loop.
+
+| Cause | Change |
+| --- | --- |
+| Floating point had no vector form, so each lane left vector code for every block that used it | Vector code [computes it](vector.md#vector-code) and keeps the exception flags of the lanes apart |
+| A loop that vector code cannot run cost a round trip per block | The lanes [stay alone for longer](vector.md#the-scheduler) after each fruitless try |
+| Each switch between lanes moved the engine, two tables and the plan for the next event from lane to lane | The scheduler calls the shared engine directly, updates one key instead of four, and finds recent translations without a hash table |
+| `malloc` and `free` ran once per lane | One pass serves all lanes if they agree |
+| The user had to know which engine suits a program | The new default [`auto`](vector.md#single-runs-or-groups) measures both |
+
+The table shows cases per second, seed 2, one session each. "Before" is commit `94fb10c`, and the JIT runs as fast as before:
+
+| Program | Cases | JIT | Groups before | Groups after | `auto` |
+| --- | --- | --- | --- | --- | --- |
+| Floating point | 2,000 before, 60,000 after | 9,300 | 474 | 15,340 | 13,510 |
+| JSON parser, rv64gc library | 250,000 | 94,020 | 81,030 | 90,360 | 90,400 |
+| Lua, RISC-V | 60,000 | 8,220 | 8,640 | 9,230 | 8,860 |
+| SHA-256 | 8,000 before, 120,000 after | 7,980 | 19,840 | 21,390 | 17,280 |
+
+**What it reached.** `auto` stays between 0.96 and 1.11 times the JIT's speed in all fourteen sessions of [the results](vector.md#results), so the default no longer costs speed. Groups alone win on Lua from 20,000 cases on. On the JSON parser they need a million cases, about twelve seconds, to pass the JIT.
+
+**What it missed.** Groups alone still lose 7% to 15% in sessions of about a second, because they translate the program twice, for vector code and for lanes that travel alone. The factor of 1.5 from step 4 remains out of reach for both real programs.
+
+One idea did not pay. I gave each size of heap block slots of its own, so that lanes agree on more addresses after they allocated strings of different lengths. The speed of groups against the JIT did not change on the parser, and the code went away again.
+
+The first versions of `auto` were wrong in an instructive way. They compared both ways on halves of one round of 64 cases, which measured groups with cold caches, and they stayed with the JIT although groups ran Lua 15% faster. They also mixed two kinds of cases that need different answers. The trials now run longer, start with a warm-up, and decide separately for solved comparisons and for mutated inputs.
+
+Three faults came to light:
+
+- **Garbage in NaN results.** A NaN of 32 bits kept bits of its operand above bit 31. The new test for floating point found this.
+- **Files on 32-bit RISC-V.** `fseek` failed for every file, because the table of system calls lacked `llseek` for this guest.
+- **A slow start.** With the first version of `auto`, each worker prepared a group before its first case, which halved the speed of sessions of 20 milliseconds. It now does so when the first group runs.
+
+### Snapshots at any place
+
+The same round added `--snapshot`, `--input` and `--until`. A case can start at any function or address, receive its input in stdin, a file, a buffer or global memory, and end when the function returns. [harness.md](harness.md) explains the options, and [targets.md](targets.md) shows what else makes a target fast. On the JSON parser, a snapshot at `parse_value` doubles the speed.
+
+The tests run nine harnesses on `tests/guest/harness.c` with every engine and replay each crash. Eight of them also ran on all twelve guests, where every engine gave the same results and every crash replayed.
 
 ## Measurements
 

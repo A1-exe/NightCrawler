@@ -1,6 +1,6 @@
 # Vectorized emulation
 
-A vectorized emulator runs translated code for several virtual machines at once. Each machine occupies one lane of the host's vector registers. NightCrawler runs groups of four lanes: `--engine vector` fuzzes with them, and `--engine verify-vector` compares every lane with a run of its own in the interpreter. The design follows gamozolabs' work and departs from it in two places: it supports AVX2, and it schedules lanes differently.
+A vectorized emulator runs translated code for several virtual machines at once. Each machine occupies one lane of the host's vector registers. NightCrawler runs groups of four lanes: `--engine vector` fuzzes with them, the default `--engine auto` does so where they pay off, and `--engine verify-vector` compares every lane with a run of its own in the interpreter. The design follows gamozolabs' work and departs from it in two places: it supports AVX2, and it schedules lanes differently.
 
 Two files hold the engine. `src/jit/group.rs` schedules the lanes, and `src/jit/vector.rs` generates and runs the AVX2 code. The scalar JIT of `src/jit/scalar.rs` serves lanes that travel alone. `run --engine vector` has a single guest and no group, so it uses the scalar JIT.
 
@@ -52,7 +52,7 @@ The third rule wins everywhere, and by a wide margin on Lua. All lanes of a step
 
 ## Two kinds of code
 
-Vector code runs while all four lanes agree on four things: the program counter, the stack pointer, the guest's mode, and the version of the guest's code. In every other state, one lane at a time runs scalar code. Vector code therefore needs no masks and never holds an idle lane.
+Vector code runs while all four lanes agree on five things: the program counter, the stack pointer, the guest's mode, the version of the guest's code, and the settings for floating point, such as the rounding mode. In every other state, one lane at a time runs scalar code. Vector code therefore needs no masks and never holds an idle lane.
 
 The original plan asked for one kind of code that serves any number of active lanes, and allowed scalar code only for a gain of at least 10%. The figures above decide that question. In units of one scalar instruction, a step without masks costs 1.10, and a step with the few masks of the plan costs 1.49. The simulation counts the steps:
 
@@ -75,7 +75,9 @@ Each lane has a key: its stack pointer, then its program counter. The lane with 
 - **The stack pointer comes first** because a deeper call has a lower one. Lanes inside a function finish it before the others continue, so all of them meet at the return.
 - **The address comes second** because compilers place the code after a loop or an `if` behind its body. Lanes that leave early wait at that point until the others arrive.
 
-If all lanes agree on a block that vector code cannot run, each of them runs that one block alone. The group then tries vector code again.
+If all lanes agree on a block that vector code cannot run, each of them runs that one block alone. The group then tries vector code again. A loop full of such blocks would cost a round trip per block, so the scheduler counts the tries that bring less than 100 instructions of progress. From the third one in a row on, each lane stays alone for 64 instructions, then for 128, and so on up to 16,384. Progress resets the count.
+
+A switch between lanes happens every few hundred instructions, so its cost matters. `Group::run` keeps the four keys and updates only the one that changed. The lanes share one scalar engine, which remembers its last 1,024 lookups by address, and each lane plans its next event only after a system call.
 
 A running lane compares its key at block exits only. The lifter therefore ends blocks at the points where lanes can meet: the later of the two addresses that follow a conditional branch. All lanes share one scalar engine, its translations, and the list of these points.
 
@@ -84,6 +86,16 @@ The rule belongs to a known family of techniques for graphics processors, which 
 **Which inputs share a group.** Lanes agree longest when their inputs resemble each other. A group receives mutations of one corpus entry. Inputs that the fuzzer derives by solving comparisons also run in groups, and so do the trials that shorten a new corpus entry.
 
 Each of those trials cuts a part out of the result of the trial before it, so four of them have no obvious way to run at once. The fuzzer predicts them: from the share of recent cuts that succeeded, it picks the four trials most likely to come next and runs them together. It then takes the decisions in the order of single trials and drops the lanes that no decision reaches. Dropped lanes do not count as cases, so the engine still reports what a session with single runs would report.
+
+## Single runs or groups
+
+Groups win on some programs and lose a little on others, and the answer can change during a session. `--engine auto` therefore measures. Both ways reach the same results, so a worker may change over at any time.
+
+A worker starts with single runs. Now and then it holds a trial (`src/pace.rs`): it runs the other way for a while, then its own way for as long, and compares the host cycles per guest instruction. The first quarter of each half does not count, because code that has not run for a while must return to the caches first. Trials take at most a sixteenth of the time for the other way, apart from the first one, which also has to translate the program. They grow from 64 million cycles to a billion. Groups win a draw: single runs must be 3% faster.
+
+The worker decides separately for two kinds of cases. Inputs that solve comparisons differ from a corpus entry in a few bytes, so their lanes stay together for long. Mutated inputs part sooner. On Lua, groups need about 15% fewer cycles than single runs for the first kind, and 4% more for the second.
+
+The first trial waits for 4 billion cycles of work, about a second. Shorter sessions never pay for translations that they cannot use.
 
 ## Lanes in memory
 
@@ -119,11 +131,13 @@ A group reserves its memory without using it: four lanes of a 32-bit guest take 
 
 **Operations without vector form.** AVX2 has no instruction for divisions, for most calls to small functions, and for some packed operations. A Rust function computes those for each lane.
 
-**Floating point.** Lanes would share one rounding mode and one set of exception flags in the host's MXCSR register. Blocks with floating-point operations therefore run in scalar code, lane by lane.
+**Floating point.** The four lanes share the host's MXCSR register, which holds one rounding mode and one set of exception flags. A group therefore enters vector code only if its lanes agree on the rounding mode. The flags need more work, because a flag that one lane raises would show up in all four. Vector code starts with the flags that all lanes have in common, and it writes the operands of each operation into a log of 8 KiB. When the code returns or the log fills up, it checks MXCSR for new flags. Most of the time there are none, since a lane that rounded once keeps its `inexact` flag. Otherwise a Rust function repeats the logged operations for each lane alone and adds the right flags to the right lane.
+
+Results that are NaN, and conversions of values that do not fit, also go to a Rust function, because each architecture defines them in its own way.
 
 **Undefined bits.** Vector code follows the scalar rule: a block runs as long as it reads no register with undefined bits. If one lane holds undefined bits in a register that the block reads, all lanes leave vector code for that block.
 
-**Helpers, heap and system calls.** A helper or a heap function runs for each lane in turn, without leaving vector code unless a lane stops. System calls return to the scheduler, and each lane performs its own.
+**Helpers, heap and system calls.** A helper or a heap function runs for each lane in turn, without leaving vector code unless a lane stops. `malloc` and `free` go further: if all lanes pass the same argument and their heaps have the same state, one pass serves all four. System calls return to the scheduler, and each lane performs its own.
 
 **Coverage.** The counters of one edge form four neighbouring bytes, and one vector instruction updates them. They stop at 128, which falls into the same class as every higher count.
 
@@ -135,47 +149,58 @@ The appendix of [roadmap.md](roadmap.md) holds the original directive. The engin
 - **Guests of 32 bits** use four lanes of 64 bits instead of eight lanes of 32 bits.
 - **Equal allocations** return the addresses of separate runs. The plan wanted equal addresses in all lanes after equal requests, but `verify-vector` can only compare lanes with single runs if the addresses match those runs.
 - **Equal system calls** run once per lane instead of once per group.
-- **Floating point** stays in scalar code, without the shared rounding mode and the repeated flags of the plan.
 - **Graphs** exist for scalar code only. Vector code runs single blocks.
 - **Differential coverage** does not exist. [roadmap.md](roadmap.md#6-later) records what the measurements for it showed.
 
 ## Results
 
-Vector code runs most of the guest's instructions: 70% in the JSON parser and 74% to 79% in Lua. Whether that makes fuzzing faster depends on the program and on the length of the session. The table gives the cases per second for both engines in alternation, with seed 2. The row with 200,000 cases shows the mean of two sessions, and all others the median of three to seven:
+Vector code runs most of the guest's instructions: about 70% in the JSON parser and 74% to 79% in Lua. Whether that makes fuzzing faster depends on the program and on the length of the session. The table gives the cases per second of all three ways in alternation, with seed 2. Sessions of up to 40,000 parser cases or 6,000 Lua cases show the median of three or five runs, the one of 250,000 cases that of three, and longer ones a single run:
 
-| Program | Cases | Scalar JIT | Vector groups | Ratio |
+| Program | Cases | Scalar JIT | Vector groups | `auto` | Groups / JIT | `auto` / JIT |
+| --- | --- | --- | --- | --- | --- | --- |
+| JSON parser, rv64gc library | 40,000 | 75,590 | 64,310 | 76,290 | 0.85 | 1.01 |
+| | 250,000 | 94,020 | 90,360 | 90,400 | 0.96 | 0.96 |
+| | 1,000,000 | 85,990 | 87,930 | 84,480 | 1.02 | 0.98 |
+| JSON parser, Ubuntu's library | 40,000 | 56,870 | 52,900 | 57,790 | 0.93 | 1.02 |
+| Lua, RISC-V | 6,000 | 6,560 | 5,960 | 6,680 | 0.91 | 1.02 |
+| | 20,000 | 7,590 | 7,890 | 7,760 | 1.04 | 1.02 |
+| | 60,000 | 8,220 | 9,230 | 8,860 | 1.12 | 1.08 |
+| | 200,000 | 7,880 | 8,770 | 8,770 | 1.11 | 1.11 |
+| Lua, AArch64 | 6,000 | 7,120 | 6,160 | 7,160 | 0.87 | 1.01 |
+| | 60,000 | 10,710 | 11,330 | 11,010 | 1.06 | 1.03 |
+| Lua, 32-bit ARM | 6,000 | 6,370 | 5,900 | 6,450 | 0.93 | 1.01 |
+| | 60,000 | 8,600 | 9,540 | 9,130 | 1.11 | 1.06 |
+| Lua, x86-64 | 6,000 | 5,630 | 5,050 | 5,690 | 0.90 | 1.01 |
+| | 60,000 | 7,440 | 7,810 | 7,490 | 1.05 | 1.01 |
+
+Sessions of one second favor the JIT, and the groups gain ground with every longer one. Short sessions spend much of their time on new corpus entries and on translation, and a group translates more code: vector code for the common path, and scalar code for lanes that travel alone. `auto` covers both cases. It matches the JIT in short sessions and stays within 5% of the faster engine in all others.
+
+Programs that treat every input alike gain far more. `bench/groups/` holds five such loops. These sessions ran for 3 to 15 seconds:
+
+| Program | Scalar JIT | Vector groups | `auto` | Groups / JIT |
 | --- | --- | --- | --- | --- |
-| JSON parser, rv64gc library | 40,000 | 72,090 | 62,220 | 0.86 |
-| | 250,000 | 89,210 | 80,090 | 0.90 |
-| | 1,000,000 | 84,810 | 78,920 | 0.93 |
-| JSON parser, Ubuntu's library | 40,000 | 55,670 | 50,720 | 0.91 |
-| Lua, RISC-V | 6,000 | 6,420 | 5,570 | 0.87 |
-| | 20,000 | 7,420 | 7,510 | 1.01 |
-| | 60,000 | 7,950 | 8,370 | 1.05 |
-| | 200,000 | 7,700 | 8,240 | 1.07 |
-| Lua, AArch64 | 6,000 | 7,010 | 5,930 | 0.85 |
-| | 60,000 | 10,520 | 10,510 | 1.00 |
-| Lua, 32-bit ARM | 6,000 | 6,210 | 5,700 | 0.92 |
-| | 60,000 | 8,240 | 8,840 | 1.07 |
-| Lua, x86-64 | 6,000 | 5,560 | 4,770 | 0.86 |
-| | 60,000 | 7,090 | 7,350 | 1.04 |
+| SHA-256 | 7,980 | 21,390 | 17,280 | 2.68 |
+| Integer arithmetic | 10,110 | 23,330 | 19,630 | 2.31 |
+| Floating point | 9,300 | 15,340 | 13,510 | 1.65 |
+| CRC-32, bit by bit | 6,150 | 8,770 | 7,970 | 1.43 |
+| CRC-32 with a table | 21,420 | 21,470 | 21,500 | 1.00 |
 
-Short sessions favor the JIT, and the groups gain ground with every longer one. Short sessions spend much of their time on new corpus entries and on translation, and a group translates more code: vector code for the common path, and scalar code for lanes that travel alone. When the engine first worked, the ratios lay between 0.54 and 0.79. The [roadmap](roadmap.md#most-instructions-in-vector-code) lists the changes since then.
+When the engine first worked, the ratios for the parser and Lua lay between 0.54 and 0.79. The roadmap lists the changes since then, in [two](roadmap.md#most-instructions-in-vector-code) [rounds](roadmap.md#groups-in-everyday-use).
 
 Both engines build the same corpus and find the same edges and faults, wherever a case limit ends the session. A group runs its four cases first, and then counts and evaluates them one by one, in the order of single runs.
 
-The engine misses its target of 1.5 times the JIT's speed. Profiles of the JSON parser (200,000 cases) and of Lua on RISC-V (20,000 cases) show why. The table counts host cycles per guest instruction and lane:
+The engine reaches its target of 1.5 times the JIT's speed on three of the five loops, and misses it on both real programs. Profiles of the JSON parser (200,000 cases) and of Lua on RISC-V (60,000 cases) show why. The table counts host cycles per guest instruction and lane:
 
 | Program | Scalar JIT | Vector code | Scalar code in a group | Mean of a group |
 | --- | --- | --- | --- | --- |
-| JSON parser, rv64gc library | 3.7 | 2.9 | 5.5 | 3.7 |
-| Lua, RISC-V | 6.5 | 4.1 | 8.7 | 5.3 |
+| JSON parser, rv64gc library | 3.9 | 2.8 | 5.2 | 3.5 |
+| Lua, RISC-V | 5.6 | 3.6 | 7.0 | 4.4 |
 
-- **Vector code gains less than its four lanes promise.** A step that serves four lanes costs 11.6 cycles in the parser and 16.4 in Lua, against 14.9 and 26.0 for four scalar instructions. Fuzz cases are short walks through a large amount of code, so waiting for code and data takes more time than the arithmetic that vectors speed up.
-- **Lanes that travel alone cost more than in a session of their own.** Their blocks end at every meeting point and compare their keys there. In the parser, this cancels the gain of the vector code.
-- **Much of the work happens outside of translated code, once per lane.** Helpers take 28% of the JIT's time in Lua, heap calls another 11%, and a group saves nothing on either. In the parser, the scheduler adds its own cost: the engine loop takes 8.5% of a group's time and 3.3% of the JIT's.
+- **Vector code gains less than its four lanes promise.** A step that serves four lanes costs 11.1 cycles in the parser and 14.3 in Lua, against 15.6 and 22.2 for four scalar instructions. Fuzz cases are short walks through a large amount of code, so waiting for code and data takes more time than the arithmetic that vectors speed up.
+- **Lanes that travel alone cost more than in a session of their own.** Their blocks end at every meeting point and compare their keys there.
+- **Much of the work happens outside of translated code, once per lane.** Helpers take 30% of the JIT's time in Lua, and heap calls another 12%. A group saves nothing on the former, and little on the latter. In the parser, the scheduler adds its own cost: the engine loop takes 7.0% of a group's time and 2.9% of the JIT's.
 
-The scalar JIT stays the default for `fuzz`, because it leads in short sessions and on the small parser. For a long session on a larger program, `--engine vector` is worth a test.
+`fuzz` therefore uses `--engine auto` by default. `--engine vector` and `--engine jit` fix the choice, which helps to compare them.
 
 ## Testing
 

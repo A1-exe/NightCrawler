@@ -17,7 +17,7 @@ geteuid32 getegid32 getppid getpgrp getpgid getsid setsid rt_sigpending rt_sigti
 arch_prctl set_thread_area gettid time tkill tgkill futex sched_setaffinity sched_getaffinity set_tid_address
 getdents64 clock_gettime clock_getres clock_nanosleep exit_group openat mkdirat newfstatat fstatat64 stat64 lstat64
 fstat64 unlinkat renameat renameat2 readlinkat fchmodat faccessat faccessat2 pselect6 ppoll set_robust_list utimensat
-dup3 pipe2 prlimit64 getrandom membarrier statx rseq clone3 _llseek clock_gettime64 clock_getres_time64
+dup3 pipe2 prlimit64 getrandom membarrier statx rseq clone3 _llseek llseek clock_gettime64 clock_getres_time64
 clock_nanosleep_time64 pselect6_time64 ppoll_time64 rt_sigtimedwait_time64 futex_time64 utimensat_time64
 riscv_flush_icache riscv_hwprobe cacheflush set_tls fadvise64 fadvise64_64 arm_fadvise64_64 getegid sendfile
 prctl sched_getparam sched_getscheduler sched_get_priority_max sched_get_priority_min statfs fstatfs statfs64 fstatfs64
@@ -42,6 +42,9 @@ def numbers(toolchain, flags):
         if "@" in line:
             name, value = line.split("@")
             table[name.strip()] = eval(value, {"__builtins__": {}})
+    # riscv32 has another name for the same call
+    if "llseek" in table:
+        table["_llseek"] = table.pop("llseek")
     return table
 
 

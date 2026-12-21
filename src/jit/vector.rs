@@ -26,6 +26,7 @@ use crate::coverage::{branch_index, Mode, EDGE_FACTOR, EDGE_SHIFT, HASHED};
 use crate::emu::{Blocks, EmuExit, Emulator};
 use crate::hash::FastMap;
 use crate::il::opt::{address_key, Analysis, Plan, NEVER};
+use crate::heap::{HeapCall, HEAP_HELPERS};
 use crate::il::fp::{self, ALL_FLAGS, INT_HOST, INT_ROUND, NAN_HOST};
 use crate::il::{self, Block, Code, Helper, Op, Stop, Val, KEEP_MODE, NO_OPERAND};
 use crate::jit::asm::*;
@@ -58,6 +59,7 @@ pub struct VecThunks {
     pub forget: usize,
     pub forget_each: usize,
     pub helper: usize,
+    pub heap: usize,
     pub eval: usize,
     pub call: usize,
     // The same for floating point, and the check of the flags
@@ -186,6 +188,20 @@ extern "C" fn vec_run_helper(slots: *mut u64, helper: *const Helper, remaining: 
     // SAFETY: as above
     let same = unsafe { share_env(slots) };
     (any_nonzero != 0 || !same) as u64
+}
+
+// An allocation function
+extern "C" fn vec_heap(slots: *mut u64, call: u64, remaining: u64) -> u64 {
+    // SAFETY: the slots lead to the lanes, which nothing else uses meanwhile
+    let lanes = std::array::from_fn(|lane| unsafe { &mut *(*slots.add(EMU * LANES + lane) as *mut Emulator) });
+    if !Emulator::heap_call_group(lanes, HeapCall::from(call)) {
+        return vec_run_helper(slots, &HEAP_HELPERS[call as usize], remaining);
+    }
+    // SAFETY: as in `vec_run_helper`
+    unsafe {
+        settle_flags(slots);
+        !share_env(slots) as u64
+    }
 }
 
 extern "C" fn vec_eval(slots: *mut u64, op: *const Op) {
@@ -685,9 +701,8 @@ impl ThunkWriter<'_> {
 
     // Uniform forget: RAX = start, RDX = end
     fn forget(&mut self, vt: &VecThunks) {
-        let (nothing, slow, next, fresh, more, end) = (
-            self.a.label(), self.a.label(), self.a.label(), self.a.label(), self.a.label(), self.a.label(),
-        );
+        let (nothing, slow, next, other, end) =
+            (self.a.label(), self.a.label(), self.a.label(), self.a.label(), self.a.label());
         self.a.alu(Alu::Cmp, 64, RAX, Rm::R(RDX));
         self.a.jump_if(Cond::AboveEqual, nothing);
         self.a.mov(RCX, RAX);
@@ -700,20 +715,21 @@ impl ThunkWriter<'_> {
         self.a.bind(next);
         self.a.alu_imm(Alu::Sub, 64, Rm::R(RCX), 8);
         let perms = indexed(R13, RCX, 4, 0);
+        // Each byte is either written or fresh already. The lanes may differ, so
+        // turn the fresh ones into written ones before the comparison.
         self.a.vload(true, Y_TEMP, perms);
-        self.a.vop(true, 0xEF, Y_TEMP2, Y_TEMP, Rm::At(vt.writable));
-        self.a.vptest(true, Y_TEMP2, Rm::R(Y_TEMP2));
-        self.a.jump_if(Cond::NotEqual, fresh);
+        self.a.vop(true, 0x74, Y_TEMP2, Y_TEMP, Rm::At(vt.fresh));
+        self.a.vop(true, 0xDB, Y_TEMP2, Y_TEMP2, Rm::At(vt.fresh_xor_writable));
+        self.a.vop(true, 0xEF, Y_TEMP, Y_TEMP, Rm::R(Y_TEMP2));
+        self.a.vop(true, 0xEF, Y_TEMP, Y_TEMP, Rm::At(vt.writable));
+        self.a.vptest(true, Y_TEMP, Rm::R(Y_TEMP));
+        self.a.jump_if(Cond::NotEqual, other);
         self.a.vload(true, Y_TEMP2, Rm::At(vt.fresh));
         self.a.vstore(true, perms, Y_TEMP2);
-        self.a.bind(more);
         self.a.alu(Alu::Cmp, 64, RCX, Rm::R(RAX));
         self.a.jump_if(Cond::Above, next);
         self.a.jump(end);
-        self.a.bind(fresh);
-        self.a.vop(true, 0xEF, Y_TEMP2, Y_TEMP, Rm::At(vt.fresh));
-        self.a.vptest(true, Y_TEMP2, Rm::R(Y_TEMP2));
-        self.a.jump_if(Cond::Equal, more);
+        self.a.bind(other);
         self.a.lea(64, RDX, mem(RCX, 8));
         self.a.bind(slow);
         self.save();
@@ -804,6 +820,16 @@ pub fn write_vector_thunks(opts: &mut Options, origin: usize) -> (Vec<u8>, VecTh
     w.a.mov(RSI, RAX);
     // RDX holds `remaining`
     w.call(vec_run_helper as *const () as usize);
+    w.restore();
+    w.a.ldmxcsr(w.slot(FP_ENV));
+    w.a.ret();
+
+    vt.heap = start(&mut w);
+    w.save();
+    w.leave_env();
+    w.a.mov(RDI, RBP);
+    w.a.mov(RSI, RAX);
+    w.call(vec_heap as *const () as usize);
     w.restore();
     w.a.ldmxcsr(w.slot(FP_ENV));
     w.a.ret();
@@ -2519,9 +2545,9 @@ impl Gen<'_> {
         let call = self.known(op.b).expect("the lifter names the allocation function");
         debug_assert!(self.waiting.is_empty());
         self.set_slot_all(PC, self.pc);
-        self.a.constant(RAX, &crate::heap::HEAP_HELPERS[call as usize] as *const Helper as u64);
+        self.a.constant(RAX, call);
         self.a.lea(64, RDX, mem(R15, 1));
-        self.a.call_at(self.vt.helper);
+        self.a.call_at(self.vt.heap);
         self.a.test(32, Rm::R(RAX), RAX);
         let unusual = self.a.label();
         let split = self.a.label();
@@ -3263,7 +3289,7 @@ impl VectorEngine {
                 (vt.load[0], "vector thunk: slow load"), (vt.store[0], "vector thunk: slow store"),
                 (vt.load_each[0], "vector thunk: load each"), (vt.store_each[0], "vector thunk: store each"),
                 (vt.forget, "vector thunk: forget"), (vt.forget_each, "vector thunk: forget each"),
-                (vt.helper, "vector thunk: helper"), (vt.eval, "vector thunk: eval"),
+                (vt.helper, "vector thunk: helper"), (vt.heap, "vector thunk: heap"), (vt.eval, "vector thunk: eval"),
                 (vt.call, "vector thunk: call"), (vt.eval_float, "vector thunk: eval float"),
                 (vt.call_float, "vector thunk: call float"), (vt.settle, "vector thunk: flags"), (vt.dispatch, "vector thunk: dispatch"),
                 (thunks.len(), ""),
@@ -3306,7 +3332,7 @@ impl VectorEngine {
 
     fn translate(&mut self, emu: &mut Emulator) -> Result<Found, EmuExit> {
         let (version, key) = (self.version(emu), (emu.pc(), emu.regs.get(MODE)));
-        if let Some(found) = self.core.caches.get_mut(&version).and_then(|cache| cache.found(&key)) { return Ok(found); }
+        if let Some(found) = self.core.find(version, key) { return Ok(found); }
         debug_assert!(emu.joins.is_none());
         std::mem::swap(&mut emu.blocks, &mut self.blocks);
         let block = emu.translation();
@@ -3336,10 +3362,7 @@ impl VectorEngine {
         debug_assert_eq!(lanes.len(), LANES);
         let _scope = profile::scope(Activity::Engine);
         if lanes[0].coverage.mode == Mode::Trace { return Turn::Stuck; }
-        for lane in lanes.iter_mut() {
-            lane.plan_next_event();
-            prepare_slots(lane);
-        }
+        for lane in lanes.iter_mut() { prepare_slots(lane); }
         let enter: Enter = unsafe { std::mem::transmute(self.core.pages.exec.add(self.vt.enter)) };
         let layout = lanes[0].memory.layout();
         let slots = lanes[0].regs.base;
@@ -3424,9 +3447,8 @@ impl VectorEngine {
                     if watched {
                         lane.regs.set(RUN_TABLE, run_table);
                         lane.regs.set(RUN_START, run_start);
-                        lane.sync_taint();
                     }
-                    lane.finish_tainted(lane.instret);
+                    lane.leave_code(watched);
                     if status == 1 {
                         if !is_heap { lane.set_pc(fail_pc); }
                         exits[k] = Some(lane.failure.take().expect("a helper failed"));
@@ -3447,9 +3469,8 @@ impl VectorEngine {
                 if watched {
                     lane.regs.set(RUN_TABLE, run_table);
                     lane.regs.set(RUN_START, run_start);
-                    lane.sync_taint();
                 }
-                lane.finish_tainted(lane.instret);
+                lane.leave_code(watched);
             }
             profile::instructions(Activity::Vector, spent * LANES as u64);
             #[cfg(test)]

@@ -53,6 +53,12 @@ fn lift_with<F: FrontEnd>(
             break;
         }
         seen.push((at, front.mode()));
+        if emu.marks.iter().any(|&(mark, _)| mark == at) {
+            front.finish(b);
+            b.begin(at);
+            b.stop(Stop::Mark, 0);
+            break;
+        }
         if emu.heap_calls.contains_key(&(at as usize)) {
             // The function must find its arguments in the registers
             front.finish(b);
