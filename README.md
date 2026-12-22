@@ -36,7 +36,7 @@ The host must run Linux on an x86-64 processor with AVX2, FMA, BMI, LZCNT and PO
 | `--divide-by-zero <fault\|value>` | `fault` | Stops the guest with `DivideError` at an integer division by zero. RISC-V, AArch64, 32-bit ARM and MIPS processors return a value instead, which `value` keeps |
 | `--sysroot <dir>` | First existing candidate | Sets the root directory for guest shared libraries and shadowed system paths |
 | `--mem <MiB>` | `64` | Sets guest memory beyond the program, or caps allocations inside a 32-bit guest's 4 GiB window |
-| `--engine <auto\|vector\|jit\|interpreter\|verify\|verify-vector>` | `auto` | Chooses the execution engine for both `fuzz` and `run` |
+| `--engine <auto\|vector\|jit\|interpreter\|verify\|verify-vector\|verify-trace>` | `auto` | Chooses the execution engine for both `fuzz` and `run` |
 | `--snapshot <input\|place[@n]>` | `input` | Starts every case before the program first uses its input, or at the n-th visit to a function or an address |
 | `--input <stdin\|file:path\|list>` | `stdin` | Puts the input into stdin, a file, or memory, for example `pointer=arg0,length=arg1` |
 | `--until <exit\|return\|place>` | `exit`, or `return` for a function that gets its input in memory | Ends every case at the end of the process, at the return of the function, or at an address |
@@ -60,6 +60,7 @@ The host must run Linux on an x86-64 processor with AVX2, FMA, BMI, LZCNT and PO
 | `interpreter` | Runs the intermediate language step by step. Slow, and the reference for the others |
 | `verify` | Runs the JIT, repeats each stretch in the interpreter, and stops at the first difference |
 | `verify-vector` | Fuzzes with groups, repeats each lane in the interpreter, and stops at the first difference |
+| `verify-trace` | Fuzzes like `jit`, traces each input for the comparison solver both in translated code and in the interpreter, and stops at the first difference in comparisons, compared buffers, counts of values that held, edges, registers or exit |
 
 Guests with 32-bit registers (RV32, i386, 32-bit ARM, and MIPS o32) reserve a 4 GiB flat address window when the host permits it, and `--mem` caps how much memory the allocator hands out. Guests with 64-bit registers use `--mem` to size the flat window beyond the program image.
 
@@ -78,7 +79,7 @@ nightcrawler fuzz --snapshot parse --input pointer=arg0,length=arg1 --output ses
 
 Conditional branches and indirect jumps report edge coverage. When an input hits new edges, the worker trims unused bytes and adds it to the shared corpus. It then replays the input under tracing, which records the operands of comparisons and the buffers that reach `memcmp`, `bcmp`, `__memcmpeq`, `strcmp`, `strncmp`, `strcasecmp`, `strncasecmp`, `strlen`, `strnlen`, `strstr` and `memmem`. The solver writes each operand into the input in place of the other: in either byte order, as decimal text, and for two neighbouring operands at once, which covers both halves of a 64-bit comparison on a 32-bit guest. Magic numbers, strings, and length checks therefore seldom block progress.
 
-Some checks pay off only together: four letters that each set one bit, or a byte loop in which the fifth matching byte reaches no new edge. For these, a solved input counts as progress if the value that it aims at holds in more comparisons than in any earlier input of the chain. The worker follows such a chain for up to 64 steps. Tracing runs in the interpreter, so the chains of a worker may take only a 2,048th of its instructions, plus 100,000 at the start.
+Some checks pay off only together: four letters that each set one bit, or a byte loop in which the fifth matching byte reaches no new edge. For these, a solved input counts as progress if the value that it aims at holds in more comparisons than in any earlier input of the chain. The worker follows such a chain for up to 64 steps. Tracing runs in translated code of its own, which logs the operands of every comparison, and the chains of a worker may take only a 2,048th of its instructions, plus 100,000 at the start.
 
 Between these steps, the mutator changes inputs as the havoc stage of AFL and LibAFL does. It flips, sets and adjusts bytes and integers, uses their lists of interesting values, inserts, deletes, fills and swaps blocks, takes pieces of other inputs, and inserts the tokens that the solver collected. `--dictionary` adds tokens of your own.
 
@@ -151,6 +152,7 @@ Use the verification engines to cross-check generated code against the interpret
 ```sh
 nightcrawler run --engine verify ./program
 nightcrawler fuzz --engine verify-vector --cores 0 --seed 1 --cases 200 ./program
+nightcrawler fuzz --engine verify-trace --cores 0 --seed 1 --cases 200 ./program
 ```
 
 `bench/` holds the programs behind the speed figures in the design documents. `bench/engines.sh` compares the engines on six of them and fails if `auto` falls more than 5% behind the JIT.

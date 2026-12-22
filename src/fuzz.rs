@@ -533,6 +533,13 @@ impl<'a> Worker<'a> {
     }
 
     fn run_single(&mut self, input: &[u8], mode: Mode) -> Run {
+        if mode == Mode::Trace && self.session.base.engine == EngineKind::VerifyTrace {
+            return self.verify_trace(input);
+        }
+        self.run_once(input, mode)
+    }
+
+    fn run_once(&mut self, input: &[u8], mode: Mode) -> Run {
         let session = self.session;
         let reset_start = rdstc();
         self.emu.reset(&session.base);
@@ -547,6 +554,56 @@ impl<'a> Worker<'a> {
         self.stats.reset_cycles += run_start - reset_start;
         self.stats.run_cycles += rdstc() - run_start;
         run
+    }
+
+    // Trace an input in translated code and then in the interpreter, and stop
+    // the fuzzer if the two disagree on the comparisons, buffers, values that
+    // held, edges, exit or final registers. Both runs must also record what the
+    // earlier way of recording would have.
+    fn verify_trace(&mut self, input: &[u8]) -> Run {
+        self.emu.coverage.reference.get_or_insert_with(Box::default);
+        let mut seen = Vec::new();
+        for interpreted in [false, true] {
+            self.emu.trace_interpreted = interpreted;
+            let run = self.run_once(input, Mode::Trace);
+            let coverage = &self.emu.coverage;
+            let engine = if interpreted { "interpreter" } else { "translated code" };
+            if let Some(what) = coverage.reference.as_ref().unwrap().differs(coverage) {
+                eprintln!("verify-trace: {engine} recorded a different {what}, input {input:02x?}");
+                std::process::exit(1);
+            }
+            let mut held: Vec<(u64, u64)> = coverage.held.iter().map(|(&value, &count)| (value, count)).collect();
+            held.sort_unstable();
+            let mut edges: Vec<(usize, u8)> = coverage.edges().collect();
+            edges.sort_unstable();
+            seen.push((run.exit.clone(), self.emu.instret, coverage.comparisons.clone(), coverage.strings.clone(),
+                held, edges, self.emu.regs.save()));
+            if !interpreted { continue; }
+
+            let (got, expected) = (&seen[0], &seen[1]);
+            let what = if got.0 != expected.0 {
+                format!("exit {:?} != {:?}", got.0, expected.0)
+            } else if got.1 != expected.1 {
+                format!("instret {} != {}", got.1, expected.1)
+            } else if let Some(at) = (0..got.2.len().max(expected.2.len())).find(|&i| got.2.get(i) != expected.2.get(i)) {
+                format!("comparison {at} is {:x?} != {:x?}", got.2.get(at), expected.2.get(at))
+            } else if got.3 != expected.3 {
+                format!("strings {:x?} != {:x?}", got.3, expected.3)
+            } else if got.4 != expected.4 {
+                let at = (0..got.4.len().max(expected.4.len())).find(|&i| got.4.get(i) != expected.4.get(i)).unwrap();
+                format!("held value {at} is {:x?} != {:x?}", got.4.get(at), expected.4.get(at))
+            } else if got.5 != expected.5 {
+                let at = (0..got.5.len().max(expected.5.len())).find(|&i| got.5.get(i) != expected.5.get(i)).unwrap();
+                format!("edge {at} is {:x?} != {:x?}", got.5.get(at), expected.5.get(at))
+            } else if let Some(slot) = (0..got.6.len()).find(|&s| got.6[s] != expected.6[s]) {
+                format!("slot {slot} holds {:#x} != {:#x}", got.6[slot], expected.6[slot])
+            } else {
+                return run;
+            };
+            eprintln!("verify-trace mismatch, translated code against the interpreter, input {input:02x?}: {what}");
+            std::process::exit(1);
+        }
+        unreachable!()
     }
 
     // Run up to LANES inputs as a group. Lanes without an input repeat the last

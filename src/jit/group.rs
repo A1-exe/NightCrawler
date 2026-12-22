@@ -356,6 +356,95 @@ mod tests {
         }
     }
 
+    // A trace in translated code must record what the interpreter records: the
+    // same comparisons in the same order, the same values that held and the same
+    // edges. The loop runs longer than one stretch of a trace and logs more than
+    // the log holds, the first comparison of each round has no user, and the end
+    // reads memory that is there, missing or undefined. When the load leaves
+    // for the interpreter, the subtraction behind it must still count as the
+    // interpreter counts it in the whole block, where the builder knows the
+    // constant in t1 and adds instead. Last comes an atomic maximum, which
+    // compares before it stores: when the store fails, the interpreter repeats
+    // the instruction, and its comparison must count once.
+    #[test]
+    fn traces_record_alike_in_translated_code_and_the_interpreter() {
+        let (zero, t0, t2, t3, t4, t5, t6) = (0, 5, 7, 28, 29, 30, 31);
+        let (t1, a0, a1, a2, a3, a4, a5, a6, a7, s2, s3) = (6, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19);
+        let r = |funct7: u32, funct3: u32, rd: u32, rs1: u32, rs2: u32| {
+            (funct7 << 25) | (rs2 << 20) | (rs1 << 15) | (funct3 << 12) | (rd << 7) | 0x33
+        };
+        let program = [
+            addi(t2, zero, 0),        // 0x00: i = 0
+            r(0, 4, t3, a0, t2),      // 0x04: xor, whose result nothing reads
+            r(0x20, 0, t3, a1, t2),   // 0x08: sub
+            r(0, 2, t4, t2, a2),      // 0x0c: slt
+            r(0, 3, t5, a3, t2),      // 0x10: sltu
+            branch(0, t2, a4, 8),     // 0x14: beq t2, a4, +8 (0x1c)
+            add(t6, t6, t4),          // 0x18
+            addi(t2, t2, 1),          // 0x1c
+            branch(1, t2, a5, -28),   // 0x20: bne t2, a5, -28 (0x04)
+            r(0x20, 0, t3, a0, a1),   // 0x24: sub
+            addi(t1, zero, 1000),     // 0x28
+            ld(t0, a6, 0),            // 0x2c
+            r(0x20, 0, t3, a0, t1),   // 0x30: sub, a sum in this block
+            branch(0, t0, a7, 4),     // 0x34: beq t0, a7, +4
+            0b11100 << 27 | s3 << 20 | s2 << 15 | 3 << 12 | t1 << 7 | 0x2f, // 0x38: amomaxu.d t1, s3, (s2)
+        ];
+        let code = program[0] as u64 | (program[1] as u64) << 32;
+        for uninit in [UninitMode::Word, UninitMode::Strict] {
+            for profile in [true, false] {
+                let mut base = emulator(&program, uninit);
+                base.value_profile = profile;
+                base.engine = EngineKind::Jit;
+                let memory = base.memory.alloc(16).unwrap();
+                base.memory.write_from(memory, &[0xdead_beef_u64.to_le_bytes(), 0x5555_u64.to_le_bytes()].concat()).unwrap();
+                let memory = memory.0 as u64;
+                let start = base.pc();
+                let undefined = base.memory.alloc(16).unwrap().0 as u64;
+                let mut emu = base.fork();
+                emu.coverage.reference = Some(Box::default());
+                // a0 to a7, s2 and s3
+                let rounds = [
+                    [0x1234_5678_9abc, 77, 500, 3, 10, 20_000, memory, 0xdead_beef, memory + 8, 0x5555],
+                    [5, 5, 2, 9, 7, 5, 0x10, 0, memory + 8, 3],
+                    [!0, 1 << 40, 1500, 2999, 2998, 3000, undefined, 0, undefined + 8, 0],
+                    [2, 3, 0, 0, 0, 1, memory, 1, memory + 8, 1 << 50],
+                    [2, 3, 0, 0, 0, 1, memory, 1, start, code],
+                ];
+                for (round, values) in rounds.iter().enumerate() {
+                    let context = format!("{uninit:?}, profile {profile}, round {round}");
+                    let mut seen = Vec::new();
+                    for interpreted in [false, true] {
+                        emu.reset(&base);
+                        for (register, &value) in (a0..=a7).chain([s2, s3]).zip(values) { emu.set_reg(Register::from(register), value); }
+                        emu.coverage.mode = Mode::Trace;
+                        emu.trace_interpreted = interpreted;
+                        let exit = emu.run();
+                        let coverage = &emu.coverage;
+                        assert_eq!(coverage.reference.as_ref().unwrap().differs(coverage), None, "{context}, {interpreted}");
+                        let mut held: Vec<(u64, u64)> = coverage.held.iter().map(|(&value, &count)| (value, count)).collect();
+                        held.sort_unstable();
+                        let mut edges: Vec<(usize, u8)> = coverage.edges().collect();
+                        edges.sort_unstable();
+                        seen.push((exit, emu.instret, emu.regs.save(), coverage.comparisons.clone(), held, edges));
+                    }
+                    let (code, interpreter) = (&seen[0], &seen[1]);
+                    assert_eq!(code.0, interpreter.0, "{context}: exit");
+                    assert_eq!(code.1, interpreter.1, "{context}: instret");
+                    assert_eq!(code.2, interpreter.2, "{context}: registers");
+                    assert_eq!(code.3, interpreter.3, "{context}: comparisons");
+                    assert_eq!(code.4, interpreter.4, "{context}: values that held");
+                    assert_eq!(code.5, interpreter.5, "{context}: edges");
+                    if round == 0 {
+                        assert!(code.3.len() > 40 && code.4.len() > 2, "{context}: {:x?} {:x?}", code.3, code.4);
+                    }
+                }
+                let core = &emu.trace_jit.as_ref().expect("an engine for traces").core;
+                assert!(core.near.used > core.near.start, "the trace ran in translated code");
+            }
+        }
+    }
+
     // Undefined bits keep the innermost function out of vector code. The lanes
     // must meet again right behind that block, and not only after the return from
     // all functions.

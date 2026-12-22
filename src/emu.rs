@@ -157,6 +157,9 @@ pub enum EngineKind {
     Verify,
     // Run groups of lanes and compare every lane with a single emulator
     VerifyVector,
+    // Like Jit, but trace each input in translated code and in the
+    // interpreter, and compare what the two record
+    VerifyTrace,
 }
 
 // State of one guest process on one lane
