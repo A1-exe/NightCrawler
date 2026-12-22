@@ -567,9 +567,10 @@ impl<'a> Worker<'a> {
         for interpreted in [false, true] {
             self.emu.trace_interpreted = interpreted;
             let run = self.run_once(input, Mode::Trace);
-            let coverage = &self.emu.coverage;
             let engine = if interpreted { "interpreter" } else { "translated code" };
-            if let Some(what) = coverage.reference.as_ref().unwrap().differs(coverage) {
+            let differs = self.emu.coverage.differs_from_reference();
+            let coverage = &self.emu.coverage;
+            if let Some(what) = differs {
                 eprintln!("verify-trace: {engine} recorded a different {what}, input {input:02x?}");
                 std::process::exit(1);
             }
@@ -577,7 +578,7 @@ impl<'a> Worker<'a> {
             held.sort_unstable();
             let mut edges: Vec<(usize, u8)> = coverage.edges().collect();
             edges.sort_unstable();
-            seen.push((run.exit.clone(), self.emu.instret, coverage.comparisons.clone(), coverage.strings.clone(),
+            seen.push((run.exit.clone(), self.emu.instret, coverage.settled().to_vec(), coverage.strings.clone(),
                 held, edges, self.emu.regs.save()));
             if !interpreted { continue; }
 
@@ -843,7 +844,7 @@ impl<'a> Worker<'a> {
         for step in 0..MAX_CHAIN {
             let instrs = (self.emu.instret - self.session.base.instret).max(1);
             let limit = (INSTRUCTIONS / instrs).clamp(64, 1024) as usize;
-            let comparisons = std::mem::take(&mut self.emu.coverage.comparisons);
+            let comparisons = std::mem::take(self.emu.coverage.comparisons());
             let strings = std::mem::take(&mut self.emu.coverage.strings);
             for (value, count) in std::mem::take(&mut self.emu.coverage.held) {
                 let most = record.entry(value).or_default();
@@ -853,7 +854,7 @@ impl<'a> Worker<'a> {
             let solutions = solve(&data, &comparisons, &strings, self.session.max_len, limit);
             let found = tokens(&comparisons, &strings);
             // The next reset clears the tables that belong to this list
-            self.emu.coverage.comparisons = comparisons;
+            *self.emu.coverage.comparisons() = comparisons;
             drop(scope);
 
             let mut corpus = self.session.corpus.lock().unwrap();

@@ -39,6 +39,8 @@ pub const MAX_STRING: usize = 256;
 const MAX_HELD: usize = 1 << 16;
 // Comparisons that translated code may log before Rust records them
 pub const LOG_SIZE: usize = 1 << 16;
+// Comparisons that may wait before `settle` sorts them into the list
+const MAX_PENDING: usize = 1 << 16;
 
 // Comparisons that translated code logged while tracing, in the order of their
 // operations: each entry holds the site and the two operands. Translated code
@@ -66,8 +68,13 @@ pub struct Coverage {
     // Hashed edges with a count. A group keeps one list for all of its lanes.
     touched: *mut Touched,
     bank: Arc<Bank>,
-    // Operands that differed, in the order of their first occurrence
-    pub comparisons: Vec<(u64, u64)>,
+    // Operands that differed, in the order of their first occurrence. Read them
+    // through `comparisons`, which first sorts in those that still wait.
+    comparisons: Vec<(u64, u64)>,
+    // Operands that differed and the address of their instruction, which wait
+    // for `settle`. A probe of the solver needs only the values that held, so
+    // most runs never pay for the list.
+    pending: Vec<[u64; 3]>,
     known: FastSet<(u64, u64)>,
     // Comparisons that each site added, by the address of its instruction
     sites: FastMap<u64, u32>,
@@ -162,6 +169,7 @@ impl Coverage {
             touched: bank.touched(),
             bank: bank.clone(),
             comparisons: Vec::new(),
+            pending: Vec::new(),
             known: FastSet::default(),
             sites: FastMap::default(),
             strings: Vec::new(),
@@ -197,6 +205,7 @@ impl Coverage {
                 lane.known.clear();
                 lane.sites.clear();
             }
+            lane.pending.clear();
             lane.strings.clear();
             lane.held.clear();
             if let Some(reference) = &mut lane.reference { reference.clear(); }
@@ -285,13 +294,29 @@ impl Coverage {
         if at == start { return; }
         let _scope = crate::profile::scope(crate::profile::Activity::Record);
         let log = self.log.take().unwrap();
-        let count = (at - start) as usize / 24;
-        for &[site, a, b] in &log[..count] { self.record(site, a, b); }
+        let entries = &log[..(at - start) as usize / 24];
+        // The reference keeps its own tables, so it may see the entries first
+        if let Some(reference) = &mut self.reference {
+            for &[pc, a, b] in entries { reference.record(pc, a, b); }
+        }
+        // This does what `record` does for each entry, but chooses the entries
+        // that wait without a branch
+        self.pending.reserve(entries.len());
+        let spare = self.pending.spare_capacity_mut();
+        let mut kept = 0;
+        for &[pc, a, b] in entries {
+            spare[kept].write([pc, a, b]);
+            kept += ((a != b) & ((a | b) > 1)) as usize;
+            if a == b && a > 1 && self.held.len() < MAX_HELD { *self.held.entry(a).or_default() += 1; }
+        }
+        // SAFETY: the loop wrote the first `kept` entries of the spare room
+        unsafe { self.pending.set_len(self.pending.len() + kept); }
+        if self.pending.len() >= MAX_PENDING { self.settle(); }
         unsafe { *self.log_at = start; }
         self.log = Some(log);
     }
 
-    #[cold]
+    #[inline]
     pub fn record(&mut self, pc: u64, a: u64, b: u64) {
         if let Some(reference) = &mut self.reference { reference.record(pc, a, b); }
         // Zero and one mostly stand for the result of an earlier comparison
@@ -299,12 +324,46 @@ impl Coverage {
             if a > 1 && self.held.len() < MAX_HELD { *self.held.entry(a).or_default() += 1; }
             return;
         }
-        if a <= 1 && b <= 1 || self.comparisons.len() >= MAX_COMPARISONS { return; }
-        let seen = self.sites.entry(pc).or_insert(0);
-        if *seen < MAX_PER_SITE && self.known.insert((a, b)) {
-            *seen += 1;
-            self.comparisons.push((a, b));
+        if a <= 1 && b <= 1 { return; }
+        self.pending.push([pc, a, b]);
+        if self.pending.len() >= MAX_PENDING { self.settle(); }
+    }
+
+    // Sort the comparisons that wait into the list, in the order that they came
+    #[cold]
+    fn settle(&mut self) {
+        let _scope = crate::profile::scope(crate::profile::Activity::Settle);
+        let mut pending = std::mem::take(&mut self.pending);
+        for &[pc, a, b] in &pending {
+            // The list only grows, so all later ones would stop here too
+            if self.comparisons.len() >= MAX_COMPARISONS { break; }
+            let seen = self.sites.entry(pc).or_insert(0);
+            if *seen < MAX_PER_SITE && self.known.insert((a, b)) {
+                *seen += 1;
+                self.comparisons.push((a, b));
+            }
         }
+        pending.clear();
+        self.pending = pending;
+    }
+
+    // Operands that differed, in the order of their first occurrence
+    pub fn comparisons(&mut self) -> &mut Vec<(u64, u64)> {
+        self.drain();
+        if !self.pending.is_empty() { self.settle(); }
+        &mut self.comparisons
+    }
+
+    // The list, after `comparisons` or `differs_from_reference` settled it
+    pub fn settled(&self) -> &[(u64, u64)] {
+        assert!(self.pending.is_empty(), "comparisons wait to be settled");
+        &self.comparisons
+    }
+
+    // The first difference from what the earlier way of recording noted, if any
+    pub fn differs_from_reference(&mut self) -> Option<String> {
+        self.comparisons();
+        self.reference.as_ref().and_then(|reference| reference.differs(self))
     }
 
     // Record two buffers that a function such as memcmp compares, each up to the
@@ -404,8 +463,10 @@ impl Reference {
         self.held.clear();
     }
 
-    // The first difference from what `coverage` recorded, if any
-    pub fn differs(&self, coverage: &Coverage) -> Option<String> {
+    // The first difference from what `coverage` recorded, which must have
+    // settled its comparisons, if any
+    fn differs(&self, coverage: &Coverage) -> Option<String> {
+        debug_assert!(coverage.pending.is_empty());
         if let Some(at) = (0..self.comparisons.len().max(coverage.comparisons.len()))
             .find(|&i| self.comparisons.get(i) != coverage.comparisons.get(i)) {
             return Some(format!("comparison {at} is {:x?} instead of {:x?}", coverage.comparisons.get(at), self.comparisons.get(at)));
@@ -695,11 +756,11 @@ mod tests {
                     _ => coverage.compare(pc, a, b),
                 }
             }
-            let reference = coverage.reference.as_ref().unwrap();
-            assert_eq!(reference.differs(&coverage), None, "round {round}");
-            assert!(!coverage.comparisons.is_empty());
+            assert!(coverage.reference.is_some());
+            assert_eq!(coverage.differs_from_reference(), None, "round {round}");
+            assert!(!coverage.comparisons().is_empty());
             for (reached, full) in limits.iter_mut().zip([
-                coverage.comparisons.len() == MAX_COMPARISONS, coverage.strings.len() == MAX_STRINGS, coverage.held.len() == MAX_HELD,
+                coverage.comparisons().len() == MAX_COMPARISONS, coverage.strings.len() == MAX_STRINGS, coverage.held.len() == MAX_HELD,
             ]) { *reached |= full; }
         }
         assert_eq!(limits, [true; 3]);

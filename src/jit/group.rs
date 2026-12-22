@@ -420,13 +420,14 @@ mod tests {
                         emu.coverage.mode = Mode::Trace;
                         emu.trace_interpreted = interpreted;
                         let exit = emu.run();
+                        assert!(emu.coverage.reference.is_some());
+                        assert_eq!(emu.coverage.differs_from_reference(), None, "{context}, {interpreted}");
                         let coverage = &emu.coverage;
-                        assert_eq!(coverage.reference.as_ref().unwrap().differs(coverage), None, "{context}, {interpreted}");
                         let mut held: Vec<(u64, u64)> = coverage.held.iter().map(|(&value, &count)| (value, count)).collect();
                         held.sort_unstable();
                         let mut edges: Vec<(usize, u8)> = coverage.edges().collect();
                         edges.sort_unstable();
-                        seen.push((exit, emu.instret, emu.regs.save(), coverage.comparisons.clone(), held, edges));
+                        seen.push((exit, emu.instret, emu.regs.save(), coverage.settled().to_vec(), held, edges));
                     }
                     let (code, interpreter) = (&seen[0], &seen[1]);
                     assert_eq!(code.0, interpreter.0, "{context}: exit");
