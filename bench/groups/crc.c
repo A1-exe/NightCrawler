@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <unistd.h>
 
+unsigned char input[64];
 static uint32_t table[256];
 
 static uint32_t step(uint32_t crc) {
@@ -11,12 +12,9 @@ static uint32_t step(uint32_t crc) {
     return crc;
 }
 
-int main(void) {
-    static unsigned char input[64];
+__attribute__((noinline)) static void work(void) {
     static volatile uint32_t sink;
     uint32_t crc = ~0u;
-    if (read(0, input, sizeof input) < 0) return 1;
-    for (uint32_t i = 0; i < 256; i++) table[i] = step(i);
     for (int round = 0; round < 200; round++) {
         for (int i = 0; i < 64; i++) {
 #ifdef BITWISE
@@ -27,5 +25,11 @@ int main(void) {
         }
     }
     sink = crc;
+}
+
+int main(void) {
+    for (uint32_t i = 0; i < 256; i++) table[i] = step(i);
+    if (read(0, input, sizeof input) < 0) return 1;
+    work();
     return 0;
 }

@@ -55,7 +55,7 @@ The host must run Linux on an x86-64 processor with AVX2, FMA, BMI, LZCNT and PO
 | Engine | Effect |
 | --- | --- |
 | `auto` | Measures `vector` against `jit` during the session and uses the faster one. The default |
-| `vector` | Fuzzes with groups of four inputs. In sessions of up to 25 seconds, it runs at 0.85 to 1.12 times the speed of `jit` on parsers and interpreters, and at up to 2.7 times on hashes and other loops of arithmetic. `run` has a single guest and uses the scalar JIT instead |
+| `vector` | Fuzzes with groups of four inputs. In sessions of up to 25 seconds, it runs at 0.87 to 1.12 times the speed of `jit` on parsers and interpreters, and at up to 2.5 times on hashes and other loops of arithmetic. `run` has a single guest and uses the scalar JIT instead |
 | `jit` | Translates code for one input at a time |
 | `interpreter` | Runs the intermediate language step by step. Slow, and the reference for the others |
 | `verify` | Runs the JIT, repeats each stretch in the interpreter, and stops at the first difference |
@@ -155,7 +155,7 @@ nightcrawler fuzz --engine verify-vector --cores 0 --seed 1 --cases 200 ./progra
 nightcrawler fuzz --engine verify-trace --cores 0 --seed 1 --cases 200 ./program
 ```
 
-`bench/` holds the programs behind the speed figures in the design documents. `bench/engines.sh` compares the engines on six of them and fails if `auto` falls more than 5% behind the JIT.
+`bench/` holds the programs behind the speed figures in the design documents. `bench/engines.sh` compares the engines on six of them and fails if `auto` falls more than 5% behind the JIT. Each case there covers only the function under test, from its first instruction to its return.
 
 ## Documents
 - [docs/harness.md](docs/harness.md) explains how to choose the snapshot and place the input.
