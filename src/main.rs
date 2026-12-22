@@ -67,13 +67,17 @@ Options:
                               (default: the first that exists of the host's
                               cross-compiler directories for the architecture)
   --mem <MiB>                 Guest memory beyond the program (default: 64)
-  --engine <auto|vector|jit|interpreter|verify|verify-vector>
+  --engine <auto|vector|jit|interpreter|verify|verify-vector|verify-trace>
                               How to run guest code (default: auto). 'vector'
                               fuzzes with groups of four inputs that run at the
                               same time, 'jit' runs one input after another, and
                               'auto' measures both and uses the faster one.
                               'verify' checks the jit against the interpreter,
-                              and 'verify-vector' does so for groups
+                              and 'verify-vector' does so for groups.
+                              'verify-trace' fuzzes like 'jit' and checks the
+                              traces of the comparison solver: it traces each
+                              input in translated code and in the interpreter,
+                              and stops if the two record anything different
   --strace <on|off>           Print every system call (default: off)
   --profile <off|on|places>   Report where the processor time went, and at
                               which addresses (default: off)
@@ -244,6 +248,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Options, String>
                 "vector" => EngineKind::Vector,
                 "verify" => EngineKind::Verify,
                 "verify-vector" => EngineKind::VerifyVector,
+                "verify-trace" => EngineKind::VerifyTrace,
                 _ => return Err(format!("unknown engine '{val}'")),
             }),
             "--snapshot" => opts.snapshot = Some(val),

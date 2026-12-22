@@ -157,6 +157,9 @@ pub enum EngineKind {
     Verify,
     // Run groups of lanes and compare every lane with a single emulator
     VerifyVector,
+    // Like Jit, but trace each input in translated code and in the
+    // interpreter, and compare what the two record
+    VerifyTrace,
 }
 
 // State of one guest process on one lane
@@ -243,6 +246,9 @@ pub struct Emulator {
 
     pub engine: EngineKind,
     pub jit: Option<Box<Engine>>,
+    // The engine for traces, and whether traces use the interpreter instead
+    pub trace_jit: Option<Box<Engine>>,
+    pub trace_interpreted: bool,
     pub blocks: Box<Blocks>,
     // Addresses where lanes of a group may meet, so blocks end before them
     pub joins: Option<HashSet<u64>>,
@@ -308,6 +314,8 @@ impl Emulator {
             brk_region: 0..0,
             engine: EngineKind::Interpreter,
             jit: None,
+            trace_jit: None,
+            trace_interpreted: false,
             blocks: Box::default(),
             joins: None,
             scratch: Scratch::default(),
@@ -364,6 +372,8 @@ impl Emulator {
                 brk_region: self.brk_region.clone(),
                 engine: self.engine,
                 jit: None,
+                trace_jit: None,
+                trace_interpreted: self.trace_interpreted,
                 blocks: Box::default(),
                 joins: (count > 1).then(HashSet::new),
                 scratch: Scratch::default(),

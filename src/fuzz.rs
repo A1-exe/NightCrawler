@@ -21,6 +21,7 @@ use crate::pace::{Cost, Pace};
 use crate::profile::{self, Activity};
 use crate::state::SLOTS;
 use crate::harness::{Harness, Placement};
+use crate::hash::FastMap;
 use crate::{fail, run_guest, settle, Options};
 use nightcrawler::{rdstc, set_thread_affinity, Rng};
 
@@ -38,13 +39,14 @@ const MAX_TOKENS: usize = 1024;
 // solved inputs that a worker traces at each step to find the next one, and
 // those of them that may aim at one comparison
 const MAX_CHAIN: usize = 64;
-const MAX_PROBES: usize = 24;
-const PROBES_PER_PAIR: usize = 8;
-// Probes run in the interpreter, which takes many times longer per instruction
-// than translated code. Their instructions stay below this share of all the
-// instructions of a worker, beyond an allowance for the start.
-const PROBE_SHARE: u64 = 2048;
-const PROBE_ALLOWANCE: u64 = 100_000;
+const MAX_PROBES: usize = 12;
+const PROBES_PER_PAIR: usize = 2;
+// Probes run in translated code of their own, which logs every comparison and
+// takes about four times as long per instruction as the main code. Their
+// instructions stay below this share of all the instructions of a worker,
+// beyond an allowance for the start.
+const PROBE_SHARE: u64 = 512;
+const PROBE_ALLOWANCE: u64 = 400_000;
 // Cases that ran out of instructions and that a session reports. A slow program
 // may run out in many places, so only the first few count.
 const MAX_TIMEOUTS: usize = 8;
@@ -532,6 +534,13 @@ impl<'a> Worker<'a> {
     }
 
     fn run_single(&mut self, input: &[u8], mode: Mode) -> Run {
+        if mode == Mode::Trace && self.session.base.engine == EngineKind::VerifyTrace {
+            return self.verify_trace(input);
+        }
+        self.run_once(input, mode)
+    }
+
+    fn run_once(&mut self, input: &[u8], mode: Mode) -> Run {
         let session = self.session;
         let reset_start = rdstc();
         self.emu.reset(&session.base);
@@ -546,6 +555,57 @@ impl<'a> Worker<'a> {
         self.stats.reset_cycles += run_start - reset_start;
         self.stats.run_cycles += rdstc() - run_start;
         run
+    }
+
+    // Trace an input in translated code and then in the interpreter, and stop
+    // the fuzzer if the two disagree on the comparisons, buffers, values that
+    // held, edges, exit or final registers. Both runs must also record what the
+    // earlier way of recording would have.
+    fn verify_trace(&mut self, input: &[u8]) -> Run {
+        self.emu.coverage.reference.get_or_insert_with(Box::default);
+        let mut seen = Vec::new();
+        for interpreted in [false, true] {
+            self.emu.trace_interpreted = interpreted;
+            let run = self.run_once(input, Mode::Trace);
+            let engine = if interpreted { "interpreter" } else { "translated code" };
+            let differs = self.emu.coverage.differs_from_reference();
+            let coverage = &self.emu.coverage;
+            if let Some(what) = differs {
+                eprintln!("verify-trace: {engine} recorded a different {what}, input {input:02x?}");
+                std::process::exit(1);
+            }
+            let mut held: Vec<(u64, u64)> = coverage.held.iter().map(|(&value, &count)| (value, count)).collect();
+            held.sort_unstable();
+            let mut edges: Vec<(usize, u8)> = coverage.edges().collect();
+            edges.sort_unstable();
+            seen.push((run.exit.clone(), self.emu.instret, coverage.settled().to_vec(), coverage.strings.clone(),
+                held, edges, self.emu.regs.save()));
+            if !interpreted { continue; }
+
+            let (got, expected) = (&seen[0], &seen[1]);
+            let what = if got.0 != expected.0 {
+                format!("exit {:?} != {:?}", got.0, expected.0)
+            } else if got.1 != expected.1 {
+                format!("instret {} != {}", got.1, expected.1)
+            } else if let Some(at) = (0..got.2.len().max(expected.2.len())).find(|&i| got.2.get(i) != expected.2.get(i)) {
+                format!("comparison {at} is {:x?} != {:x?}", got.2.get(at), expected.2.get(at))
+            } else if got.3 != expected.3 {
+                format!("strings {:x?} != {:x?}", got.3, expected.3)
+            } else if got.4 != expected.4 {
+                let at = (0..got.4.len().max(expected.4.len())).find(|&i| got.4.get(i) != expected.4.get(i)).unwrap();
+                format!("held value {at} is {:x?} != {:x?}", got.4.get(at), expected.4.get(at))
+            } else if got.5 != expected.5 {
+                let at = (0..got.5.len().max(expected.5.len())).find(|&i| got.5.get(i) != expected.5.get(i)).unwrap();
+                format!("edge {at} is {:x?} != {:x?}", got.5.get(at), expected.5.get(at))
+            } else if let Some(slot) = (0..got.6.len()).find(|&s| got.6[s] != expected.6[s]) {
+                format!("slot {slot} holds {:#x} != {:#x}", got.6[slot], expected.6[slot])
+            } else {
+                return run;
+            };
+            eprintln!("verify-trace mismatch, translated code against the interpreter, input {input:02x?}: {what}");
+            std::process::exit(1);
+        }
+        unreachable!()
     }
 
     // Run up to LANES inputs as a group. Lanes without an input repeat the last
@@ -781,11 +841,11 @@ impl<'a> Worker<'a> {
         // How often each value held in a comparison, at most, along the chain.
         // Progress must beat that, or two comparisons that want different values
         // in one place would take turns until the chain ends.
-        let mut record: HashMap<u64, u64> = HashMap::new();
+        let mut record: FastMap<u64, u64> = FastMap::default();
         for step in 0..MAX_CHAIN {
             let instrs = (self.emu.instret - self.session.base.instret).max(1);
             let limit = (INSTRUCTIONS / instrs).clamp(64, 1024) as usize;
-            let comparisons = std::mem::take(&mut self.emu.coverage.comparisons);
+            let comparisons = std::mem::take(self.emu.coverage.comparisons());
             let strings = std::mem::take(&mut self.emu.coverage.strings);
             for (value, count) in std::mem::take(&mut self.emu.coverage.held) {
                 let most = record.entry(value).or_default();
@@ -805,7 +865,7 @@ impl<'a> Worker<'a> {
                 }
             }
             // The next reset clears the tables that belong to this list
-            self.emu.coverage.comparisons = comparisons;
+            *self.emu.coverage.comparisons() = comparisons;
             drop(scope);
 
             let mut corpus = self.session.corpus.lock().unwrap();
@@ -842,7 +902,7 @@ impl<'a> Worker<'a> {
                 self.paced(Work::Solve, |worker| some.chunks(LANES).try_for_each(|inputs| worker.try_group(inputs)))?;
             }
 
-            let score = |held: &HashMap<u64, u64>, targets: &[u64]| -> u64 {
+            let score = |held: &FastMap<u64, u64>, targets: &[u64]| -> u64 {
                 targets.iter().map(|target| held.get(target).copied().unwrap_or(0)).sum()
             };
             let mut next = None;

@@ -18,6 +18,17 @@ pub struct Scratch {
     origins: Vec<usize>,
 }
 
+impl Scratch {
+    // Make room for the values of `count` operations
+    fn fit(&mut self, count: usize) {
+        if self.values.len() < count {
+            self.values.resize(count, 0);
+            self.undef.resize(count, 0);
+            self.origins.resize(count, 0);
+        }
+    }
+}
+
 impl Emulator {
     // Run up to `limit` instructions of a block. The program counter then points
     // at the next instruction, or at the one that stopped the guest.
@@ -32,8 +43,26 @@ impl Emulator {
 
     pub fn interpret(&mut self, block: &Block, limit: u64) -> Result<(), EmuExit> {
         let mut scratch = std::mem::take(&mut self.scratch);
-        let result = self.interpret_with(block, limit, &mut scratch);
+        let result = self.interpret_with(block, 0, limit, &mut scratch);
         self.scratch = scratch;
+        result
+    }
+
+    // Go on with a block at operation `at`, which starts an instruction, after
+    // generated code ran the instructions before it. `values` holds what the
+    // operations before `at` computed, wherever a later one reads it. Those
+    // values are defined.
+    pub fn resume_as(&mut self, reason: Activity, block: &Block, at: usize, values: &[u64], limit: u64) -> Result<(), EmuExit> {
+        debug_assert_eq!(block.ops[at].code, Code::Insn);
+        let _scope = profile::scope_at(reason, block.pc);
+        let start = self.instret;
+        let mut scratch = std::mem::take(&mut self.scratch);
+        scratch.fit(block.ops.len());
+        scratch.values[..at].copy_from_slice(&values[..at]);
+        scratch.undef[..at].fill(0);
+        let result = self.interpret_with(block, at, limit, &mut scratch);
+        self.scratch = scratch;
+        profile::instructions(reason, self.instret - start);
         result
     }
 
@@ -54,13 +83,10 @@ impl Emulator {
         Ok(())
     }
 
-    fn interpret_with(&mut self, block: &Block, limit: u64, scratch: &mut Scratch) -> Result<(), EmuExit> {
+    // Run a block from operation `first` on
+    fn interpret_with(&mut self, block: &Block, first: usize, limit: u64, scratch: &mut Scratch) -> Result<(), EmuExit> {
         let count = block.ops.len();
-        if scratch.values.len() < count {
-            scratch.values.resize(count, 0);
-            scratch.undef.resize(count, 0);
-            scratch.origins.resize(count, 0);
-        }
+        scratch.fit(count);
         let Scratch { values, undef, origins } = scratch;
         let (values, undef, origins) = (&mut values[..count], &mut undef[..count], &mut origins[..count]);
 
@@ -93,7 +119,7 @@ impl Emulator {
             };
         }
 
-        for (i, op) in block.ops.iter().enumerate() {
+        for (i, op) in block.ops.iter().enumerate().skip(first) {
             let value = |at: u32| values.get(at as usize).copied().unwrap_or(0);
             let (a, b, c) = (value(op.a), value(op.b), value(op.c));
             if is_integer(op.code) {
@@ -103,7 +129,7 @@ impl Emulator {
                 match op.code {
                     Code::Insn => {
                         // Everything before this point took effect
-                        if i > 0 { self.instret += 1; }
+                        if i > first { self.instret += 1; }
                         if done == limit {
                             self.regs.set(PC, op.imm);
                             return Ok(());

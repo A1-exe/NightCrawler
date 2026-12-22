@@ -1199,7 +1199,7 @@ pub fn compile(
     let count = block.ops.len();
     {
         let _scope = profile::scope(Activity::Optimize);
-        work.info.analyze(&block.ops, opts.word, false);
+        work.info.analyze(&block.ops, opts.word, false, false);
     }
     let _scope = profile::scope(Activity::Generate);
     work.parts.clear();
@@ -1670,6 +1670,7 @@ impl Gen<'_> {
                 return;
             }
             Plan::Emit => {}
+            Plan::Logged => unreachable!("vector code does not trace"),
         }
         self.emit(&op);
         for at in 0..self.info.uses(i).len() {

@@ -5,6 +5,11 @@
 // steps in where generated code gives up: accesses that fault or that touch
 // uninitialized memory, undefined bits in registers, and the last few
 // instructions before an event.
+//
+// Traces get an engine of their own beside the main one, so that a trace never
+// throws away the main code. Its code logs the operands of every comparison
+// (see `TraceLog`), and Rust records them after each exit. It runs single
+// blocks without graphs.
 
 pub mod asm;
 mod graph;
@@ -235,6 +240,8 @@ pub struct Engine {
     last: Option<Arc<Block>>,
     // What the lanes of a group share
     shared: Option<Shared>,
+    // Where trace code leaves the values of a block for the interpreter
+    resume: Box<[u64]>,
 }
 
 // The blocks of a group, and the addresses at which its scalar code ends a block
@@ -250,13 +257,24 @@ pub(crate) type Enter = extern "C" fn(code: u64, slots: *mut u64, contents: *mut
 // Longest run without a look at the clock. It keeps the budget positive.
 pub(crate) const MAX_BUDGET: u64 = 1 << 48;
 
+// A trace returns to Rust after this many instructions at most. A block that
+// logs no more than LOG_RATIO comparisons per instruction then needs no check
+// for room in the log: the others keep enough room for them.
+pub(crate) const TRACE_STRETCH: u64 = 8192;
+pub(crate) const LOG_RATIO: usize = 4;
+pub(crate) const LOG_HEADROOM: usize = LOG_RATIO * TRACE_STRETCH as usize;
+
 impl Engine {
-    pub fn new(emu: &Emulator) -> Self {
+    pub fn new(emu: &Emulator) -> Self { Self::with(emu, |_| {}) }
+
+    // An engine with options that `configure` changes before the thunks exist
+    fn with(emu: &Emulator, configure: impl FnOnce(&mut Options)) -> Self {
         let mut opts = Options::new(emu);
         let hot = vec![HOT_START; HOT_SIZE].into_boxed_slice();
         if emu.regs.bank().lanes == 1 {
             opts.hot = hot.as_ptr() as u64;
         }
+        configure(&mut opts);
         let thunks = write_thunks(&mut opts, 0);
         let core = Core::new(&thunks);
         if profile::sampling() {
@@ -284,7 +302,43 @@ impl Engine {
             single: false,
             last: None,
             shared: None,
+            resume: Box::default(),
         }
+    }
+
+    // An engine that traces comparisons, for a single lane
+    pub fn for_trace(emu: &mut Emulator) -> Self {
+        assert_eq!(emu.regs.bank().lanes, 1);
+        let log = emu.coverage.trace_log(emu.regs.slot_address(TRACE_AT));
+        emu.regs.set(TRACE_LIMIT, log.end - LOG_HEADROOM as u64 * 24);
+        let mut engine = Self::with(emu, |opts| {
+            opts.edges = true;
+            opts.hot = 0;
+            opts.trace = log.start;
+        });
+        engine.resume = vec![0; scalar::RESUME_SIZE].into_boxed_slice();
+        emu.regs.set(RESUME_AT, engine.resume.as_ptr() as u64);
+        emu.regs.set(RESUME_BLOCK, 0);
+        engine
+    }
+
+    // Let the interpreter finish the block that translated code handed over, if
+    // it did. Returns whether it did.
+    fn resume(&mut self, emu: &mut Emulator) -> Result<bool, EmuExit> {
+        let block = emu.regs.get(RESUME_BLOCK);
+        if block == 0 { return Ok(false); }
+        emu.regs.set(RESUME_BLOCK, 0);
+        let at = emu.regs.get(RESUME_OP) as usize;
+        // SAFETY: the engine holds every block that has code, and no block went
+        // since the code returned
+        let block = unsafe { &*(block as *const Block) };
+        emu.resume_as(Activity::Trace, block, at, &self.resume, emu.next_event - emu.instret)?;
+        Ok(true)
+    }
+
+    // The activity that a profile charges for `reason`. A trace counts as such.
+    fn activity(&self, reason: Activity) -> Activity {
+        if self.opts.trace == 0 { reason } else { Activity::Trace }
     }
 
     // An engine for the scalar code of a group
@@ -328,7 +382,7 @@ impl Engine {
         let table = self.opts.watch_taint.then(|| written_table(&block));
         let table_addr = table.as_ref().map_or(0, |t| t.as_ptr().wrapping_add(1) as u64);
         if let Some(unit) = scalar::compile(&mut self.work, &block, &self.opts, self.core.next(), self.core.links.len(), table_addr) {
-            let _scope = profile::scope(Activity::Install);
+            let _scope = profile::scope(if self.opts.trace == 0 { Activity::Install } else { Activity::TraceTranslate });
             let at = self.core.install(&self.work.a, &self.work.links, unit.cold, &mut self.work.marks, "translated code");
             entry.code = self.core.exec(at);
             entry.body = unit.body as u64;
@@ -356,6 +410,7 @@ impl Engine {
         loop {
             let mut left = emu().next_event.saturating_sub(emu().instret).min(MAX_BUDGET);
             if left == 0 { return Ok(()); }
+            if self.opts.trace != 0 { left = left.min(TRACE_STRETCH); }
             if self.opts.lanes > 1 && emu().instret > start {
                 let emu = emu();
                 if (emu.sp(), emu.pc()) >= (emu.regs.get(WAIT_SP), emu.regs.get(WAIT_PC)) {
@@ -373,7 +428,7 @@ impl Engine {
                 left = left.min(pause.max(insns));
             }
             if entry.code == 0 {
-                emu().interpret_as(Activity::Plain, &entry.block, left)?;
+                emu().interpret_as(self.activity(Activity::Plain), &entry.block, left)?;
                 waiting = None;
                 continue;
             }
@@ -392,11 +447,11 @@ impl Engine {
             let watched = self.opts.watch_taint;
             let single = (self.single || tainted && !watched) && left >= block.insns as u64;
             if tainted && (emu().taint.overlaps(block.reads) || !watched && !single) {
-                emu().interpret_as(Activity::Undefined, block, left)?;
+                emu().interpret_as(self.activity(Activity::Undefined), block, left)?;
                 continue;
             }
             if self.opts.lanes > 1 && left < block.insns as u64 {
-                emu().interpret_as(Activity::Budget, block, left)?;
+                emu().interpret_as(self.activity(Activity::Budget), block, left)?;
                 continue;
             }
             emu().publish_taint();
@@ -423,8 +478,9 @@ impl Engine {
             // Helpers derive the instruction count from this. Entering behind
             // the budget check skips the subtraction of the block's own length.
             emu().budget_end = base.wrapping_add(budget as u64).wrapping_add(skipped);
+            let code_activity = if self.opts.trace == 0 { Activity::Translated } else { Activity::TraceCode };
             let Pair { first, second } = {
-                let _scope = profile::scope(Activity::Translated);
+                let _scope = profile::scope(code_activity);
                 enter(code, slots, layout.contents, layout.permissions, budget)
             };
             let emu = emu();
@@ -432,7 +488,10 @@ impl Engine {
             emu.jump_source = emu.regs.get(JUMP_SOURCE);
             emu.instret = base + spent.wrapping_add(skipped);
             emu.leave_code(self.opts.watch_taint);
-            profile::instructions(Activity::Translated, emu.instret - base);
+            profile::instructions(code_activity, emu.instret - base);
+            // Record the comparisons in order, before the interpreter or the
+            // exit adds any
+            if self.opts.trace != 0 { emu.coverage.drain(); }
 
             match Reason::from(first) {
                 Reason::Link => {
@@ -440,7 +499,8 @@ impl Engine {
                     emu.set_pc(link.pc);
                     waiting = Some((version, self.core.generation, link.at));
                 }
-                Reason::Miss | Reason::Continue => {}
+                Reason::Miss => {}
+                Reason::Continue => if self.opts.trace != 0 { self.resume(emu)?; },
                 Reason::Meet => return Err(EmuExit::Meeting),
                 Reason::Hot => {
                     self.build_graph(emu);
@@ -455,11 +515,13 @@ impl Engine {
                 Reason::Budget if skip_entry => {}
                 Reason::Budget => {
                     let block = self.block(emu)?;
-                    emu.interpret_as(Activity::Budget, &block, emu.next_event - emu.instret)?;
+                    emu.interpret_as(self.activity(Activity::Budget), &block, emu.next_event - emu.instret)?;
                 }
                 Reason::Interpret => {
-                    let block = self.block(emu)?;
-                    emu.interpret_as(Activity::Retry, &block, emu.next_event - emu.instret)?;
+                    if self.opts.trace == 0 || !self.resume(emu)? {
+                        let block = self.block(emu)?;
+                        emu.interpret_as(self.activity(Activity::Retry), &block, emu.next_event - emu.instret)?;
+                    }
                 }
                 Reason::Stop => {
                     let operand = emu.regs.get(EXIT_ARG);
@@ -496,8 +558,17 @@ impl Emulator {
     // Run generated code up to the next event
     pub fn run_generated(&mut self) -> Result<(), EmuExit> {
         if self.coverage.mode == Mode::Trace {
-            let block = self.translation()?;
-            return self.interpret_as(Activity::Trace, &block, self.next_event - self.instret);
+            if self.trace_interpreted {
+                let block = self.translation()?;
+                return self.interpret_as(Activity::Trace, &block, self.next_event - self.instret);
+            }
+            let mut engine = match self.trace_jit.take() {
+                Some(engine) => engine,
+                None => Box::new(Engine::for_trace(self)),
+            };
+            let result = engine.run(self);
+            self.trace_jit = Some(engine);
+            return result;
         }
         let mut engine = match self.jit.take() {
             Some(engine) if engine.opts.edges == (self.coverage.mode == Mode::Edges) => engine,
