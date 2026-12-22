@@ -225,10 +225,10 @@ fn emit_block(
 ) -> Option<(usize, usize)> {
     let count = block.ops.len();
     {
-        let _scope = profile::scope(Activity::Optimize);
+        let _scope = profile::scope(if opts.trace == 0 { Activity::Optimize } else { Activity::TraceTranslate });
         work.info.analyze(&block.ops, opts.word, true, opts.trace != 0);
     }
-    let _scope = profile::scope(Activity::Generate);
+    let _scope = profile::scope(if opts.trace == 0 { Activity::Generate } else { Activity::TraceTranslate });
     work.places.clear();
     work.places.resize(count, NOWHERE);
     work.next.clear();

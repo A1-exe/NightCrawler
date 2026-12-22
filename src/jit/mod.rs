@@ -382,7 +382,7 @@ impl Engine {
         let table = self.opts.watch_taint.then(|| written_table(&block));
         let table_addr = table.as_ref().map_or(0, |t| t.as_ptr().wrapping_add(1) as u64);
         if let Some(unit) = scalar::compile(&mut self.work, &block, &self.opts, self.core.next(), self.core.links.len(), table_addr) {
-            let _scope = profile::scope(Activity::Install);
+            let _scope = profile::scope(if self.opts.trace == 0 { Activity::Install } else { Activity::TraceTranslate });
             let at = self.core.install(&self.work.a, &self.work.links, unit.cold, &mut self.work.marks, "translated code");
             entry.code = self.core.exec(at);
             entry.body = unit.body as u64;

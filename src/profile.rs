@@ -36,6 +36,7 @@ activities! {
     Trace "interpreter: tracing",
     TraceCode "tracing: translated code",
     Record "tracing: recording comparisons",
+    TraceTranslate "tracing: translation",
     Retry "interpreter: access that failed",
     Budget "interpreter: end of the budget",
     Plain "interpreter: no translation",
