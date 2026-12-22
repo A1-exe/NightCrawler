@@ -7,6 +7,10 @@
 # for rv64gc with the compiler of tests/rv64gc_sysroot.sh, runs every engine
 # ROUNDS times (default: 3) in alternation on core CORE (default: 0), and prints
 # the median of the cases per second. Leave the machine alone meanwhile.
+#
+# Each case starts at the function under test and ends when it returns. Reading
+# the input, printing and the exit stay outside, so the figures count the work
+# itself. This matters most for json, whose cases are short.
 set -eu -o pipefail
 cd "$(dirname "$0")/.."
 
@@ -30,9 +34,12 @@ median() { sort -n "$1" | awk '{ v[NR] = $1 } END { print v[int((NR + 1) / 2)] }
 failed=0
 printf '%-12s %10s %10s %10s %14s %12s\n' Program jit vector auto vector/jit auto/jit
 for program; do
-    options=(--max-len 64) cases=10000 flags=()
+    # These programs keep their input in a global buffer of 64 bytes
+    options=(--max-len 64 --snapshot work --input at=input) cases=10000 flags=()
     case $program in
-        json) source=bench/json.c options=(--corpus bench/json) cases=80000 ;;
+        json) source=bench/json.c cases=200000
+            # The parser finds its input through the global variables `at` and `end`
+            options=(--corpus bench/json --snapshot parse_value --input 'pointer=[at],end=[end]') ;;
         crc-bitwise) source=bench/groups/crc.c flags=(-DBITWISE) cases=6000 ;;
         crc) source=bench/groups/crc.c cases=20000 ;;
         *) source=bench/groups/$program.c ;;

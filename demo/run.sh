@@ -14,7 +14,7 @@ set -eu -o pipefail
 cd "$(dirname "$0")/.."
 
 ALL="riscv64 riscv32 aarch64 arm x86_64 i386 mips mipsel mips64 mips64el mipsn32 mipsn32el"
-CASES=${CASES:-60000}
+CASES=${CASES:-200000}
 
 # Directory of the toolchain, and the prefix of its programs
 toolchain() {
@@ -60,13 +60,14 @@ for arch; do
     fi
     program=demo/build/$arch output=demo/output/$arch
     rm -rf "$output"
+    # Each case starts at the parser and ends when it returns
+    harness=(--snapshot parse --input "pointer=arg0,length=arg1")
     # An x86-64 host would lend its own libraries, which differ between machines
-    libraries=()
-    [ "$arch" != x86_64 ] || libraries=(--sysroot "$(ls -d target/toolchains/x86-64/*/sysroot)")
+    [ "$arch" != x86_64 ] || harness+=(--sysroot "$(ls -d target/toolchains/x86-64/*/sysroot)")
     echo "$BOLD\$ $(basename "$compiler") -O2 -o $program demo/target.c$PLAIN"
     "$compiler" -O2 -o "$program" demo/target.c
     run nightcrawler fuzz --engine vector --cores 0 --seed 1 --cases "$CASES" --max-len 96 \
-        "${libraries[@]}" --output "$output" "$program"
+        "${harness[@]}" --output "$output" "$program"
 
     crash=$(ls "$output"/faults/* 2>/dev/null | head -1 || true)
     if [ -z "$crash" ]; then
@@ -74,9 +75,9 @@ for arch; do
         continue
     fi
     run xxd "$crash"
-    echo "$BOLD\$ nightcrawler run $program < $crash$PLAIN"
+    echo "$BOLD\$ nightcrawler run ${harness[*]} $program < $crash$PLAIN"
     status=0
-    message=$(nightcrawler run "${libraries[@]}" "$program" < "$crash" 2>&1) || status=$?
+    message=$(nightcrawler run "${harness[@]}" "$program" < "$crash" 2>&1) || status=$?
     echo "$message"
     echo "exit status $status"
     echo "${RED}Crashing input for $arch: $crash$PLAIN"

@@ -11,7 +11,8 @@
 
 enum { MAX_COLORS = 16 };
 
-static int parse(const unsigned char *file, size_t size) {
+// A function of its own, so that each case can start and end with it
+__attribute__((noinline)) int parse(const unsigned char *file, size_t size) {
     if (size < 6 || memcmp(file, "NCIM", 4) != 0) return 1;
     if (file[4] != 2) return 2;
     size_t colors = file[5];

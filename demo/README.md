@@ -6,6 +6,8 @@ This demo fuzzes a small program on every architecture that NightCrawler support
 
 A second demo, [`demo/targets.sh`](targets/README.md), runs 27 small test programs that other fuzzers publish, from comparisons with magic strings to use after free and double free.
 
+A third demo, [`demo/fuzzweek/run.sh`](fuzzweek/run.sh), fuzzes the programs that gamozo fuzzed in and after his Fuzz Week: objdump from binutils 2.24 and 2.34, libtiff 4.0.4 and libxml2 2.9.2, all on RISC-V. It downloads and builds each program once, starts from the small files in [`fuzzweek/seeds`](fuzzweek/seeds), and replays the first report. All four sessions together take about 25 seconds after the build. They need the compiler from `tests/toolchains.sh riscv64-lp64d`.
+
 ## The bug
 
 [`target.c`](target.c) reads an image with a palette. A file starts with the magic number `NCIM`, the version 2 and the number of colors, and three bytes per color follow. The program allocates space for 16 colors and never compares the number in the file with that limit, so a file with 17 colors or more writes behind the heap block.
@@ -19,14 +21,15 @@ demo/run.sh                 # every architecture
 demo/run.sh aarch64 mips    # some of them
 ```
 
-For each guest, the script compiles the target, fuzzes it with `--engine vector`, prints the crashing input and replays it. It keeps the input in `demo/output/<architecture>/faults`. One core and a fixed seed make each session repeat exactly, so with the same compilers and libraries you get the files of this directory again.
+For each guest, the script compiles the target, fuzzes it with `--engine vector`, prints the crashing input and replays it. Each case starts at the function `parse`, which receives the input as a heap block of its exact size, and ends when `parse` returns ([harness.md](../docs/harness.md) explains the options). The script keeps the input in `demo/output/<architecture>/faults`. One core and a fixed seed make each session repeat exactly, so with the same compilers and libraries you get the files of this directory again.
 
 `riscv64` needs the package `gcc-riscv64-linux-gnu`. [`tests/toolchains.sh`](../tests/toolchains.sh) installs the other compilers without root. Its default list lacks the one for `mipsn32`, which `tests/toolchains.sh mips64-n32` fetches. The demo skips a guest whose compiler is missing.
 
 To replay one input by hand after a session:
 
 ```sh
-cargo run --release -- run demo/build/riscv64 < demo/output/riscv64/faults/WriteFault-1007e4
+cargo run --release -- run --snapshot parse --input pointer=arg0,length=arg1 \
+    demo/build/riscv64 < demo/output/riscv64/faults/WriteFault-10092c
 ```
 
 NightCrawler prints the fault and exits with status 139, the status of a program that dies from a segmentation fault.
@@ -35,17 +38,17 @@ NightCrawler prints the fault and exits with status 139, the status of a program
 
 | Guest | Faulting instruction | Crashing input | Screenshot |
 | --- | --- | --- | --- |
-| RISC-V, 64 bits | `riscv64+0x7e4` | [`demo/output/riscv64/faults/WriteFault-1007e4`](output/riscv64/faults/WriteFault-1007e4) | [Image](#riscv64) |
+| RISC-V, 64 bits | `riscv64+0x92c` | [`demo/output/riscv64/faults/WriteFault-10092c`](output/riscv64/faults/WriteFault-10092c) | [Image](#riscv64) |
 | RISC-V, 32 bits | `libc.so.6+0x9ce80` | [`demo/output/riscv32/faults/WriteFault-1190e80`](output/riscv32/faults/WriteFault-1190e80) | [Image](#riscv32) |
 | AArch64 | `libc.so.6+0x9c6e4` | [`demo/output/aarch64/faults/WriteFault-11906e4`](output/aarch64/faults/WriteFault-11906e4) | [Image](#aarch64) |
 | 32-bit ARM | `libc.so.6+0x9e544` | [`demo/output/arm/faults/WriteFault-1191544`](output/arm/faults/WriteFault-1191544) | [Image](#arm) |
-| x86-64 | `x86_64+0x1281` | [`demo/output/x86_64/faults/WriteFault-101281`](output/x86_64/faults/WriteFault-101281) | [Image](#x86_64) |
-| i386 | `i386+0x1222` | [`demo/output/i386/faults/WriteFault-101222`](output/i386/faults/WriteFault-101222) | [Image](#i386) |
+| x86-64 | `x86_64+0x1377` | [`demo/output/x86_64/faults/WriteFault-101377`](output/x86_64/faults/WriteFault-101377) | [Image](#x86_64) |
+| i386 | `i386+0x133b` | [`demo/output/i386/faults/WriteFault-10133b`](output/i386/faults/WriteFault-10133b) | [Image](#i386) |
 | MIPS o32, big endian | `libc.so.6+0xb0564` | [`demo/output/mips/faults/WriteFault-11e0564`](output/mips/faults/WriteFault-11e0564) | [Image](#mips) |
 | MIPS o32, little endian | `libc.so.6+0xb0a74` | [`demo/output/mipsel/faults/WriteFault-11e0a74`](output/mipsel/faults/WriteFault-11e0a74) | [Image](#mipsel) |
 | MIPS n64, big endian | `libc.so.6+0xdf284` | [`demo/output/mips64/faults/WriteFault-11ff284`](output/mips64/faults/WriteFault-11ff284) | [Image](#mips64) |
-| MIPS n64, little endian | `libc.so.6+0xdfb20` | [`demo/output/mips64el/faults/WriteFault-11ffb20`](output/mips64el/faults/WriteFault-11ffb20) | [Image](#mips64el) |
-| MIPS n32, big endian | `mipsn32+0x6f0` | [`demo/output/mipsn32/faults/WriteFault-100006f0`](output/mipsn32/faults/WriteFault-100006f0) | [Image](#mipsn32) |
+| MIPS n64, little endian | `libc.so.6+0xdfaf4` | [`demo/output/mips64el/faults/WriteFault-11ffaf4`](output/mips64el/faults/WriteFault-11ffaf4) | [Image](#mips64el) |
+| MIPS n32, big endian | `mipsn32+0x960` | [`demo/output/mipsn32/faults/WriteFault-10000960`](output/mipsn32/faults/WriteFault-10000960) | [Image](#mipsn32) |
 | MIPS n32, little endian | `libc.so.6+0xb3254` | [`demo/output/mipsn32el/faults/WriteFault-11e3254`](output/mipsn32el/faults/WriteFault-11e3254) | [Image](#mipsn32el) |
 
 Some compilers turn the copy loop into a call of `memcpy`, and the fault then lies in `libc.so.6`. A copy routine writes at several places, so a few guests report more than one fault for this bug. The table names the first file of each guest.

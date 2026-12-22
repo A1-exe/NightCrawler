@@ -1,5 +1,6 @@
 /target
 /demo/build
 /demo/output/*/corpus
+/demo/output/fuzzweek/*/corpus
 /demo/output/targets
 /demo/output/compares

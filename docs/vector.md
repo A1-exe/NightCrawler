@@ -154,14 +154,16 @@ The appendix of [roadmap.md](roadmap.md) holds the original directive. The engin
 
 ## Results
 
-Vector code runs most of the guest's instructions: about 70% in the JSON parser and 74% to 79% in Lua. Whether that makes fuzzing faster depends on the program and on the length of the session. The table gives the cases per second of all three ways in alternation, with seed 2. Sessions of up to 40,000 parser cases or 6,000 Lua cases show the median of three or five runs, the one of 250,000 cases that of three, and longer ones a single run:
+Vector code runs most of the guest's instructions: about 59% in the JSON parser and 74% to 79% in Lua. Whether that makes fuzzing faster depends on the program and on the length of the session. The table gives the cases per second of all three ways in alternation, with seed 2. Rows of up to 600,000 parser cases or 6,000 Lua cases show the median of three or five runs, and the others a single run.
+
+A parser case starts at the function `parse_value` and ends when it returns. The Lua rows come from an earlier build, and their cases cover everything from the first read to the end of the process:
 
 | Program | Cases | Scalar JIT | Vector groups | `auto` | Groups / JIT | `auto` / JIT |
 | --- | --- | --- | --- | --- | --- | --- |
-| JSON parser, rv64gc library | 40,000 | 75,590 | 64,310 | 76,290 | 0.85 | 1.01 |
-| | 250,000 | 94,020 | 90,360 | 90,400 | 0.96 | 0.96 |
-| | 1,000,000 | 85,990 | 87,930 | 84,480 | 1.02 | 0.98 |
-| JSON parser, Ubuntu's library | 40,000 | 56,870 | 52,900 | 57,790 | 0.93 | 1.02 |
+| JSON parser, rv64gc library | 100,000 | 229,890 | 199,960 | 234,030 | 0.87 | 1.02 |
+| | 600,000 | 217,210 | 204,180 | 216,240 | 0.94 | 1.00 |
+| | 2,500,000 | 263,790 | 248,250 | 270,710 | 0.94 | 1.03 |
+| JSON parser, Ubuntu's library | 100,000 | 185,770 | 164,480 | 187,900 | 0.89 | 1.01 |
 | Lua, RISC-V | 6,000 | 6,560 | 5,960 | 6,680 | 0.91 | 1.02 |
 | | 20,000 | 7,590 | 7,890 | 7,760 | 1.04 | 1.02 |
 | | 60,000 | 8,220 | 9,230 | 8,860 | 1.12 | 1.08 |
@@ -173,23 +175,23 @@ Vector code runs most of the guest's instructions: about 70% in the JSON parser 
 | Lua, x86-64 | 6,000 | 5,630 | 5,050 | 5,690 | 0.90 | 1.01 |
 | | 60,000 | 7,440 | 7,810 | 7,490 | 1.05 | 1.01 |
 
-Sessions of one second favor the JIT, and the groups gain ground with every longer one. Short sessions spend much of their time on new corpus entries and on translation, and a group translates more code: vector code for the common path, and scalar code for lanes that travel alone. `auto` covers both cases. It matches the JIT in short sessions and stays within 5% of the faster engine in all others.
+Sessions of one second favor the JIT. The groups gain ground in longer ones, but only on Lua do they pass it. Short sessions spend much of their time on new corpus entries and on translation, and a group translates more code: vector code for the common path, and scalar code for lanes that travel alone. `auto` covers both cases. It matches the JIT in short sessions and stays within 5% of the faster engine in all others.
 
-Programs that treat every input alike gain far more. `bench/groups/` holds five such loops. These sessions ran for 3 to 15 seconds:
+Programs that treat every input alike gain far more. `bench/groups/` holds such loops. Their cases cover the function `work`, which contains the loop. The sessions ran for 2 to 5 seconds, and each figure is the median of three:
 
 | Program | Scalar JIT | Vector groups | `auto` | Groups / JIT |
 | --- | --- | --- | --- | --- |
-| SHA-256 | 7,980 | 21,390 | 17,280 | 2.68 |
-| Integer arithmetic | 10,110 | 23,330 | 19,630 | 2.31 |
-| Floating point | 9,300 | 15,340 | 13,510 | 1.65 |
-| CRC-32, bit by bit | 6,150 | 8,770 | 7,970 | 1.43 |
-| CRC-32 with a table | 21,420 | 21,470 | 21,500 | 1.00 |
+| SHA-256 | 8,110 | 20,440 | 14,970 | 2.52 |
+| Integer arithmetic | 10,340 | 21,780 | 16,850 | 2.11 |
+| Floating point | 8,860 | 15,170 | 12,890 | 1.71 |
+| CRC-32, bit by bit | 6,530 | 8,890 | 8,040 | 1.36 |
+| CRC-32 with a table | 29,590 | 23,880 | 29,640 | 0.81 |
 
 When the engine first worked, the ratios for the parser and Lua lay between 0.54 and 0.79. The roadmap lists the changes since then, in [two](roadmap.md#most-instructions-in-vector-code) [rounds](roadmap.md#groups-in-everyday-use).
 
 Both engines build the same corpus and find the same edges and faults, wherever a case limit ends the session. A group runs its four cases first, and then counts and evaluates them one by one, in the order of single runs.
 
-The engine reaches its target of 1.5 times the JIT's speed on three of the five loops, and misses it on both real programs. Profiles of the JSON parser (200,000 cases) and of Lua on RISC-V (60,000 cases) show why. The table counts host cycles per guest instruction and lane:
+The engine reaches its target of 1.5 times the JIT's speed on three of the five loops, and misses it on both real programs. Profiles of the JSON parser (200,000 cases) and of Lua on RISC-V (60,000 cases) show why. Both cover the whole program. The table counts host cycles per guest instruction and lane:
 
 | Program | Scalar JIT | Vector code | Scalar code in a group | Mean of a group |
 | --- | --- | --- | --- | --- |

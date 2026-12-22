@@ -5,9 +5,10 @@
 
 #define ROTATE(x, n) ((x) >> (n) | (x) << (32 - (n)))
 
+uint32_t input[16];
 static uint32_t constants[64], hash[8];
 
-static void compress(const uint32_t *input) {
+static void compress(void) {
     uint32_t w[64], s[8];
     for (int i = 0; i < 16; i++) w[i] = input[i];
     for (int i = 16; i < 64; i++) {
@@ -26,13 +27,16 @@ static void compress(const uint32_t *input) {
     for (int i = 0; i < 8; i++) hash[i] += s[i];
 }
 
-int main(void) {
-    static uint32_t input[16];
+__attribute__((noinline)) static void work(void) {
     static volatile uint32_t sink;
+    for (int round = 0; round < 40; round++) compress();
+    sink = hash[0];
+}
+
+int main(void) {
     // Any constants do for a measurement
     for (int i = 0; i < 64; i++) constants[i] = 0x9E3779B9u * (i + 1);
     if (read(0, input, sizeof input) < 0) return 1;
-    for (int round = 0; round < 40; round++) compress(input);
-    sink = hash[0];
+    work();
     return 0;
 }

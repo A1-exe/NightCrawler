@@ -336,7 +336,7 @@ The table shows cases per second, seed 2, one session each. "Before" is commit `
 | Lua, RISC-V | 60,000 | 8,220 | 8,640 | 9,230 | 8,860 |
 | SHA-256 | 8,000 before, 120,000 after | 7,980 | 19,840 | 21,390 | 17,280 |
 
-**What it reached.** `auto` stays between 0.96 and 1.11 times the JIT's speed in all fourteen sessions of [the results](vector.md#results), so the default no longer costs speed. Groups alone win on Lua from 20,000 cases on. On the JSON parser they need a million cases, about twelve seconds, to pass the JIT.
+**What it reached.** `auto` stays between 0.96 and 1.11 times the JIT's speed in all fourteen sessions of this round, so the default no longer costs speed. Groups alone win on Lua from 20,000 cases on. On the JSON parser they need a million cases, about twelve seconds, to pass the JIT. These cases cover the whole program. With cases that contain only `parse_value`, groups [stay behind the JIT](vector.md#results) in sessions of any measured length.
 
 **What it missed.** Groups alone still lose 7% to 15% in sessions of about a second, because they translate the program twice, for vector code and for lanes that travel alone. The factor of 1.5 from step 4 remains out of reach for both real programs.
 
@@ -558,6 +558,8 @@ On the demo programs, the sessions trace few instructions, so translating trace 
 
 All numbers come from one thread of a Ryzen 7 5800X, which supports AVX2 but not AVX-512.
 
+**Two kinds of cases.** Every speed of the JSON parser and of the loops in this document comes from cases that cover the whole program, from its first read to its exit. `bench/engines.sh` now starts each case at the function under test and ends it when that function returns, so its figures do not compare with those below. The JSON parser runs 2.6 times as many cases per second that way, at about the same number of instructions per second. `bench/groups/crc.c` also changed: its loop now lies in a function of its own, for which the compiler generates 11% fewer instructions.
+
 | Measurement | `f038d0e` | Step 1 | Step 2 | rv64gc baseline | Baseline again | Step 3 | After the profile | Target |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | JSON parser, cases per second | 19,000 | 18,960 | 43,270 | 46,700 | 31,250 | 34,190 | 73,810 | 37,500 |
@@ -596,7 +598,7 @@ Earlier columns used Ubuntu's `riscv64-linux-gnu-gcc` and its libraries in `/usr
 
 ## Appendix: Original directive
 
-The user's plan, word for word. It holds the requirements, and the sections above form the working plan.
+The user's plan, word for word, except that `counters.diff` stood there with its full local path. The repository does not hold that file. The plan holds the requirements, and the sections above form the working plan.
 
 ```text
 Finish and commit the guest architecture you are working on (ARM32). Then follow this order.
@@ -607,7 +609,7 @@ Reason: at f038d0e, fuzzing bench/json.c (RISC-V, -O2, --engine jit --jobs 1 --s
    - Count cycles for: translated code, helpers, slow memory paths, interpreter fallback (by reason), system calls, heap calls, reset, lifting, optimizing, register allocation, emission, mutation and corpus work.
    - Print an "unaccounted" share. Make the counters optional and cheap.
    - Starting point, against f038d0e (apply with -p1; it counts TSC cycles even where a name ends in _ns):
-     /tmp/claude-1000/-home-ava-NightCrawler/361ec85e-5547-46ca-8250-e10ebb9983c8/scratchpad/counters.diff
+     counters.diff
 
 2. CHEAPER EXITS (before any vector work)
    - Undefined bits: 2% of the instructions cost 13% of the time. Keep such blocks in translated code where possible.
