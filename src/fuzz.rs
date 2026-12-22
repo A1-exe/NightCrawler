@@ -21,6 +21,7 @@ use crate::pace::{Cost, Pace};
 use crate::profile::{self, Activity};
 use crate::state::SLOTS;
 use crate::harness::{Harness, Placement};
+use crate::hash::FastMap;
 use crate::{fail, run_guest, settle, Options};
 use nightcrawler::{rdstc, set_thread_affinity, Rng};
 
@@ -780,7 +781,7 @@ impl<'a> Worker<'a> {
         // How often each value held in a comparison, at most, along the chain.
         // Progress must beat that, or two comparisons that want different values
         // in one place would take turns until the chain ends.
-        let mut record: HashMap<u64, u64> = HashMap::new();
+        let mut record: FastMap<u64, u64> = FastMap::default();
         for step in 0..MAX_CHAIN {
             let instrs = (self.emu.instret - self.session.base.instret).max(1);
             let limit = (INSTRUCTIONS / instrs).clamp(64, 1024) as usize;
@@ -831,7 +832,7 @@ impl<'a> Worker<'a> {
                 self.paced(Work::Solve, |worker| some.chunks(LANES).try_for_each(|inputs| worker.try_group(inputs)))?;
             }
 
-            let score = |held: &HashMap<u64, u64>, targets: &[u64]| -> u64 {
+            let score = |held: &FastMap<u64, u64>, targets: &[u64]| -> u64 {
                 targets.iter().map(|target| held.get(target).copied().unwrap_or(0)).sum()
             };
             let mut next = None;
