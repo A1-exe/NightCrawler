@@ -265,12 +265,16 @@ pub(crate) const LOG_RATIO: usize = 4;
 pub(crate) const LOG_HEADROOM: usize = LOG_RATIO * TRACE_STRETCH as usize;
 
 impl Engine {
-    pub fn new(emu: &Emulator) -> Self {
+    pub fn new(emu: &Emulator) -> Self { Self::with(emu, |_| {}) }
+
+    // An engine with options that `configure` changes before the thunks exist
+    fn with(emu: &Emulator, configure: impl FnOnce(&mut Options)) -> Self {
         let mut opts = Options::new(emu);
         let hot = vec![HOT_START; HOT_SIZE].into_boxed_slice();
         if emu.regs.bank().lanes == 1 {
             opts.hot = hot.as_ptr() as u64;
         }
+        configure(&mut opts);
         let thunks = write_thunks(&mut opts, 0);
         let core = Core::new(&thunks);
         if profile::sampling() {
@@ -307,10 +311,11 @@ impl Engine {
         assert_eq!(emu.regs.bank().lanes, 1);
         let log = emu.coverage.trace_log(emu.regs.slot_address(TRACE_AT));
         emu.regs.set(TRACE_LIMIT, log.end - LOG_HEADROOM as u64 * 24);
-        let mut engine = Self::new(emu);
-        engine.opts.edges = true;
-        engine.opts.hot = 0;
-        engine.opts.trace = log.start;
+        let mut engine = Self::with(emu, |opts| {
+            opts.edges = true;
+            opts.hot = 0;
+            opts.trace = log.start;
+        });
         engine.resume = vec![0; scalar::RESUME_SIZE].into_boxed_slice();
         emu.regs.set(RESUME_AT, engine.resume.as_ptr() as u64);
         emu.regs.set(RESUME_BLOCK, 0);

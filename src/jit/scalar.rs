@@ -301,8 +301,7 @@ fn emit_block(
     if traced > LOG_SIZE - LOG_HEADROOM { return None; }
     let full = (traced > LOG_RATIO * block.insns as usize).then(|| {
         let full = gen.a.label();
-        gen.a.load(64, RDX, gen.slot(TRACE_AT));
-        gen.a.alu_imm(Alu::Add, 64, Rm::R(RDX), traced as i32 * 24);
+        gen.a.lea(64, RDX, mem(LOG_AT, traced as i32 * 24));
         gen.a.alu(Alu::Cmp, 64, RDX, gen.slot(TRACE_LIMIT));
         gen.a.jump_if(Cond::Above, full);
         full
@@ -693,7 +692,7 @@ impl Gen<'_> {
     }
 
     fn alloc_g(&mut self) -> u8 {
-        let pinned = self.graph.map_or(0, |g| g.pinned_g);
+        let pinned = self.graph.map_or(0, |g| g.pinned_g) | if self.opts.trace != 0 { 1 << LOG_AT } else { 0 };
         let Some(g) = self.pick(&self.g, G_POOL.into_iter().filter(|&r| pinned >> r & 1 == 0), self.lock_g) else {
             self.failed = true;
             return RAX;
@@ -887,11 +886,10 @@ impl Gen<'_> {
     // as the interpreter would record them
     fn log(&mut self, op: &Op) {
         let (a, b) = (self.source(op.a), self.source(op.b));
-        self.a.load(64, RDX, self.slot(TRACE_AT));
-        self.put(mem(RDX, 0), Src::Const(self.pc));
-        self.put(mem(RDX, 8), a);
-        self.put(mem(RDX, 16), b);
-        self.a.alu_imm(Alu::Add, 64, self.slot(TRACE_AT), 24);
+        self.put(mem(LOG_AT, 0), Src::Const(self.pc));
+        self.put(mem(LOG_AT, 8), a);
+        self.put(mem(LOG_AT, 16), b);
+        self.a.alu_imm(Alu::Add, 64, Rm::R(LOG_AT), 24);
         self.logged += 1;
     }
 
@@ -2042,7 +2040,7 @@ impl Gen<'_> {
     // Let the interpreter repeat an instruction
     fn give_up(&mut self, exit: Exit) {
         self.hand_over(&exit);
-        if exit.unlog != 0 { self.a.alu_imm(Alu::Sub, 64, self.slot(TRACE_AT), exit.unlog as i32 * 24); }
+        if exit.unlog != 0 { self.a.alu_imm(Alu::Sub, 64, Rm::R(LOG_AT), exit.unlog as i32 * 24); }
         self.settle(exit);
         self.set_slot(PC, exit.pc);
         self.leave(Reason::Interpret);
