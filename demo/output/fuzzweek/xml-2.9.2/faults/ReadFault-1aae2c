@@ -1,0 +1,7 @@
+<!DOCTYPE a [
+<!ENTITY e "some <b>text</b>">
+<!ENTITY % p "<!ENTITYÿÿÿÿÿÿÿÿÿÿ">
+%p;
+<!ENTITY Ä¿ºáíæ/p<|ßH©g SYSTEM "file.xml">
+]>
+<a>&e
