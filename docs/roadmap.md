@@ -1,6 +1,6 @@
 # Roadmap
 
-**Status:** Branch `main` holds all six steps, the [profile of the whole system](#profile-of-the-whole-system) and three later rounds: [most instructions in vector code](#most-instructions-in-vector-code), [groups in everyday use](#groups-in-everyday-use) and [fewer misses on test programs](#fewer-misses-on-test-programs). The second of them also added [snapshots at any place](harness.md). Branch `trace-jit` adds a fourth round, [tracing in translated code](#tracing-in-translated-code). Steps 3 and 4 miss their speed targets on real programs, and the measurements of step 6 speak against all three of its ideas. No step is open.
+**Status:** Branch `main` holds all six steps, the [profile of the whole system](#profile-of-the-whole-system) and three later rounds: [most instructions in vector code](#most-instructions-in-vector-code), [groups in everyday use](#groups-in-everyday-use) and [fewer misses on test programs](#fewer-misses-on-test-programs). The second of them also added [snapshots at any place](harness.md). Branch `trace-jit` adds a fourth round, [tracing in translated code](#tracing-in-translated-code). Steps 3 and 4 miss their speed targets on real programs, and so does the fourth round, whose trace code runs ten times as fast as the interpreter only with warm caches. The measurements of step 6 speak against all three of its ideas. No step is open.
 
 NightCrawler runs programs for RISC-V, ARM, x86 and MIPS, each with 32 and 64 bits, on an interpreter and a scalar JIT. The work ahead makes it faster. Six steps lead there, in this order, and each one ends with numbers that a command can check.
 
@@ -385,7 +385,7 @@ With the option off, the IL stays as it was, and the JSON parser reaches the sam
 
 **What it reached.** Each guest now reports 26 of the 27 programs, and every saved input causes the same report again on replay. The one miss, `LeakTest`, needs a rule for leaks.
 
-**What it cost.** The first version of the chain halved the speed of the JSON parser. Each step ran every solution of the input again, and the probes that look for progress run in the interpreter, which took about 200 cycles per instruction against 5 for translated code. In `StrncmpTest`, two comparisons also kept a chain alive by taking turns: one input satisfied `strncmp(S, "123", 8)`, the next one `strncmp(S, "01234567", 8)`. Now only the entry tries all of its solutions, a later step tries its probes, progress must beat the best count of the whole chain, and probes may use a 2,048th of a worker's instructions plus 100,000. Every guest still finds all 26 programs with half the allowance and half the share. The round on [tracing in translated code](#tracing-in-translated-code) later moved the probes out of the interpreter and raised their budget.
+**What it cost.** The first version of the chain halved the speed of the JSON parser. Each step ran every solution of the input again, and the probes that look for progress run in the interpreter, which took about 200 cycles per instruction against 5 for translated code. In `StrncmpTest`, two comparisons also kept a chain alive by taking turns: one input satisfied `strncmp(S, "123", 8)`, the next one `strncmp(S, "01234567", 8)`. Now only the entry tries all of its solutions, a later step tries its probes, progress must beat the best count of the whole chain, and probes may use a 2,048th of a worker's instructions plus 100,000. Every guest still finds all 26 programs with half the allowance and half the share. The round on [tracing in translated code](#tracing-in-translated-code) later moved the probes out of the interpreter but kept this budget.
 
 The string hooks cost time as well. The JSON parser calls `strlen` about 259,000 times in 80,000 cases, and each check of the string took 222 cycles. The check now compares both buffers side by side, starts with small pieces, and finds the end of a heap block in one pass over the permissions, which brought it to 178 cycles, measured with a read of the time-stamp counter on either side.
 
@@ -406,7 +406,7 @@ Four such pairs ran at a time on separate cores. After the value profile joined 
 
 ## Tracing in translated code
 
-Until this round, `examine` in `src/fuzz.rs` traced each new corpus entry and each probe of the solver in the IL interpreter, at about 160 cycles per guest instruction against 4 for translated code. `Coverage::record` also looked up two tables with Rust's default hasher for every comparing operation. The round moves tracing into translated code of its own, makes recording cheaper, and spends part of the time saved on more probes. It started from commit `c98e258` on branch `vectorized`.
+Until this round, `examine` in `src/fuzz.rs` traced each new corpus entry and each probe of the solver in the IL interpreter, at about 160 cycles per guest instruction against 4 for translated code. `Coverage::record` also looked up two tables with Rust's default hasher for every comparing operation. The round moves tracing into translated code of its own and makes recording cheaper. It also tried to spend the time saved on more probes, but kept the old budget, because extra probes delayed programs that the solver cannot help. It started from commit `c98e258` on branch `vectorized`.
 
 ### Baseline
 
@@ -421,9 +421,9 @@ Recording took about 7% of the trace time, at 113 cycles per comparison. Over se
 
 ### Design
 
-**Recording.** `record` first got a counter per site and the fast hasher of `src/hash.rs`, which brought it to 39 cycles per comparison. Later in the round it stopped sorting comparisons into the list as they arrive. It still counts the values that held at once, but it keeps the other operands in order until a reader asks for the list through `Coverage::comparisons`. A probe needs only the values that held, so most traces never sort their comparisons. The profile shows that work as "tracing: sorting comparisons".
+**Recording.** `record` first got a counter per site and the fast hasher of `src/hash.rs`, which brought it to 39 cycles per comparison. The round then replaced it with a log. The interpreter and translated code both append the address of the instruction and both operands to the same log of 65,536 entries, and `Coverage` reads it only when it must. `Coverage::held` counts the values that held in the entries it has not seen yet. `Coverage::comparisons` sorts the other entries into the list and empties the log. `Coverage` also sorts the log when it fills, and before translated code runs with more than 16,384 entries waiting. A probe needs only the values that held, so its traces never sort. The profile shows the counting as "tracing: recording comparisons" and the rest as "tracing: sorting comparisons".
 
-**Translated code.** `Engine::for_trace` builds a second scalar engine with its own code cache, so tracing leaves the main engine's code alone. After each operation that `compares` accepts, the code appends the address of the instruction and both operands to a log of 65,536 entries. Register R11 holds the position in the log. The code keeps comparing operations even when nothing uses their result. Rust reads the log through `record` after each return from translated code and before a string hook records its buffers, so the comparisons keep their order. A trace returns to Rust after at most 8,192 instructions, and a block that logs more than four comparisons per instruction checks for room first. String hooks, vector helpers, edges and the value profile behave as in the interpreter.
+**Translated code.** `Engine::for_trace` builds a second scalar engine with its own code cache, so tracing leaves the main engine's code alone. After each operation that `compares` accepts, the code appends its entry to the log, and register R11 holds the position. The code keeps comparing operations even when nothing uses their result. A string hook counts the values that held before it adds its own, because the table of such values has a limit and they must count in order. A trace returns to Rust after at most 8,192 instructions, and a block that logs more than four comparisons per instruction checks for room first. A block with more comparisons than the log can take stays in the interpreter. String hooks, vector helpers, edges and the value profile behave as in the interpreter.
 
 **Block boundaries.** The IL builder folds a constant that an earlier instruction of the same block loaded, so `sub x, C` may become an addition of `-C`. If the interpreter started such a block in the middle, it would record other comparisons than the whole block does. Translated code therefore never lets the interpreter run a block again from its start. When it must leave in the middle, at a memory access that needs the slow path or behind a helper, it stores its live values in a buffer, and `Emulator::resume_as` finishes the same block from that instruction. If the instruction already logged comparisons, the exit takes them back first, because the interpreter repeats the instruction. To keep every live value in a register or in memory, trace code treats each instruction, load and store as a possible exit and merges no operations across instructions.
 
@@ -431,29 +431,39 @@ Recording took about 7% of the trace time, at 113 cycles per comparison. Over se
 
 `--engine verify-trace` traces each input twice, in translated code and in the interpreter. It stops at the first difference in comparisons, buffers, values that held, edges, exit, instruction count or final registers. Both runs must also match the old way of recording, which runs beside them. It passes on all 27 demo programs on all twelve guests, with each `--uninit` mode and the value profile on and off: 2,592 sessions of 200,000 cases. It also passes on the JSON parser in all eight of those modes.
 
-A unit test feeds random comparisons and buffers to the new and the old way of recording and requires the same comparisons, buffers and values that held, in order, also when the limits cut a run short. A second test, `traces_record_alike_in_translated_code_and_the_interpreter`, runs a RISC-V loop full of comparisons in five rounds, among them a load that faults, a load of undefined bits and an atomic operation whose store fails. It fails if the log swaps the operands, if an exit forgets to take entries back, or if the interpreter starts the block over instead of resuming it.
+A unit test feeds random comparisons and buffers to the log and to the old way of recording and requires the same comparisons, buffers and values that held, in order, also when the limits cut a run short. It runs once as the interpreter appends and once as translated code does, and it reads the values that held in the middle of a run. A second test checks that translated code always finds room in the log. Nine broken versions of the log, among them one that counted a value twice and one that left too little room, each failed one of these tests. A third test, `traces_record_alike_in_translated_code_and_the_interpreter`, runs a RISC-V loop full of comparisons in five rounds, among them a load that faults, a load of undefined bits and an atomic operation whose store fails. It fails if the log swaps the operands, if an exit forgets to take entries back, or if the interpreter starts the block over instead of resuming it.
 
 ### Speed
 
-A session can trace either way, and both ways trace the same 2.16 million instructions with the same results, so the profile compares them directly. These are the medians of five pairs of JSON sessions, in cycles per traced instruction:
+A session can trace either way, and both ways trace the same 1.0 million instructions with the same results, so the profile compares them directly. These are the medians of five rounds of JSON sessions, in cycles per traced instruction:
 
-| Part | Interpreter | Translated code |
-| --- | --- | --- |
-| Running the guest code | 133.4 | 12.2 |
-| Recording | included above | 4.0 |
-| Sorting comparisons | 2.5 | 2.4 |
-| All of tracing | 135.9 | 18.6 |
+| Part | Interpreter at `c98e258` | Interpreter now | Translated code |
+| --- | --- | --- | --- |
+| Running the guest code | 160.9 | 138.5 | 17.4 |
+| Recording | included above | 0.85 | 0.82 |
+| Sorting comparisons | included above | 5.9 | 5.7 |
+| All of tracing | 160.9 | 145.2 | 24.0 |
 
-Translated code thus runs 11 times as many instructions per second as the interpreter. With recording and sorting, tracing as a whole runs 7.3 times as fast. The trace code needs 12 cycles per instruction against 4 for the main engine mostly because it runs rarely and finds cold caches. In a session that traced each entry 20 times in a row, it ran at 8.4 cycles per instruction while the main engine ran at 5.9, on a busier machine.
+Translated code thus runs 8.0 times as many instructions per second as the interpreter, and 9.3 times as many as the interpreter of `c98e258`. With recording and sorting, tracing as a whole runs 6.1 times as fast as the interpreter now, and 6.7 times as fast as at `c98e258`. The goal of this round was ten times for the code. It holds when the caches are warm, but not in a session at the probe budget that the round kept.
 
-Translating trace code now takes the largest part of tracing: 1.6% of the JSON session, about as much as the main engine's translation. Two attempts to cut costs failed:
+The trace code runs rarely, so it finds cold caches. A build that traced each entry a second time right after the first measured both runs: translated code took 15.5 cycles per instruction the first time and 6.3 the second, while the interpreter took 133 and 118. Warm, translated code runs 18.7 times as fast as the interpreter. With the larger probe budget tried below, a session traced 2.2 million instructions, most of them probes of inputs it had just traced. Translated code then ran at 11.5 cycles per instruction against 132 for the interpreter.
+
+These attempts to warm the trace code or to cut its cost did not pay off:
+
+- Huge pages for the trace code cache saved about 1.2 cycles per instruction. They need a mapping that is writable and executable at once, so the code cache does not use them.
+- Prefetching the trace code before a trace made it slower. Prefetching the log changed nothing.
+- Sorting the log once 512 or 2,048 entries wait, instead of 16,384, kept it in a smaller part of the cache but changed nothing beyond the noise.
+- Tracing the probes of an entry before running its solutions saved 0.8 to 1.7 cycles but reached fewer edges, 1,552 against 1,611.
+- On logs saved from a session, tables with 32-bit slots sorted an entry in 27 cycles from a cold cache against 31 for the current hash tables. Prefetching and a branch-free first pass made sorting slower.
+
+Translating trace code now takes the largest part of tracing: 1.6% of the JSON session, more than three times what running it takes. Two attempts to cut costs failed:
 
 - Interpreting a block until it had run 8 to 64 times saved translation but cost as much in interpretation. Tracing took 2.6% of the session with 8 runs, the same as without, and 3.6% with 64.
 - Skipping comparisons of two values that are each zero or one inside the code cut recording by 0.85 cycles per instruction but added 0.5 to the code.
 
 ### More probes
 
-Probes now cost about a ninth as much as before, so a worker may spend more of its instructions on them. Each row below gives the mean over seeds 1 to 8 on the JSON parser, measured before the change to sorting. All rows but the first trace in translated code:
+Probes now cost less than a sixth as much per instruction as before, so the round tried letting a worker spend more of its instructions on them. Each row below gives the mean over seeds 1 to 8 on the JSON parser, measured before the log replaced `record`. All rows but the first trace in translated code:
 
 | Probe budget | Probes per session | Tracing and solving |
 | --- | --- | --- |
@@ -463,11 +473,9 @@ Probes now cost about a ninth as much as before, so a worker may spend more of i
 | A 256th plus 800,000 | 420 | 6.4% |
 | A 512th plus 400,000, with 12 probes per step and 2 per pair | 200 | 5.8% |
 
-The larger budget alone cost `SimpleCmpTest` 21 to 54 cases on every seed, because the extra probes found nothing there and still counted as cases. Shorter steps fixed that and helped the string tests, so the last row became the default. `MAX_CHAIN` stays at 64: 128 changed nothing. Over seeds 1 to 32, the JSON parser reaches 1,586.3 edges on average against 1,585.9 before.
+The larger budget alone cost `SimpleCmpTest` 21 to 54 cases on every seed, because the extra probes found nothing there and still counted as cases. Shorter steps fixed that on riscv64 and helped the string tests. The table below gives the median cases to the first fault over seeds 1 to 5 on riscv64. I measured its last column at commit `7f73c91`:
 
-The median cases to the first fault over seeds 1 to 5 on riscv64:
-
-| Program | `c98e258` | A 512th plus 400,000 | Default now |
+| Program | `c98e258` and now | A 512th plus 400,000 | Also 12 probes per step, 2 per pair |
 | --- | --- | --- | --- |
 | `AbsNegAndConstant64Test` | 9,859 | 9,859 | 9,859 |
 | `FourIndependentBranchesTest` | 74 | 74 | 74 |
@@ -481,11 +489,11 @@ The median cases to the first fault over seeds 1 to 5 on riscv64:
 | `cmplog` | 104 | 104 | 104 |
 | `redqueen` | 221 | 221 | 217 |
 
-On all twelve guests, 52 of these 132 medians fell, 79 stayed the same, and one rose: `StrncmpTest` on mips64el, from 1,297 to 1,362 cases. Over seeds 1 to 20, its median rose from 1,299 to 1,380. Settings that suit mips64el better, 24 probes with 4 per pair, cost riscv64 instead: 3,807 cases for `StrncmpTest` and 109,642 for `SimpleCmpTest`. `StrncmpTest` fell on nine guests, by up to 348 cases.
+On all twelve guests, the shorter steps lowered 52 of these 132 medians and kept 79, but one rose: `StrncmpTest` on mips64el, from 1,297 to 1,362 cases. Over seeds 1 to 20, its median rose from 1,299 to 1,380. I tried about twenty other settings, with 12 to 24 probes per step, 2 to 8 per pair, budgets from a 2,048th to a 512th of the instructions, and two other ways to order or count the probes. Each one raised a median somewhere. Every setting with fewer than 24 probes per step raised `StrncmpTest` on mips64el. With 24 per step and fewer than 8 per pair, or with a larger budget, `SimpleCmpTest` rose on riscv64, by 4 to 99 cases. The worker therefore keeps the settings of `c98e258`: 24 probes per step, 8 per pair, a 2,048th of its instructions plus 100,000. With them, all 132 medians match `c98e258`.
 
 ### Deferring the solver
 
-The solver examines each new entry right away. I tried two ways to defer it: examine only entries that are still the cheapest way to some edge, or examine only after mutation has gone a number of cases without a new entry. The medians on riscv64:
+The solver examines each new entry right away. I tried two ways to defer it: examine only entries that are still the cheapest way to some edge, or examine only after mutation has gone a number of cases without a new entry. The medians on riscv64, measured with 12 probes per step and 2 per pair:
 
 | Program | Right away | Cheapest entries only | After 128 cases | After 1,000 cases |
 | --- | --- | --- | --- | --- |
@@ -501,7 +509,7 @@ The solver examines each new entry right away. I tried two ways to defer it: exa
 | `cmplog` | 104 | 104 | 232 | 1,513 |
 | `redqueen` | 217 | 217 | 345 | 1,241 |
 
-Both ways slow most programs, so the solver still runs right away. `StrcmpTest` found nothing in 1,000,000 cases when the solver examined only the cheapest entries. `SimpleCmpTest` stands out: with a wait of 1,000 cases, every seed found the crash within 4,900 to 7,200 cases, against 8,700 to 227,000 now. The order in which entries reach the solver matters there, and the probe budget does not: an unlimited budget gave the same 109,510.
+Both ways slow most programs, so the solver still runs right away. `StrcmpTest` found nothing in 1,000,000 cases when the solver examined only the cheapest entries. `SimpleCmpTest` stands out: with a wait of 1,000 cases, every seed found the crash within 4,900 to 7,200 cases, against 8,700 to 227,000 when the solver ran right away. The order in which entries reach the solver matters there, and the probe budget does not: an unlimited budget gave the same 109,510.
 
 ### Before and after
 
@@ -510,27 +518,29 @@ On the JSON parser with seed 1, pinned to one core:
 | Activity | `c98e258` | Now |
 | --- | --- | --- |
 | Tracing in the interpreter | 3.79%, 161 cycles per instruction | 0.00% |
-| Tracing in translated code | | 0.62%, 11.9 cycles per instruction |
-| Translating trace code | | 1.62% |
-| Recording and sorting | inside tracing | 0.28% |
-| Solving comparisons | 2.31% | 2.72% |
-| Instructions traced | 1.0 million | 2.2 million |
+| Tracing in translated code | | 0.45%, 18.5 cycles per instruction |
+| Translating trace code | | 1.61% |
+| Recording and sorting | inside tracing | 0.16% |
+| Solving comparisons | 2.31% | 2.40% |
+| Instructions traced | 1.0 million | 1.0 million |
 
-Paired runs as in the [previous round](#fewer-misses-on-test-programs), on one core, seeds 1 to 8, 80,000 cases, against `c98e258`:
+Tracing thus takes 2.2% of the session instead of 3.8%. Paired runs as in the [previous round](#fewer-misses-on-test-programs), on one core, seeds 1 to 8, 80,000 cases, against `c98e258`:
 
 | Engine | Cases per second before | After | Edges before | After |
 | --- | --- | --- | --- | --- |
-| `jit` | 84,041 | 85,031 | 1,586 | 1,574 |
-| `auto` | 82,689 | 84,855 | 1,586 | 1,574 |
+| `jit` | 85,202 | 86,471 | 1,586 | 1,586 |
+| `auto` | 84,448 | 86,848 | 1,586 | 1,586 |
 
-The edges differ because the probes change each session's path. Seed 7 alone accounts for the drop, at 1,529 against 1,639, and over seeds 1 to 32 both builds average 1,586. The demo still reports 26 of the 27 programs on every guest, and every saved input causes the same report on replay. `--engine verify` and `--engine verify-vector` agree with the interpreter on the JSON parser and on `StrncmpTest`.
+Each seed reached the same edges with both builds. The demo still reports 26 of the 27 programs on every guest, and every saved input causes the same report on replay. `--engine verify` and `--engine verify-vector` agree with the interpreter on the JSON parser and on `StrncmpTest`.
 
 On the demo programs, the sessions trace few instructions, so translating trace code can cost more than interpreting did. With 200,000 cases on riscv64, all of tracing took 0.26% instead of 1.31% for `StrncmpTest`, but 0.78% instead of 0.45% for `MemcmpTest` and 0.16% instead of 0.06% for `cmplog`.
 
 ### Left for later
 
 - **Colorization.** Redqueen replaces the bytes of an input with random values that keep the path the same, then sees which operands change with them. That finds the bytes behind a comparison even when the program transforms them first, which copying operands cannot do.
+- **Warmer trace code.** Trace code runs at 6.3 cycles per instruction with warm caches and at 17.4 in a session. Denser code, or huge pages under a mapping that stays either writable or executable, could close part of that gap.
 - **Cheaper trace translation.** Translation is now the largest cost of tracing, and a run-count threshold did not lower it.
+- **Probes that do not delay other programs.** Each probe counts as a case, so a larger budget costs the programs that the solver cannot help. A budget that grows only while probes keep finding progress could avoid that.
 - **Order of examination.** The `SimpleCmpTest` results above suggest that examining entries in another order could pay off on some programs.
 
 ## Measurements

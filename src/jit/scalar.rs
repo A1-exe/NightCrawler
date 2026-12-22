@@ -15,7 +15,7 @@
 use std::sync::Arc;
 
 use crate::coverage::{branch_index, EDGE_FACTOR, EDGE_SHIFT, HASHED, LOG_SIZE, SATURATED};
-use crate::jit::{LOG_HEADROOM, LOG_RATIO};
+use crate::jit::{LOG_HEADROOM, LOG_KEEP, LOG_RATIO};
 use crate::il::taint::compares;
 use crate::il::fp::{nan_rule, INT_HOST, INT_ROUND, NAN_ARM, NAN_HOST};
 use crate::il::opt::{Analysis, Plan, NEVER};
@@ -296,9 +296,10 @@ fn emit_block(
     let body = gen.a.here() - origin;
     // A trace needs room in the log for every comparison of the block. A block
     // with few of them finds it in the headroom that the others leave (see
-    // TRACE_STRETCH). Without room, Rust empties the log and enters again.
+    // TRACE_STRETCH). Without room, it leaves, and Rust sorts the log before
+    // it enters again.
     let traced = if opts.trace == 0 { 0 } else { block.ops.iter().filter(|op| compares(op.code)).count() };
-    if traced > LOG_SIZE - LOG_HEADROOM { return None; }
+    if traced > LOG_SIZE - LOG_HEADROOM - LOG_KEEP { return None; }
     let full = (traced > LOG_RATIO * block.insns as usize).then(|| {
         let full = gen.a.label();
         gen.a.lea(64, RDX, mem(LOG_AT, traced as i32 * 24));

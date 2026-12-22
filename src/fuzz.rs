@@ -39,14 +39,15 @@ const MAX_TOKENS: usize = 1024;
 // solved inputs that a worker traces at each step to find the next one, and
 // those of them that may aim at one comparison
 const MAX_CHAIN: usize = 64;
-const MAX_PROBES: usize = 12;
-const PROBES_PER_PAIR: usize = 2;
+const MAX_PROBES: usize = 24;
+const PROBES_PER_PAIR: usize = 8;
 // Probes run in translated code of their own, which logs every comparison and
 // takes about four times as long per instruction as the main code. Their
 // instructions stay below this share of all the instructions of a worker,
-// beyond an allowance for the start.
-const PROBE_SHARE: u64 = 512;
-const PROBE_ALLOWANCE: u64 = 400_000;
+// beyond an allowance for the start. Each probe counts as a case, so a larger
+// share delays the programs that the solver cannot help (see docs/roadmap.md).
+const PROBE_SHARE: u64 = 2048;
+const PROBE_ALLOWANCE: u64 = 100_000;
 // Cases that ran out of instructions and that a session reports. A slow program
 // may run out in many places, so only the first few count.
 const MAX_TIMEOUTS: usize = 8;
@@ -568,13 +569,12 @@ impl<'a> Worker<'a> {
             self.emu.trace_interpreted = interpreted;
             let run = self.run_once(input, Mode::Trace);
             let engine = if interpreted { "interpreter" } else { "translated code" };
-            let differs = self.emu.coverage.differs_from_reference();
-            let coverage = &self.emu.coverage;
-            if let Some(what) = differs {
+            if let Some(what) = self.emu.coverage.differs_from_reference() {
                 eprintln!("verify-trace: {engine} recorded a different {what}, input {input:02x?}");
                 std::process::exit(1);
             }
-            let mut held: Vec<(u64, u64)> = coverage.held.iter().map(|(&value, &count)| (value, count)).collect();
+            let mut held: Vec<(u64, u64)> = self.emu.coverage.held().iter().map(|(&value, &count)| (value, count)).collect();
+            let coverage = &self.emu.coverage;
             held.sort_unstable();
             let mut edges: Vec<(usize, u8)> = coverage.edges().collect();
             edges.sort_unstable();
@@ -847,7 +847,7 @@ impl<'a> Worker<'a> {
             let limit = (INSTRUCTIONS / instrs).clamp(64, 1024) as usize;
             let comparisons = std::mem::take(self.emu.coverage.comparisons());
             let strings = std::mem::take(&mut self.emu.coverage.strings);
-            for (value, count) in std::mem::take(&mut self.emu.coverage.held) {
+            for (value, count) in self.emu.coverage.held().drain() {
                 let most = record.entry(value).or_default();
                 *most = (*most).max(count);
             }
@@ -915,10 +915,10 @@ impl<'a> Worker<'a> {
                 self.probed += self.execute(&solution.input, Mode::Trace)?.instrs;
                 if level > 0 {
                     eprintln!("  probe {:?} targets {:x?} held {} record {} {:02x?}", solution.source, solution.targets,
-                        score(&self.emu.coverage.held, &solution.targets), score(&record, &solution.targets),
+                        score(self.emu.coverage.held(), &solution.targets), score(&record, &solution.targets),
                         &solution.input[..solution.input.len().min(40)]);
                 }
-                if score(&self.emu.coverage.held, &solution.targets) > score(&record, &solution.targets) {
+                if score(self.emu.coverage.held(), &solution.targets) > score(&record, &solution.targets) {
                     next = Some(solution.input.clone());
                     break;
                 }

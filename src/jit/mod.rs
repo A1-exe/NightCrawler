@@ -23,7 +23,7 @@ use std::cell::Cell;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use crate::coverage::Mode;
+use crate::coverage::{Mode, LOG_SIZE};
 use crate::emu::{Blocks, EmuExit, Emulator};
 use crate::hash::FastMap;
 use crate::host::CodePages;
@@ -263,6 +263,10 @@ pub(crate) const MAX_BUDGET: u64 = 1 << 48;
 pub(crate) const TRACE_STRETCH: u64 = 8192;
 pub(crate) const LOG_RATIO: usize = 4;
 pub(crate) const LOG_HEADROOM: usize = LOG_RATIO * TRACE_STRETCH as usize;
+// Before translated code runs, Rust sorts the log if more than this many
+// comparisons wait in it. A block with more than LOG_RATIO per instruction then
+// finds room for up to LOG_SIZE - LOG_HEADROOM - LOG_KEEP.
+pub(crate) const LOG_KEEP: usize = (LOG_SIZE - LOG_HEADROOM) / 2;
 
 impl Engine {
     pub fn new(emu: &Emulator) -> Self { Self::with(emu, |_| {}) }
@@ -479,6 +483,7 @@ impl Engine {
             // the budget check skips the subtraction of the block's own length.
             emu().budget_end = base.wrapping_add(budget as u64).wrapping_add(skipped);
             let code_activity = if self.opts.trace == 0 { Activity::Translated } else { Activity::TraceCode };
+            if self.opts.trace != 0 { emu().coverage.make_room(); }
             let Pair { first, second } = {
                 let _scope = profile::scope(code_activity);
                 enter(code, slots, layout.contents, layout.permissions, budget)
@@ -489,9 +494,6 @@ impl Engine {
             emu.instret = base + spent.wrapping_add(skipped);
             emu.leave_code(self.opts.watch_taint);
             profile::instructions(code_activity, emu.instret - base);
-            // Record the comparisons in order, before the interpreter or the
-            // exit adds any
-            if self.opts.trace != 0 { emu.coverage.drain(); }
 
             match Reason::from(first) {
                 Reason::Link => {

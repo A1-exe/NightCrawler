@@ -618,7 +618,7 @@ pub fn write_thunks(opts: &mut Options, origin: usize) -> Vec<u8> {
     t.forget = start(&mut w);
     w.forget(&t);
 
-    // A helper may record comparisons, which empties the log first
+    // A helper may record comparisons, which may also sort the log and empty it
     t.helper = start(&mut w);
     if w.opts.trace != 0 { w.a.store(64, w.slot(TRACE_AT), LOG_AT); }
     w.save();

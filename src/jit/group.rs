@@ -422,8 +422,8 @@ mod tests {
                         let exit = emu.run();
                         assert!(emu.coverage.reference.is_some());
                         assert_eq!(emu.coverage.differs_from_reference(), None, "{context}, {interpreted}");
+                        let mut held: Vec<(u64, u64)> = emu.coverage.held().iter().map(|(&value, &count)| (value, count)).collect();
                         let coverage = &emu.coverage;
-                        let mut held: Vec<(u64, u64)> = coverage.held.iter().map(|(&value, &count)| (value, count)).collect();
                         held.sort_unstable();
                         let mut edges: Vec<(usize, u8)> = coverage.edges().collect();
                         edges.sort_unstable();

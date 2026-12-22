@@ -14,8 +14,11 @@
 // buffers that functions such as memcmp compare. They show the fuzzer which
 // values the program looks for. It also notes the comparisons that held, which
 // tells whether a change to the input satisfied the comparison it aimed at.
-// Each site keeps a counter of the comparisons that it added, and the tables use
-// a fast hash, because a trace records a comparison every few instructions.
+// A trace records a comparison every few instructions, so it only appends them
+// to a log. Rust counts the values that held when the fuzzer asks for them, and
+// sorts the others into a list only when the fuzzer asks for that, which a probe
+// of the solver never does. Each site keeps a counter of the comparisons that it
+// added, and the tables use a fast hash.
 
 use std::arch::x86_64::*;
 use std::collections::{HashMap, HashSet};
@@ -23,6 +26,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
 use crate::hash::{FastMap, FastSet};
+use crate::jit::{LOG_HEADROOM, LOG_KEEP};
+use crate::profile::{self, Activity};
 use crate::state::{Bank, Touched};
 
 pub const MAP_SIZE: usize = 1 << 16;
@@ -37,16 +42,15 @@ const MAX_STRINGS: usize = 256;
 pub const MAX_STRING: usize = 256;
 // Values of comparisons that held, which one run may note
 const MAX_HELD: usize = 1 << 16;
-// Comparisons that translated code may log before Rust records them
+// Comparisons that the log holds
 pub const LOG_SIZE: usize = 1 << 16;
-// Comparisons that may wait before `settle` sorts them into the list
-const MAX_PENDING: usize = 1 << 16;
+// Past this many, the interpreter sorts the log before it adds to it. Translated
+// code may then add LOG_HEADROOM more without a check (see TRACE_STRETCH).
+const LOG_LIMIT: usize = LOG_SIZE - LOG_HEADROOM;
 
-// Comparisons that translated code logged while tracing, in the order of their
-// operations: each entry holds the site and the two operands. Translated code
-// writes them where a slot of the registers points, and moves that on. Rust
-// empties the log whenever translated code returns, and before anything else
-// records a comparison.
+// Comparisons of a trace that wait to be sorted into the list, in the order of
+// their operations: each entry holds the site and the two operands. The
+// interpreter and translated code both append to it, where a slot points.
 pub type TraceLog = [[u64; 3]; LOG_SIZE];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,12 +73,8 @@ pub struct Coverage {
     touched: *mut Touched,
     bank: Arc<Bank>,
     // Operands that differed, in the order of their first occurrence. Read them
-    // through `comparisons`, which first sorts in those that still wait.
+    // through `comparisons`, which first sorts in those of the log.
     comparisons: Vec<(u64, u64)>,
-    // Operands that differed and the address of their instruction, which wait
-    // for `settle`. A probe of the solver needs only the values that held, so
-    // most runs never pay for the list.
-    pending: Vec<[u64; 3]>,
     known: FastSet<(u64, u64)>,
     // Comparisons that each site added, by the address of its instruction
     sites: FastMap<u64, u32>,
@@ -82,15 +82,18 @@ pub struct Coverage {
     pub strings: Vec<(Vec<u8>, Vec<u8>)>,
     // How often each value took part in a comparison that held. For a buffer
     // the key is its hash, and the count is the bytes it had in common with the
-    // other one.
-    pub held: FastMap<u64, u64>,
+    // other one. Read it through `held`, which first counts those of the log.
+    held: FastMap<u64, u64>,
     // The earlier way of recording, which `--engine verify-trace` runs beside
     // this one
     pub reference: Option<Box<Reference>>,
-    // Comparisons from translated code that wait for `record`, and the slot that
-    // points behind the last one
+    // Comparisons that wait, and the slot that points behind the last one.
+    // Values that held count up to the address in `scanned`.
     log: Option<Box<TraceLog>>,
     log_at: *mut u64,
+    scanned: u64,
+    // The slot until translated code traces and brings its own
+    _own_slot: Box<u64>,
 }
 
 // SAFETY: `counts` leads into `bank`. A lane touches only its own counters.
@@ -163,20 +166,22 @@ static BUCKETS: [u8; 256] = {
 
 impl Coverage {
     pub fn new(bank: &Arc<Bank>, lane: usize) -> Self {
+        let mut own_slot = Box::new(0);
         Self {
             mode: Mode::Off,
             counts: bank.counts(lane),
             touched: bank.touched(),
             bank: bank.clone(),
             comparisons: Vec::new(),
-            pending: Vec::new(),
             known: FastSet::default(),
             sites: FastMap::default(),
             strings: Vec::new(),
             held: FastMap::default(),
             reference: None,
             log: None,
-            log_at: std::ptr::null_mut(),
+            log_at: &mut *own_slot,
+            scanned: 0,
+            _own_slot: own_slot,
         }
     }
 
@@ -205,11 +210,10 @@ impl Coverage {
                 lane.known.clear();
                 lane.sites.clear();
             }
-            lane.pending.clear();
             lane.strings.clear();
             lane.held.clear();
             if let Some(reference) = &mut lane.reference { reference.clear(); }
-            if let Some(log) = &lane.log { unsafe { *lane.log_at = log.as_ptr() as u64; } }
+            lane.empty_log();
         }
     }
 
@@ -264,105 +268,141 @@ impl Coverage {
     }
 
     // Record the operands of the comparison at `pc`
-    #[inline(always)]
+    #[inline]
     pub fn compare(&mut self, pc: u64, a: u64, b: u64) {
-        if self.mode == Mode::Trace {
-            self.drain();
-            self.record(pc, a, b);
-        }
+        if self.mode != Mode::Trace { return; }
+        let start = match &self.log {
+            Some(log) => log.as_ptr() as u64,
+            None => self.create_log(),
+        };
+        // A helper may record while translated code runs, so the log must keep
+        // the headroom of that code
+        if self.at() >= start + (LOG_LIMIT * 24) as u64 { self.settle(); }
+        let at = self.at();
+        self.log.as_mut().unwrap()[((at - start) / 24) as usize] = [pc, a, b];
+        // SAFETY: `log_at` points to `_own_slot` or to the slot that `trace_log` received
+        unsafe { *self.log_at = at + 24; }
     }
 
-    // Give translated code that traces a log, with `at` as the slot that points
-    // into it. Returns the range of the log, which stays where it is.
-    pub fn trace_log(&mut self, at: *mut u64) -> std::ops::Range<u64> {
+    // Address of the next entry of the log, or zero without a log
+    #[inline(always)]
+    fn at(&self) -> u64 {
+        // SAFETY: as in `compare`
+        unsafe { *self.log_at }
+    }
+
+    fn log_start(&self) -> u64 { self.log.as_ref().map_or(0, |log| log.as_ptr() as u64) }
+
+    #[cold]
+    fn create_log(&mut self) -> u64 {
         // SAFETY: zeros are valid entries
-        let log = self.log.get_or_insert_with(|| unsafe { Box::new_zeroed().assume_init() });
-        let start = log.as_ptr() as u64;
-        self.log_at = at;
+        let log: Box<TraceLog> = unsafe { Box::new_zeroed().assume_init() };
+        self.log = Some(log);
+        self.empty_log();
+        self.log_start()
+    }
+
+    // Forget what the log holds
+    fn empty_log(&mut self) {
+        let start = self.log_start();
+        if start == 0 { return; }
+        // SAFETY: as in `compare`
+        unsafe { *self.log_at = start; }
+        self.scanned = start;
+    }
+
+    // Give translated code that traces the log, with `at` as the slot that points
+    // into it from now on. Returns the range of the log, which stays where it is.
+    pub fn trace_log(&mut self, at: *mut u64) -> std::ops::Range<u64> {
+        if self.log.is_none() { self.create_log(); }
+        let start = self.log_start();
         // SAFETY: the slot belongs to the bank of this lane, which outlives it
-        unsafe { *at = start; }
+        unsafe { *at = self.at(); }
+        self.log_at = at;
         start..start + size_of::<TraceLog>() as u64
     }
 
-    // Record what translated code logged, before anything else that records
+    // Make room in the log before translated code runs. A block that checks for
+    // room then finds it for LOG_LIMIT - LOG_KEEP entries, and the blocks that
+    // do not check find LOG_HEADROOM.
     #[inline]
-    pub fn drain(&mut self) {
-        let Some(log) = &self.log else { return };
-        let start = log.as_ptr() as u64;
-        // SAFETY: `trace_log` set the slot together with the log
-        let at = unsafe { *self.log_at };
-        if at == start { return; }
-        let _scope = crate::profile::scope(crate::profile::Activity::Record);
-        let log = self.log.take().unwrap();
-        let entries = &log[..(at - start) as usize / 24];
-        // The reference keeps its own tables, so it may see the entries first
+    pub fn make_room(&mut self) {
+        if self.at() > self.log_start() + (LOG_KEEP * 24) as u64 { self.settle(); }
+    }
+
+    // Count the values that held in the entries that came since the last count,
+    // and show those entries to the reference
+    fn scan(&mut self) {
+        let at = self.at();
+        if at == self.scanned { return; }
+        let _scope = profile::scope(Activity::Record);
+        let start = self.log_start();
+        let (from, to) = (((self.scanned - start) / 24) as usize, ((at - start) / 24) as usize);
+        self.show_reference(from, to);
+        self.scanned = at;
+        for &[_, a, b] in &self.log.as_ref().unwrap()[from..to] {
+            // Zero and one mostly stand for the result of an earlier comparison
+            if a == b && a > 1 {
+                // The table only grows, so all later ones would stop here too
+                if self.held.len() >= MAX_HELD { return; }
+                *self.held.entry(a).or_default() += 1;
+            }
+        }
+    }
+
+    fn show_reference(&mut self, from: usize, to: usize) {
         if let Some(reference) = &mut self.reference {
-            for &[pc, a, b] in entries { reference.record(pc, a, b); }
+            for &[pc, a, b] in &self.log.as_ref().unwrap()[from..to] { reference.record(pc, a, b); }
         }
-        // This does what `record` does for each entry, but chooses the entries
-        // that wait without a branch
-        self.pending.reserve(entries.len());
-        let spare = self.pending.spare_capacity_mut();
-        let mut kept = 0;
-        for &[pc, a, b] in entries {
-            spare[kept].write([pc, a, b]);
-            kept += ((a != b) & ((a | b) > 1)) as usize;
-            if a == b && a > 1 && self.held.len() < MAX_HELD { *self.held.entry(a).or_default() += 1; }
-        }
-        // SAFETY: the loop wrote the first `kept` entries of the spare room
-        unsafe { self.pending.set_len(self.pending.len() + kept); }
-        if self.pending.len() >= MAX_PENDING { self.settle(); }
-        unsafe { *self.log_at = start; }
-        self.log = Some(log);
     }
 
-    #[inline]
-    pub fn record(&mut self, pc: u64, a: u64, b: u64) {
-        if let Some(reference) = &mut self.reference { reference.record(pc, a, b); }
-        // Zero and one mostly stand for the result of an earlier comparison
-        if a == b {
-            if a > 1 && self.held.len() < MAX_HELD { *self.held.entry(a).or_default() += 1; }
-            return;
-        }
-        if a <= 1 && b <= 1 { return; }
-        self.pending.push([pc, a, b]);
-        if self.pending.len() >= MAX_PENDING { self.settle(); }
-    }
-
-    // Sort the comparisons that wait into the list, in the order that they came
+    // Sort the log into the list, in the order of its entries, and empty it.
+    // This also counts the values that held in the entries that `scan` has not
+    // seen, which spares a trace that the fuzzer solves a second pass.
     #[cold]
     fn settle(&mut self) {
-        let _scope = crate::profile::scope(crate::profile::Activity::Settle);
-        let mut pending = std::mem::take(&mut self.pending);
-        for &[pc, a, b] in &pending {
-            // The list only grows, so all later ones would stop here too
-            if self.comparisons.len() >= MAX_COMPARISONS { break; }
+        let (start, at) = (self.log_start(), self.at());
+        if at == start { return; }
+        let _scope = profile::scope(Activity::Settle);
+        let (scanned, to) = (((self.scanned - start) / 24) as usize, ((at - start) / 24) as usize);
+        self.show_reference(scanned, to);
+        let log = self.log.as_ref().unwrap();
+        for (i, &[pc, a, b]) in log[..to].iter().enumerate() {
+            if a == b {
+                if a > 1 && i >= scanned && self.held.len() < MAX_HELD { *self.held.entry(a).or_default() += 1; }
+                continue;
+            }
+            if (a | b) <= 1 || self.comparisons.len() >= MAX_COMPARISONS { continue; }
             let seen = self.sites.entry(pc).or_insert(0);
             if *seen < MAX_PER_SITE && self.known.insert((a, b)) {
                 *seen += 1;
                 self.comparisons.push((a, b));
             }
         }
-        pending.clear();
-        self.pending = pending;
+        self.empty_log();
     }
 
     // Operands that differed, in the order of their first occurrence
     pub fn comparisons(&mut self) -> &mut Vec<(u64, u64)> {
-        self.drain();
-        if !self.pending.is_empty() { self.settle(); }
+        self.settle();
         &mut self.comparisons
     }
 
-    // The list, after `comparisons` or `differs_from_reference` settled it
+    // The list, after `comparisons` or `differs_from_reference` sorted the log
     pub fn settled(&self) -> &[(u64, u64)] {
-        assert!(self.pending.is_empty(), "comparisons wait to be settled");
+        assert_eq!(self.at(), self.log_start(), "comparisons wait in the log");
         &self.comparisons
+    }
+
+    // How often each value held, as the field describes it
+    pub fn held(&mut self) -> &mut FastMap<u64, u64> {
+        self.scan();
+        &mut self.held
     }
 
     // The first difference from what the earlier way of recording noted, if any
     pub fn differs_from_reference(&mut self) -> Option<String> {
-        self.comparisons();
+        self.settle();
         self.reference.as_ref().and_then(|reference| reference.differs(self))
     }
 
@@ -370,7 +410,8 @@ impl Coverage {
     // first byte that differs or as far as `MAX_STRING` bytes
     pub fn compare_bytes(&mut self, a: &[u8], b: &[u8]) {
         if self.mode != Mode::Trace { return; }
-        self.drain();
+        // Values that held count in order, because the table has a limit
+        self.scan();
         if let Some(reference) = &mut self.reference { reference.compare_bytes(a, b); }
         let common = a.iter().zip(b).take_while(|(x, y)| x == y).count() as u64;
         for side in [a, b] {
@@ -464,12 +505,12 @@ impl Reference {
     }
 
     // The first difference from what `coverage` recorded, which must have
-    // settled its comparisons, if any
+    // sorted its log, if any
     fn differs(&self, coverage: &Coverage) -> Option<String> {
-        debug_assert!(coverage.pending.is_empty());
-        if let Some(at) = (0..self.comparisons.len().max(coverage.comparisons.len()))
-            .find(|&i| self.comparisons.get(i) != coverage.comparisons.get(i)) {
-            return Some(format!("comparison {at} is {:x?} instead of {:x?}", coverage.comparisons.get(at), self.comparisons.get(at)));
+        let comparisons = coverage.settled();
+        if let Some(at) = (0..self.comparisons.len().max(comparisons.len()))
+            .find(|&i| self.comparisons.get(i) != comparisons.get(i)) {
+            return Some(format!("comparison {at} is {:x?} instead of {:x?}", comparisons.get(at), self.comparisons.get(at)));
         }
         if self.strings != coverage.strings { return Some(format!("strings {:x?} instead of {:x?}", coverage.strings, self.strings)); }
         if self.held.len() != coverage.held.len() {
@@ -722,48 +763,118 @@ mod tests {
 
     // Per-site counters and the fast tables must give the fuzzer exactly what
     // the earlier way of recording gave it, in the same order, also where the
-    // limits on sites, comparisons, buffers and values that held cut it short
+    // limits on sites, comparisons, buffers and values that held cut it short.
+    // The interpreter and translated code take turns in the log, and the fuzzer
+    // may count the values that held before a run ends. A model that sees each
+    // event as it happens checks what the log made of them.
     #[test]
     fn recording_agrees_with_the_reference() {
         let mut rng = nightcrawler::Rng::new();
-        let mut coverage = Coverage::new(&Bank::new(1), 0);
-        coverage.reference = Some(Box::default());
-        // Events per run, distinct values, and distinct sites
-        let shapes = [(200, 8, 4), (3000, 64, 40), (20_000, 1 << 40, 2000), (300_000, 1 << 40, 30), (5000, 3, 2)];
-        let mut limits = [false; 3];
-        for round in 0..40 {
-            Coverage::clear(&mut [&mut coverage]);
-            coverage.mode = Mode::Trace;
-            let (events, values, sites) = shapes[round % shapes.len()];
-            for _ in 0..events {
-                let pc = 0x1000 + (rng.rng() as u64 % sites) * 4;
-                let value = |rng: &mut nightcrawler::Rng| match rng.rng() % 8 {
-                    0 => rng.rng() as u64 % 2,
-                    1 => !0,
-                    _ => rng.rng() as u64 % values,
-                };
-                let a = value(&mut rng);
-                let b = match rng.rng() % 4 { 0 => a, 1 => a ^ 1, _ => value(&mut rng) };
-                match rng.rng() % 50 {
-                    0 => {
-                        let length = rng.rng() % 300;
-                        let x: Vec<u8> = (0..length).map(|_| b'a' + (rng.rng() % 3) as u8).collect();
-                        let mut y = x.clone();
-                        if !y.is_empty() && rng.rng() % 2 == 0 { let at = rng.rng() % y.len(); y[at] ^= 1; }
-                        y.truncate(rng.rng() % (length + 1));
-                        coverage.compare_bytes(&x, &y);
+        for translated in [false, true] {
+            let mut coverage = Coverage::new(&Bank::new(1), 0);
+            coverage.reference = Some(Box::default());
+            let mut model = Reference::default();
+            // The slot of translated code
+            let mut slot = Box::new(0u64);
+            let range = if translated { coverage.trace_log(&mut *slot) } else { 0..0 };
+            // Events per run, distinct values, and distinct sites
+            let shapes = [(200, 8, 4), (3000, 64, 40), (20_000, 1 << 40, 2000), (300_000, 1 << 40, 30), (5000, 3, 2)];
+            let mut limits = [false; 3];
+            for round in 0..40 {
+                Coverage::clear(&mut [&mut coverage]);
+                model.clear();
+                coverage.mode = Mode::Trace;
+                let (events, values, sites) = shapes[round % shapes.len()];
+                // Comparisons that translated code may still log without a check
+                let mut stretch = 0;
+                for _ in 0..events {
+                    let pc = 0x1000 + (rng.rng() as u64 % sites) * 4;
+                    let value = |rng: &mut nightcrawler::Rng| match rng.rng() % 8 {
+                        0 => rng.rng() as u64 % 2,
+                        1 => !0,
+                        _ => rng.rng() as u64 % values,
+                    };
+                    let a = value(&mut rng);
+                    let b = match rng.rng() % 4 { 0 => a, 1 => a ^ 1, _ => value(&mut rng) };
+                    match rng.rng() % 100 {
+                        0 | 1 => {
+                            let length = rng.rng() % 300;
+                            let x: Vec<u8> = (0..length).map(|_| b'a' + (rng.rng() % 3) as u8).collect();
+                            let mut y = x.clone();
+                            if !y.is_empty() && rng.rng() % 2 == 0 { let at = rng.rng() % y.len(); y[at] ^= 1; }
+                            y.truncate(rng.rng() % (length + 1));
+                            coverage.compare_bytes(&x, &y);
+                            model.compare_bytes(&x, &y);
+                        }
+                        2 => { coverage.held(); }
+                        3..=80 if translated => {
+                            if stretch == 0 {
+                                coverage.make_room();
+                                stretch = 1 + rng.rng() % LOG_HEADROOM;
+                            }
+                            stretch -= 1;
+                            log_as_translated_code(&mut slot, &range, [pc, a, b]);
+                            model.record(pc, a, b);
+                        }
+                        _ => {
+                            coverage.compare(pc, a, b);
+                            model.record(pc, a, b);
+                        }
                     }
-                    _ => coverage.compare(pc, a, b),
                 }
+                assert!(coverage.reference.is_some());
+                assert_eq!(coverage.differs_from_reference(), None, "translated {translated}, round {round}");
+                assert_eq!(model.differs(&coverage), None, "translated {translated}, round {round}");
+                assert!(!coverage.comparisons().is_empty());
+                for (reached, full) in limits.iter_mut().zip([
+                    coverage.comparisons().len() == MAX_COMPARISONS, coverage.strings.len() == MAX_STRINGS, coverage.held().len() == MAX_HELD,
+                ]) { *reached |= full; }
             }
-            assert!(coverage.reference.is_some());
-            assert_eq!(coverage.differs_from_reference(), None, "round {round}");
-            assert!(!coverage.comparisons().is_empty());
-            for (reached, full) in limits.iter_mut().zip([
-                coverage.comparisons().len() == MAX_COMPARISONS, coverage.strings.len() == MAX_STRINGS, coverage.held.len() == MAX_HELD,
-            ]) { *reached |= full; }
+            assert_eq!(limits, [true; 3]);
         }
-        assert_eq!(limits, [true; 3]);
+    }
+
+    // Append an entry to the log as translated code does, where it must find room
+    fn log_as_translated_code(slot: &mut u64, log: &std::ops::Range<u64>, entry: [u64; 3]) {
+        assert!(log.contains(&*slot) && *slot + 24 <= log.end, "no room in the log");
+        // SAFETY: the entry lies in the log
+        unsafe { *(*slot as *mut [u64; 3]) = entry; }
+        *slot += 24;
+    }
+
+    // Before translated code runs, the log must keep room for a block that checks
+    // for it and for a stretch of blocks that do not, also when helpers record
+    // comparisons in between
+    #[test]
+    fn the_log_keeps_room_for_translated_code() {
+        let mut coverage = Coverage::new(&Bank::new(1), 0);
+        coverage.mode = Mode::Trace;
+        let mut slot = Box::new(0u64);
+        let log = coverage.trace_log(&mut *slot);
+        let mut model = Reference::default();
+        let mut pc = 0;
+        let entry = |pc: &mut u64| { *pc += 4; [*pc, *pc, *pc + 2] };
+        for (before, helper) in [(LOG_KEEP + 1000, 40_000), (10, LOG_LIMIT), (LOG_KEEP, 1), (0, LOG_SIZE)] {
+            coverage.make_room();
+            assert!(*slot <= log.start + (LOG_KEEP * 24) as u64);
+            for _ in 0..before {
+                let [site, a, b] = entry(&mut pc);
+                log_as_translated_code(&mut slot, &log, [site, a, b]);
+                model.record(site, a, b);
+            }
+            for _ in 0..helper {
+                let [site, a, b] = entry(&mut pc);
+                coverage.compare(site, a, b);
+                model.record(site, a, b);
+            }
+            for _ in before..LOG_HEADROOM {
+                let [site, a, b] = entry(&mut pc);
+                log_as_translated_code(&mut slot, &log, [site, a, b]);
+                model.record(site, a, b);
+            }
+        }
+        coverage.comparisons();
+        assert_eq!(model.differs(&coverage), None);
     }
 
     #[test]
