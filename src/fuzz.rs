@@ -568,13 +568,12 @@ impl<'a> Worker<'a> {
             self.emu.trace_interpreted = interpreted;
             let run = self.run_once(input, Mode::Trace);
             let engine = if interpreted { "interpreter" } else { "translated code" };
-            let differs = self.emu.coverage.differs_from_reference();
-            let coverage = &self.emu.coverage;
-            if let Some(what) = differs {
+            if let Some(what) = self.emu.coverage.differs_from_reference() {
                 eprintln!("verify-trace: {engine} recorded a different {what}, input {input:02x?}");
                 std::process::exit(1);
             }
-            let mut held: Vec<(u64, u64)> = coverage.held.iter().map(|(&value, &count)| (value, count)).collect();
+            let mut held: Vec<(u64, u64)> = self.emu.coverage.held().iter().map(|(&value, &count)| (value, count)).collect();
+            let coverage = &self.emu.coverage;
             held.sort_unstable();
             let mut edges: Vec<(usize, u8)> = coverage.edges().collect();
             edges.sort_unstable();
@@ -846,7 +845,7 @@ impl<'a> Worker<'a> {
             let limit = (INSTRUCTIONS / instrs).clamp(64, 1024) as usize;
             let comparisons = std::mem::take(self.emu.coverage.comparisons());
             let strings = std::mem::take(&mut self.emu.coverage.strings);
-            for (value, count) in std::mem::take(&mut self.emu.coverage.held) {
+            for (value, count) in self.emu.coverage.held().drain() {
                 let most = record.entry(value).or_default();
                 *most = (*most).max(count);
             }
@@ -899,7 +898,7 @@ impl<'a> Worker<'a> {
                 if self.probed > PROBE_ALLOWANCE + self.executed / PROBE_SHARE { return Ok(()); }
                 let solution = &solutions[i];
                 self.probed += self.execute(&solution.input, Mode::Trace)?.instrs;
-                if score(&self.emu.coverage.held, &solution.targets) > score(&record, &solution.targets) {
+                if score(self.emu.coverage.held(), &solution.targets) > score(&record, &solution.targets) {
                     next = Some(solution.input.clone());
                     break;
                 }
