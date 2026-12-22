@@ -42,12 +42,13 @@ const MAX_CHAIN: usize = 64;
 const MAX_PROBES: usize = 24;
 const PROBES_PER_PAIR: usize = 8;
 // Probes run in translated code of their own, which logs every comparison and
-// takes about four times as long per instruction as the main code. Their
+// takes three to four times as long per instruction as the main code. Their
 // instructions stay below this share of all the instructions of a worker,
-// beyond an allowance for the start. Each probe counts as a case, so a larger
-// share delays the programs that the solver cannot help (see docs/roadmap.md).
-const PROBE_SHARE: u64 = 2048;
-const PROBE_ALLOWANCE: u64 = 100_000;
+// beyond an allowance for the start. Each probe counts as a case, so this share
+// costs a program that the solver cannot help, such as SimpleCmpTest, up to 142
+// cases more than a 2,048th plus 100,000 did (see docs/roadmap.md).
+const PROBE_SHARE: u64 = 512;
+const PROBE_ALLOWANCE: u64 = 400_000;
 // Cases that ran out of instructions and that a session reports. A slow program
 // may run out in many places, so only the first few count.
 const MAX_TIMEOUTS: usize = 8;
