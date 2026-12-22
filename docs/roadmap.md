@@ -446,7 +446,7 @@ Earlier columns used Ubuntu's `riscv64-linux-gnu-gcc` and its libraries in `/usr
 
 ## Appendix: Original directive
 
-The user's plan, word for word. It holds the requirements, and the sections above form the working plan.
+The user's plan, word for word, except that `counters.diff` stood there with its full local path. The repository does not hold that file. The plan holds the requirements, and the sections above form the working plan.
 
 ```text
 Finish and commit the guest architecture you are working on (ARM32). Then follow this order.
@@ -457,7 +457,7 @@ Reason: at f038d0e, fuzzing bench/json.c (RISC-V, -O2, --engine jit --jobs 1 --s
    - Count cycles for: translated code, helpers, slow memory paths, interpreter fallback (by reason), system calls, heap calls, reset, lifting, optimizing, register allocation, emission, mutation and corpus work.
    - Print an "unaccounted" share. Make the counters optional and cheap.
    - Starting point, against f038d0e (apply with -p1; it counts TSC cycles even where a name ends in _ns):
-     /tmp/claude-1000/-home-ava-NightCrawler/361ec85e-5547-46ca-8250-e10ebb9983c8/scratchpad/counters.diff
+     counters.diff
 
 2. CHEAPER EXITS (before any vector work)
    - Undefined bits: 2% of the instructions cost 13% of the time. Keep such blocks in translated code where possible.
