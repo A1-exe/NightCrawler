@@ -1,6 +1,6 @@
 # Roadmap
 
-**Status:** Branch `main` holds all six steps, the [profile of the whole system](#profile-of-the-whole-system) and three later rounds: [most instructions in vector code](#most-instructions-in-vector-code), [groups in everyday use](#groups-in-everyday-use) and [fewer misses on test programs](#fewer-misses-on-test-programs). The second of them also added [snapshots at any place](harness.md). Branch `trace-jit` adds a fourth round, [tracing in translated code](#tracing-in-translated-code). Steps 3 and 4 miss their speed targets on real programs, and so does the fourth round, whose trace code runs ten times as fast as the interpreter only with warm caches. The measurements of step 6 speak against all three of its ideas. No step is open.
+**Status:** Branch `main` holds all six steps, the [profile of the whole system](#profile-of-the-whole-system) and three later rounds: [most instructions in vector code](#most-instructions-in-vector-code), [groups in everyday use](#groups-in-everyday-use) and [fewer misses on test programs](#fewer-misses-on-test-programs). The second of them also added [snapshots at any place](harness.md). Branch `trace-jit` adds a fourth round, [tracing in translated code](#tracing-in-translated-code). Steps 3 and 4 miss their speed targets on real programs, and so does the fourth round: its trace code runs ten times as fast as the interpreter only with warm caches or with a probe budget that delays `SimpleCmpTest`. The measurements of step 6 speak against all three of its ideas. No step is open.
 
 NightCrawler runs programs for RISC-V, ARM, x86 and MIPS, each with 32 and 64 bits, on an interpreter and a scalar JIT. The work ahead makes it faster. Six steps lead there, in this order, and each one ends with numbers that a command can check.
 
@@ -444,9 +444,9 @@ A session can trace either way, and both ways trace the same 1.0 million instruc
 | Sorting comparisons | included above | 5.9 | 5.7 |
 | All of tracing | 160.9 | 145.2 | 24.0 |
 
-Translated code thus runs 8.0 times as many instructions per second as the interpreter, and 9.3 times as many as the interpreter of `c98e258`. With recording and sorting, tracing as a whole runs 6.1 times as fast as the interpreter now, and 6.7 times as fast as at `c98e258`. The goal of this round was ten times for the code. It holds when the caches are warm, but not in a session at the probe budget that the round kept.
+Translated code thus runs 8.0 times as many instructions per second as the interpreter, and 9.3 times as many as the interpreter of `c98e258`. With recording and sorting, tracing as a whole runs 6.1 times as fast as the interpreter now, and 6.7 times as fast as at `c98e258`. The goal of this round was ten times for the code. It holds with warm caches, and in a session with four times the probe budget, which delays `SimpleCmpTest` on four guests (see [More probes](#more-probes)). At the budget that the round kept, it does not hold.
 
-The trace code runs rarely, so it finds cold caches. A build that traced each entry a second time right after the first measured both runs: translated code took 15.5 cycles per instruction the first time and 6.3 the second, while the interpreter took 133 and 118. Warm, translated code runs 18.7 times as fast as the interpreter. With the larger probe budget tried below, a session traced 2.2 million instructions, most of them probes of inputs it had just traced. Translated code then ran at 11.5 cycles per instruction against 132 for the interpreter.
+The trace code runs rarely, so it finds cold caches. A build that traced each entry a second time right after the first measured both runs: translated code took 15.5 cycles per instruction the first time and 6.3 the second, while the interpreter took 133 and 118. Warm, translated code runs 18.7 times as fast as the interpreter. With a probe budget of a 512th of the instructions plus 400,000, a session traced 2.06 million instructions, most of them probes of inputs it had just traced. Translated code then ran at 12.1 cycles per instruction against 125.6 for the interpreter, 10.4 times as fast. With recording and sorting, it took 16.4 cycles against 129.9, 7.9 times as fast.
 
 These attempts to warm the trace code or to cut its cost did not pay off:
 
@@ -490,6 +490,15 @@ The larger budget alone cost `SimpleCmpTest` 21 to 54 cases on every seed, becau
 | `redqueen` | 221 | 221 | 217 |
 
 On all twelve guests, the shorter steps lowered 52 of these 132 medians and kept 79, but one rose: `StrncmpTest` on mips64el, from 1,297 to 1,362 cases. Over seeds 1 to 20, its median rose from 1,299 to 1,380. I tried about twenty other settings, with 12 to 24 probes per step, 2 to 8 per pair, budgets from a 2,048th to a 512th of the instructions, and two other ways to order or count the probes. Each one raised a median somewhere. Every setting with fewer than 24 probes per step raised `StrncmpTest` on mips64el. With 24 per step and fewer than 8 per pair, or with a larger budget, `SimpleCmpTest` rose on riscv64, by 4 to 99 cases. The worker therefore keeps the settings of `c98e258`: 24 probes per step, 8 per pair, a 2,048th of its instructions plus 100,000. With them, all 132 medians match `c98e258`.
+
+A last trial kept 24 probes per step and 8 per pair and raised only the budget, to a 512th of the instructions plus 400,000, which brings translated code to 10.4 times the interpreter's speed in a session. Paired runs against `c98e258`, as in [Before and after](#before-and-after), gave these means:
+
+| Engine | Cases per second before | After | Edges before | After |
+| --- | --- | --- | --- | --- |
+| `jit` | 86,307 | 86,352 | 1,586 | 1,595 |
+| `auto` | 84,393 | 85,634 | 1,586 | 1,595 |
+
+Seeds 1, 3 and 7 lost 35 to 46 edges each, and the others gained or kept theirs. The medians decided the trial: `SimpleCmpTest` rose on four guests, by 25 cases on riscv64, 10 on aarch64, 10 on x86_64 and 142 on mips64. It fell by 792 on mips64el, and the other 127 medians stayed the same, `StrncmpTest` on mips64el included. The budget therefore stays at a 2,048th plus 100,000.
 
 ### Deferring the solver
 
