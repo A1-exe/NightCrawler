@@ -56,6 +56,17 @@ pub const FP_LOG: usize = MXCSR + 24;
 // one that it left behind
 pub const FP_ENV: usize = MXCSR + 25;
 
+// Where translated code that traces writes the next comparison, and how far a
+// block that checks for room may let the log grow (see `TraceLog`)
+pub const TRACE_AT: usize = MXCSR + 26;
+pub const TRACE_LIMIT: usize = MXCSR + 27;
+// Where translated code that traces leaves the values of a block for the
+// interpreter, which finishes the block from operation RESUME_OP on. A block
+// address in RESUME_BLOCK asks for that; zero means none.
+pub const RESUME_AT: usize = MXCSR + 28;
+pub const RESUME_BLOCK: usize = MXCSR + 29;
+pub const RESUME_OP: usize = MXCSR + 30;
+
 // Distance of the edge counters from the slots, without lanes
 pub const COUNTS_OFFSET: i32 = ((SLOTS + HOST_SLOTS) * 8) as i32;
 // Distance of the interleaved edge counter rows from lane 0's slots (L = 4)
@@ -139,6 +150,8 @@ pub struct Options {
     pub shift: u8,
     // Address of the engine's back-edge counter array, or 0 to disable graphs
     pub hot: u64,
+    // Address of the `TraceLog` that receives comparisons, or 0 without a trace
+    pub trace: u64,
     #[cfg(test)]
     pub stress: bool,
     pub thunks: Thunks,
@@ -189,6 +202,7 @@ impl Options {
                 _ => 1,
             },
             hot: 0,
+            trace: 0,
             #[cfg(test)]
             stress: false,
             thunks: Thunks::default(),

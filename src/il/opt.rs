@@ -5,6 +5,7 @@
 // a fault could ever see, comparisons that merge with their branch, and the
 // distance to the next use of every value, which guides register allocation.
 
+use crate::il::taint::compares;
 use crate::il::{Code, Op, Val, NO_OPERAND};
 use crate::state::{FP, SLOTS};
 
@@ -35,6 +36,8 @@ pub enum Plan {
     Fused,
     // The result equals that of the operand, a load that extends on its own
     Alias,
+    // Nothing needs the result, but a trace logs the operands of the comparison
+    Logged,
 }
 
 #[derive(Default)]
@@ -113,13 +116,19 @@ pub fn address_key(ops: &[Op], widths: &[u8], mut val: Val, word: u8) -> (Val, u
 impl Analysis {
     pub fn new(ops: &[Op]) -> Self {
         let mut info = Self::default();
-        info.analyze(ops, 64, true);
+        info.analyze(ops, 64, true, false);
         info
     }
 
     // `word` is the width of the guest's registers. With `share`, a check may
     // serve later accesses; vector code checks each one, so it passes false.
-    pub fn analyze(&mut self, ops: &[Op], word: u8, share: bool) {
+    // With `trace`, every comparison that `compares` accepts keeps its operands
+    // for the log, even when nothing uses its result. A trace may also hand the
+    // rest of the block to the interpreter at the start of any instruction (see
+    // `Gen::resume` in jit/scalar.rs). So that the interpreter finds every value
+    // that it reads there, nothing merges across instructions, and each place
+    // where the interpreter may stop counts as an exit.
+    pub fn analyze(&mut self, ops: &[Op], word: u8, share: bool, trace: bool) {
         let count = ops.len();
         self.plan.clear();
         self.plan.resize(count, Plan::Emit);
@@ -206,7 +215,8 @@ impl Analysis {
         for (i, op) in ops.iter().enumerate() {
             self.exits.push(last);
             let may_exit = match op.code {
-                Code::Load | Code::Store => self.checked[i],
+                Code::Load | Code::Store => self.checked[i] || trace,
+                Code::Insn | Code::Require | Code::JumpTo | Code::Exit => trace,
                 code => code.may_exit(),
             };
             if may_exit { last = i as u32; }
@@ -237,6 +247,7 @@ impl Analysis {
                         self.expiries.push((exit, slot as u8));
                     }
                 }
+                code if trace && compares(code) && self.users[i] == 0 && !op.is_needed() => self.plan[i] = Plan::Logged,
                 _ if !op.is_needed() && self.users[i] == 0 => {
                     self.plan[i] = Plan::Skip;
                     continue;
@@ -256,6 +267,7 @@ impl Analysis {
         for i in 0..count {
             if self.users[i] != 1 || self.plan[i] != Plan::Emit { continue; }
             let (op, at) = (&ops[i], self.user[i]);
+            if trace && ops[i + 1..at as usize].iter().any(|op| op.code == Code::Insn) { continue; }
             let by = &ops[at as usize];
             let val = i as Val;
             match op.code {
@@ -296,7 +308,7 @@ impl Analysis {
             };
             while self.held.last().is_some_and(|&(at, _)| at == i as u32) { add(self.held.pop().unwrap().1); }
             let op = &ops[i];
-            if matches!(self.plan[i], Plan::Emit | Plan::Alias) {
+            if matches!(self.plan[i], Plan::Emit | Plan::Alias | Plan::Logged) {
                 let vector = op.code.is_vector() || op.code == Code::Set && op.imm as usize >= FP;
                 for val in op.operands().into_iter().filter(|&v| v != NO_OPERAND) {
                     if self.plan[val as usize] == Plan::Fused {

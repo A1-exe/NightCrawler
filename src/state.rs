@@ -112,6 +112,12 @@ impl Registers {
         &self.bank
     }
 
+    // Where a slot lives, for code that keeps a pointer to it
+    pub fn slot_address(&self, slot: usize) -> *mut u64 {
+        assert!(slot < SLOTS + HOST_SLOTS);
+        unsafe { self.base.add(slot * self.lanes) }
+    }
+
     #[inline(always)]
     pub fn get(&self, slot: usize) -> u64 {
         assert!(slot < SLOTS + HOST_SLOTS);

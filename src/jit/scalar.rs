@@ -14,7 +14,9 @@
 
 use std::sync::Arc;
 
-use crate::coverage::{branch_index, EDGE_FACTOR, EDGE_SHIFT, HASHED, SATURATED};
+use crate::coverage::{branch_index, EDGE_FACTOR, EDGE_SHIFT, HASHED, LOG_SIZE, SATURATED};
+use crate::jit::{LOG_HEADROOM, LOG_RATIO};
+use crate::il::taint::compares;
 use crate::il::fp::{nan_rule, INT_HOST, INT_ROUND, NAN_ARM, NAN_HOST};
 use crate::il::opt::{Analysis, Plan, NEVER};
 use crate::il::{forgotten, Block, Code, Op, Stop, Val, KEEP_MODE, NO_OPERAND};
@@ -55,7 +57,20 @@ struct Exit {
     // Range in `Gen::states` of the register writes that the block still owes
     start: u32,
     end: u32,
+    // Comparisons that the instruction logged before it left for the
+    // interpreter, which repeats them
+    unlog: u32,
+    // In a trace, the operation at which the interpreter takes over the block,
+    // or NO_RESUME, and the range in `Gen::live` of the values that it reads
+    resume: u32,
+    live_start: u32,
+    live_end: u32,
 }
+
+const NO_RESUME: u32 = u32::MAX;
+
+// Most operations of a block that a trace can hand to the interpreter
+pub const RESUME_SIZE: usize = 4096;
 
 #[derive(Clone, Copy)]
 enum Address { In(u8), Sum(u8, Rm), Const(u64) }
@@ -104,6 +119,9 @@ pub struct Workspace {
     waiting: Vec<(u8, Val)>,
     states: Vec<(u8, Src)>,
     cold: Vec<Cold>,
+    last_use: Vec<u32>,
+    needed: Vec<Val>,
+    live: Vec<(Val, Src)>,
 }
 
 impl Workspace {
@@ -118,6 +136,9 @@ impl Workspace {
             waiting: Vec::new(),
             states: Vec::new(),
             cold: Vec::new(),
+            last_use: Vec::new(),
+            needed: Vec::new(),
+            live: Vec::new(),
         }
     }
 
@@ -170,6 +191,17 @@ pub struct Gen<'a> {
     // Counts of emitted and omitted memory checks in this block
     emitted_checks: u64,
     omitted_checks: u64,
+    // Comparisons that the current instruction logged so far
+    logged: u32,
+    // For a trace: the operation that starts the current instruction, the
+    // last operation that reads each value, the values that the interpreter
+    // reads from the start of instruction `needed_at` on, and where the
+    // values of each exit are
+    insn_at: usize,
+    last_use: &'a [u32],
+    needed: &'a mut Vec<Val>,
+    needed_at: usize,
+    live: &'a mut Vec<(Val, Src)>,
 }
 
 // Offsets of a compiled unit inside `Workspace::code`
@@ -194,7 +226,7 @@ fn emit_block(
     let count = block.ops.len();
     {
         let _scope = profile::scope(Activity::Optimize);
-        work.info.analyze(&block.ops, opts.word, true);
+        work.info.analyze(&block.ops, opts.word, true, opts.trace != 0);
     }
     let _scope = profile::scope(Activity::Generate);
     work.places.clear();
@@ -204,6 +236,15 @@ fn emit_block(
     work.waiting.clear();
     work.states.clear();
     work.cold.clear();
+    work.live.clear();
+    work.last_use.clear();
+    if opts.trace != 0 {
+        if count > RESUME_SIZE { return None; }
+        work.last_use.resize(count, 0);
+        for i in 0..count {
+            for &(val, _) in work.info.uses(i) { work.last_use[val as usize] = i as u32; }
+        }
+    }
     let link_start = work.links.len();
     let origin = work.a.origin;
     let mut gen = Gen {
@@ -233,6 +274,12 @@ fn emit_block(
         graph,
         emitted_checks: 0,
         omitted_checks: 0,
+        logged: 0,
+        insn_at: 0,
+        last_use: &work.last_use,
+        needed: &mut work.needed,
+        needed_at: usize::MAX,
+        live: &mut work.live,
     };
     let bail = gen.a.label();
     gen.a.alu_imm(Alu::Sub, 64, Rm::R(R15), block.insns as i32);
@@ -247,6 +294,19 @@ fn emit_block(
         (at, back)
     });
     let body = gen.a.here() - origin;
+    // A trace needs room in the log for every comparison of the block. A block
+    // with few of them finds it in the headroom that the others leave (see
+    // TRACE_STRETCH). Without room, Rust empties the log and enters again.
+    let traced = if opts.trace == 0 { 0 } else { block.ops.iter().filter(|op| compares(op.code)).count() };
+    if traced > LOG_SIZE - LOG_HEADROOM { return None; }
+    let full = (traced > LOG_RATIO * block.insns as usize).then(|| {
+        let full = gen.a.label();
+        gen.a.load(64, RDX, gen.slot(TRACE_AT));
+        gen.a.alu_imm(Alu::Add, 64, Rm::R(RDX), traced as i32 * 24);
+        gen.a.alu(Alu::Cmp, 64, RDX, gen.slot(TRACE_LIMIT));
+        gen.a.jump_if(Cond::Above, full);
+        full
+    });
     // While registers hold undefined bits, check inline whether the block may run
     let taint = opts.watch_taint.then(|| {
         let (at, back) = (gen.a.label(), gen.a.label());
@@ -305,6 +365,14 @@ fn emit_block(
         gen.a.bind(slow);
         gen.a.store_imm(64, gen.slot(RUN_TABLE), 0);
         gen.a.alu_imm(Alu::Add, 64, Rm::R(R15), insns);
+        gen.set_slot(PC, block.pc);
+        gen.leave(Reason::Continue);
+    }
+
+    if let Some(full) = full {
+        gen.mark_rare("full log");
+        gen.a.bind(full);
+        gen.a.alu_imm(Alu::Add, 64, Rm::R(R15), block.insns as i32);
         gen.set_slot(PC, block.pc);
         gen.leave(Reason::Continue);
     }
@@ -757,13 +825,75 @@ impl Gen<'_> {
             let src = self.source(val);
             self.states.push((slot, src));
         }
-        Exit { pc, refund: self.block.insns - finished, start, end: self.states.len() as u32 }
+        Exit { pc, refund: self.block.insns - finished, start, end: self.states.len() as u32, unlog: 0, resume: NO_RESUME, live_start: 0, live_end: 0 }
     }
 
     // The exit that repeats the current instruction
-    fn retry(&mut self) -> Exit { self.exit_at(self.pc, self.done - 1) }
+    fn retry(&mut self) -> Exit { Exit { unlog: self.logged, ..self.exit_at(self.pc, self.done - 1) } }
+
+    // The same for a memory access that the interpreter repeats. In a trace,
+    // it does so as part of this block.
+    fn retry_access(&mut self) -> Exit {
+        let mut exit = self.retry();
+        if self.opts.trace != 0 { self.resume(&mut exit, self.insn_at); }
+        exit
+    }
+
+    // Let the interpreter take over the block at operation `at`, which starts an
+    // instruction. A trace must record what the interpreter would record for
+    // the whole block, and the block that starts at that instruction may differ:
+    // the builder folds constants that the instructions before set. So the
+    // interpreter goes on with this block, and needs the values that operations
+    // before `at` computed for later ones.
+    fn resume(&mut self, exit: &mut Exit, at: usize) {
+        debug_assert_eq!(self.block.ops[at].code, Code::Insn);
+        if self.needed_at != at {
+            self.needed.clear();
+            self.needed.extend((0..at as Val).filter(|&val| self.last_use[val as usize] >= at as u32));
+            self.needed_at = at;
+        }
+        let start = self.live.len() as u32;
+        for n in 0..self.needed.len() {
+            let val = self.needed[n];
+            let place = self.places[val as usize];
+            let placed = place.g != NONE || place.x != NONE || place.spill != NONE || place.slot != NONE;
+            if !placed && self.known(val).is_none() {
+                // The interpreter runs the whole block instead
+                self.failed = true;
+                return;
+            }
+            let src = self.source(val);
+            self.live.push((val, src));
+        }
+        *exit = Exit { resume: at as u32, live_start: start, live_end: self.live.len() as u32, ..*exit };
+    }
+
+    // Leave the values that the interpreter needs to go on with the block
+    fn hand_over(&mut self, exit: &Exit) {
+        if exit.resume == NO_RESUME { return; }
+        self.a.load(64, RDX, self.slot(RESUME_AT));
+        for at in exit.live_start..exit.live_end {
+            let (val, src) = self.live[at as usize];
+            self.put(mem(RDX, val as i32 * 8), src);
+        }
+        self.a.store_imm(64, self.slot(RESUME_OP), exit.resume as i32);
+        self.a.constant(RAX, Arc::as_ptr(self.block) as u64);
+        self.a.store(64, self.slot(RESUME_BLOCK), RAX);
+    }
 
     // ---- Operations ----
+
+    // Append the site and the operands of a comparison to the log of the trace,
+    // as the interpreter would record them
+    fn log(&mut self, op: &Op) {
+        let (a, b) = (self.source(op.a), self.source(op.b));
+        self.a.load(64, RDX, self.slot(TRACE_AT));
+        self.put(mem(RDX, 0), Src::Const(self.pc));
+        self.put(mem(RDX, 8), a);
+        self.put(mem(RDX, 16), b);
+        self.a.alu_imm(Alu::Add, 64, self.slot(TRACE_AT), 24);
+        self.logged += 1;
+    }
 
     fn operation(&mut self, i: usize) {
         let op = self.block.ops[i];
@@ -771,6 +901,11 @@ impl Gen<'_> {
         self.lock_g = 0;
         self.lock_x = 0;
         self.next[i] = self.info.first_use[i];
+        if op.code == Code::Insn { self.insn_at = i; }
+        if self.opts.trace != 0 && compares(op.code) {
+            debug_assert!(self.info.plan[i] != Plan::Skip, "a trace skips a comparison");
+            self.log(&op);
+        }
         match self.info.plan[i] {
             Plan::Skip | Plan::Fused => return,
             Plan::Alias => {
@@ -784,9 +919,9 @@ impl Gen<'_> {
                 self.next[op.a as usize] = NEVER;
                 return;
             }
-            Plan::Emit => {}
+            Plan::Emit => self.emit(&op),
+            Plan::Logged => {}
         }
-        self.emit(&op);
         for at in 0..self.info.uses(i).len() {
             let (val, next) = self.info.uses(i)[at];
             self.next[val as usize] = next;
@@ -814,6 +949,7 @@ impl Gen<'_> {
             Insn => {
                 self.pc = op.imm;
                 self.done += 1;
+                self.logged = 0;
                 if profile::sampling() { self.marks.push((self.a.code.len() as u32, op.imm)); }
             }
             Set => {
@@ -1432,7 +1568,7 @@ impl Gen<'_> {
         let proves = self.info.proves[self.i] != 0;
         let slow = self.a.label();
         let back = (!proves).then(|| self.a.label());
-        let exit = self.retry();
+        let exit = self.retry_access();
         let addr = self.finish_address(address);
         let fits32 = self.info.widths[op.a as usize] <= 32;
         let (data, perms) = self.locate(addr, w, fits32, slow);
@@ -1505,7 +1641,7 @@ impl Gen<'_> {
         // `Execute`, marks dirty blocks (clearing `Clean`) and initializes
         // `ReadAfterWrite`/`Shadowed` bytes, so returning to the block is sound.
         let bail = proves.then(|| self.a.label());
-        let exit = self.retry();
+        let exit = self.retry_access();
         let addr = self.finish_address(address);
         let fits32 = self.info.widths[op.a as usize] <= 32;
         let (data, perms) = self.locate(addr, w, fits32, bail.unwrap_or(slow));
@@ -1832,7 +1968,9 @@ impl Gen<'_> {
         let refund = self.block.insns - self.done;
         // A register decides where the block goes on, so it cannot stop here
         let back = (following.code == Code::JumpTo).then(|| self.a.bound_label());
-        self.cold.push(Cold::Helper { at, back, done: Exit { pc: next, refund, start: 0, end: 0 }, failed, mode });
+        let mut done = Exit { pc: next, refund, start: 0, end: 0, unlog: 0, resume: NO_RESUME, live_start: 0, live_end: 0 };
+        if self.opts.trace != 0 && following.code == Code::Insn { self.resume(&mut done, self.i + 1); }
+        self.cold.push(Cold::Helper { at, back, done, failed, mode });
         if helper.writes >> MODE & 1 != 0 { self.mode = None; }
     }
 
@@ -1903,6 +2041,8 @@ impl Gen<'_> {
 
     // Let the interpreter repeat an instruction
     fn give_up(&mut self, exit: Exit) {
+        self.hand_over(&exit);
+        if exit.unlog != 0 { self.a.alu_imm(Alu::Sub, 64, self.slot(TRACE_AT), exit.unlog as i32 * 24); }
         self.settle(exit);
         self.set_slot(PC, exit.pc);
         self.leave(Reason::Interpret);
@@ -2044,6 +2184,7 @@ impl Gen<'_> {
                     self.a.alu_imm(Alu::Add, 64, Rm::R(R15), failed as i32);
                     self.leave(Reason::Error);
                     self.a.bind(finished);
+                    self.hand_over(&done);
                     self.settle(done);
                     self.set_slot(PC, done.pc);
                     if let Some(mode) = mode { if self.mode_changed(mode) { self.set_slot(MODE, mode); } }

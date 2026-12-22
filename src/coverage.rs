@@ -37,6 +37,15 @@ const MAX_STRINGS: usize = 256;
 pub const MAX_STRING: usize = 256;
 // Values of comparisons that held, which one run may note
 const MAX_HELD: usize = 1 << 16;
+// Comparisons that translated code may log before Rust records them
+pub const LOG_SIZE: usize = 1 << 16;
+
+// Comparisons that translated code logged while tracing, in the order of their
+// operations: each entry holds the site and the two operands. Translated code
+// writes them where a slot of the registers points, and moves that on. Rust
+// empties the log whenever translated code returns, and before anything else
+// records a comparison.
+pub type TraceLog = [[u64; 3]; LOG_SIZE];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -71,6 +80,10 @@ pub struct Coverage {
     // The earlier way of recording, which `--engine verify-trace` runs beside
     // this one
     pub reference: Option<Box<Reference>>,
+    // Comparisons from translated code that wait for `record`, and the slot that
+    // points behind the last one
+    log: Option<Box<TraceLog>>,
+    log_at: *mut u64,
 }
 
 // SAFETY: `counts` leads into `bank`. A lane touches only its own counters.
@@ -154,6 +167,8 @@ impl Coverage {
             strings: Vec::new(),
             held: FastMap::default(),
             reference: None,
+            log: None,
+            log_at: std::ptr::null_mut(),
         }
     }
 
@@ -185,6 +200,7 @@ impl Coverage {
             lane.strings.clear();
             lane.held.clear();
             if let Some(reference) = &mut lane.reference { reference.clear(); }
+            if let Some(log) = &lane.log { unsafe { *lane.log_at = log.as_ptr() as u64; } }
         }
     }
 
@@ -241,7 +257,38 @@ impl Coverage {
     // Record the operands of the comparison at `pc`
     #[inline(always)]
     pub fn compare(&mut self, pc: u64, a: u64, b: u64) {
-        if self.mode == Mode::Trace { self.record(pc, a, b); }
+        if self.mode == Mode::Trace {
+            self.drain();
+            self.record(pc, a, b);
+        }
+    }
+
+    // Give translated code that traces a log, with `at` as the slot that points
+    // into it. Returns the range of the log, which stays where it is.
+    pub fn trace_log(&mut self, at: *mut u64) -> std::ops::Range<u64> {
+        // SAFETY: zeros are valid entries
+        let log = self.log.get_or_insert_with(|| unsafe { Box::new_zeroed().assume_init() });
+        let start = log.as_ptr() as u64;
+        self.log_at = at;
+        // SAFETY: the slot belongs to the bank of this lane, which outlives it
+        unsafe { *at = start; }
+        start..start + size_of::<TraceLog>() as u64
+    }
+
+    // Record what translated code logged, before anything else that records
+    #[inline]
+    pub fn drain(&mut self) {
+        let Some(log) = &self.log else { return };
+        let start = log.as_ptr() as u64;
+        // SAFETY: `trace_log` set the slot together with the log
+        let at = unsafe { *self.log_at };
+        if at == start { return; }
+        let _scope = crate::profile::scope(crate::profile::Activity::Record);
+        let log = self.log.take().unwrap();
+        let count = (at - start) as usize / 24;
+        for &[site, a, b] in &log[..count] { self.record(site, a, b); }
+        unsafe { *self.log_at = start; }
+        self.log = Some(log);
     }
 
     #[cold]
@@ -264,6 +311,7 @@ impl Coverage {
     // first byte that differs or as far as `MAX_STRING` bytes
     pub fn compare_bytes(&mut self, a: &[u8], b: &[u8]) {
         if self.mode != Mode::Trace { return; }
+        self.drain();
         if let Some(reference) = &mut self.reference { reference.compare_bytes(a, b); }
         let common = a.iter().zip(b).take_while(|(x, y)| x == y).count() as u64;
         for side in [a, b] {
