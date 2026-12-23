@@ -691,6 +691,7 @@ Firmware gained from two more changes:
 ### Left for later
 
 - **The x87 unit.** Its instructions run in helpers. Floating point on i386 therefore reaches 51 cases per second on `bench/groups/floats.c`, against 6,600 on 32-bit ARM. libtiff on i386 spends 23% of its time there.
+- **Register checks that retire.** The checks of `--register-coverage` take up to 21% of the speed, because they look for new values and never finish. A check without news for a long time could leave the code, at the risk of missing a later value. Nobody has measured the gain or the loss. The change would not return all of the edges that the option costs, because its queue also takes cases from the rest of the session.
 - **Work of one lane in a group.** If a single lane frees a large block, that costs four to six times as much as in a single run.
 - **The solver's share.** In sessions of a minute, libtiff for x86-64 found 24% more edges without the solver, and libxml2 15% more. Each of five seeds agreed. A better rule for its share could keep both strengths.
 - **An AVX-512 back end.** It needs a machine that runs one.

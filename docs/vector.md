@@ -173,7 +173,7 @@ All lanes of a group start from the same state and differ in their input alone. 
 | More than 40 separators | 0.21 s | 0.07 s | 0.19 s | 0.52 s |
 | State machine with 25 states | never | never | never | 0.98 s |
 
-The same three locks fall on RISC-V, and only with register coverage. A simpler form, which counts each register once per place, opened none of them. gamozolabs tried that form in 2022 and saw "almost no effects" either.
+The same three locks fall on RISC-V, and only with register coverage. A simpler form, which counts each register once per place, opened none of them. gamozolabs tried that form in 2022 and saw "almost no effects" either. It has one advantage: a check can remove itself after its report, as his did. Ours look for new values, so they have to stay in the code.
 
 The signal has a price. The checks take up to 21% of the speed, and the queue takes cases from the rest of the session. On libtiff and libxml2, sessions of a minute ended with 5% to 11% fewer edges in the median, and all 20 pairs of sessions with equal seeds lost some. The JSON parser showed no difference. The option therefore stays off by default, and [chains](#vector-code) pause while it is on, because they keep registers out of the places where the checks look.
 
