@@ -1,6 +1,6 @@
 # Roadmap
 
-**Status:** Branch `main` holds all six steps, the [profile of the whole system](#profile-of-the-whole-system) and three later rounds: [most instructions in vector code](#most-instructions-in-vector-code), [groups in everyday use](#groups-in-everyday-use) and [fewer misses on test programs](#fewer-misses-on-test-programs). The second of them also added [snapshots at any place](harness.md). Branch `trace-jit` adds a fourth round, [tracing in translated code](#tracing-in-translated-code), and branch `long-cases` a fifth, [long cases](#long-cases), together with [snapshots from debuggers](snapshots.md), and a sixth, [gaps to AVX-512](#gaps-to-avx-512). Steps 3 and 4 miss their speed targets on real programs. The fourth round reached its own, ten times the interpreter's speed, in one set of measurements, but three later sets gave about eight times. Its probe budget also costs `SimpleCmpTest` 10 to 142 cases on four guests. The measurements of step 6 spoke against all three of its ideas, but the sixth round found a form of register coverage that pays on state machines. No step is open.
+**Status:** Branch `main` holds all six steps, the [profile of the whole system](#profile-of-the-whole-system) and six later rounds. The first three brought [most instructions in vector code](#most-instructions-in-vector-code), [groups in everyday use](#groups-in-everyday-use) and [fewer misses on test programs](#fewer-misses-on-test-programs). The second of them also added [snapshots at any place](harness.md). A fourth round covers [tracing in translated code](#tracing-in-translated-code). The fifth deals with [long cases](#long-cases) and adds [snapshots from debuggers](snapshots.md), and the sixth closes [gaps to AVX-512](#gaps-to-avx-512). Steps 3 and 4 miss their speed targets on real programs. The fourth round reached its own, ten times the interpreter's speed, in one set of measurements, but three later sets gave about eight times. Its probe budget also costs `SimpleCmpTest` 10 to 142 cases on four guests. The measurements of step 6 spoke against all three of its ideas, but the sixth round found a form of register coverage that pays on state machines. No step is open.
 
 NightCrawler runs programs for RISC-V, ARM, x86 and MIPS, each with 32 and 64 bits, on an interpreter and a scalar JIT. The work ahead makes it faster. Six steps lead there, in this order, and each one ends with numbers that a command can check.
 
@@ -406,7 +406,7 @@ Four such pairs ran at a time on separate cores. After the value profile joined 
 
 ## Tracing in translated code
 
-Until this round, `examine` in `src/fuzz.rs` traced each new corpus entry and each probe of the solver in the IL interpreter, at about 160 cycles per guest instruction against 4 for translated code. `Coverage::record` also looked up two tables with Rust's default hasher for every comparing operation. The round moves tracing into translated code of its own, makes recording cheaper, and spends part of the time saved on four times the probe budget. It started from commit `c98e258` on branch `vectorized`.
+Until this round, `examine` in `src/fuzz.rs` traced each new corpus entry and each probe of the solver in the IL interpreter, at about 160 cycles per guest instruction against 4 for translated code. `Coverage::record` also looked up two tables with Rust's default hasher for every comparing operation. The round moves tracing into translated code of its own, makes recording cheaper, and spends part of the time saved on four times the probe budget. It started from commit `c98e258`.
 
 ### Baseline
 
@@ -556,7 +556,7 @@ On the demo programs, the sessions trace few instructions, so translating trace 
 
 ## Long cases
 
-The JSON parser ran far ahead of the QEMU mode of AFL++, while on libtiff and libxml2 it led by a factor of 1.6 at best. This round looked for the cause. It started from commit `49b153b` on branch `trace-jit`.
+The JSON parser ran far ahead of the QEMU mode of AFL++, while on libtiff and libxml2 it led by a factor of 1.6 at best. This round looked for the cause. It started from commit `49b153b`.
 
 **Outcome.** Most of the difference comes from the work itself. A case of the JSON parser takes 1,500 to 4,000 instructions, one of libxml2 26,000, and one of libtiff 66,000 or more. Everything that NightCrawler saves around a case, such as a new process or a system call, weighs less the longer the case runs. Waste caused the rest. Without it, the same sessions run 14% to 83% faster.
 
@@ -661,7 +661,7 @@ Firmware gained from two more changes:
 
 ## Gaps to AVX-512
 
-[avx512.md](avx512.md) explains why gamozolabs' emulator for AVX-512 beats the vector engine of this project. This round closed the gaps that do not depend on the instruction set. It started from the state of the round before, on branch `long-cases`.
+[avx512.md](avx512.md) explains why gamozolabs' emulator for AVX-512 beats the vector engine of this project. This round closed the gaps that do not depend on the instruction set. It started from the state of the round before.
 
 **Outcome.** Groups run 51% faster on parsers, on average over twelve pairs of program and architecture, and 2.8 times as fast on 15 pairs with uniform loops. Single runs gained 17% on the parsers. The ratio between groups and single runs rose from 0.66 to 0.85 on parsers and from 0.94 to 2.30 on loops. [vector.md](vector.md#results) holds the tables. The target of 1.5 stays out of reach on parsers.
 
