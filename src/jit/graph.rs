@@ -12,7 +12,6 @@ use crate::emu::Emulator;
 use crate::hash::FastMap;
 use crate::il::{Block, Code, Op, KEEP_MODE};
 use crate::jit::asm::{R10, R11, R8, R9};
-use crate::jit::runtime::written_table;
 use crate::jit::scalar::{self, Pin};
 use crate::jit::Engine;
 use crate::profile::{self, Activity, Amount};
@@ -225,18 +224,7 @@ impl Engine {
             pinned.push((slot, Pin::X(reg)));
         }
 
-        let mut member_tables = Vec::new();
-        let mut inputs = Vec::with_capacity(members.len());
-        for block in &members {
-            let table = self.opts.watch_taint.then(|| written_table(block));
-            let addr = table.as_ref().map_or(0, |t| t.as_ptr().wrapping_add(1) as u64);
-            if let Some(table) = table {
-                member_tables.push(table);
-            }
-            inputs.push((block.clone(), addr));
-        }
-
-        let Some(unit) = scalar::compile_graph(&mut self.work, &inputs, &pinned, &self.opts, self.core.next().0, self.core.links.len()) else {
+        let Some(unit) = scalar::compile_graph(&mut self.work, &members, &pinned, &self.opts, self.core.next().0, self.core.links.len()) else {
             return;
         };
         if self.core.near.used + self.work.a.code.len() > self.core.near.end {
@@ -245,7 +233,6 @@ impl Engine {
 
         let at = self.core.install(&self.work.a, &self.work.links, unit.cold, &mut self.work.marks, "graph code");
         let graph_addr = self.core.exec(at);
-        self.tables.extend(member_tables);
         self.graph_blocks.extend(members);
         profile::amount(Amount::Graphs, 1);
 

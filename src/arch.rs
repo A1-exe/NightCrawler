@@ -121,6 +121,27 @@ impl Arch {
         }
     }
 
+    // The name of the general register in a slot
+    pub fn register_name(self, slot: usize) -> Option<String> {
+        let names: Vec<&str> = match self {
+            Arch::Riscv64 | Arch::Riscv32 => RISCV_NAMES.to_vec(),
+            Arch::I386 | Arch::X86_64 if slot < 8 => {
+                return Some(format!("{}{}", if self == Arch::I386 { 'e' } else { 'r' }, X86_NAMES[slot]));
+            }
+            Arch::X86_64 if slot < 16 => return Some(format!("r{slot}")),
+            Arch::Aarch64 if slot < 31 => return Some(format!("x{slot}")),
+            Arch::Aarch64 if slot == 31 => return Some("sp".to_string()),
+            Arch::Arm if slot < 13 => return Some(format!("r{slot}")),
+            Arch::Arm if slot < 15 => return Some(["sp", "lr"][slot - 13].to_string()),
+            Arch::Mips { abi: MipsAbi::O32, .. } => MIPS_NAMES.to_vec(),
+            Arch::Mips { .. } if (8..12).contains(&slot) => return Some(format!("a{}", slot - 4)),
+            Arch::Mips { .. } if (12..16).contains(&slot) => return Some(format!("t{}", slot - 12)),
+            Arch::Mips { .. } => MIPS_NAMES.to_vec(),
+            _ => return None,
+        };
+        names.get(slot).map(|name| name.to_string())
+    }
+
     // Where the first instruction of a function finds argument `n`, counted from
     // zero
     pub fn argument(self, n: usize) -> Argument {
@@ -145,6 +166,38 @@ impl Arch {
         // MIPS n32 stores arguments in the size of a register
         let size = self.word().max(self.register_bits() as usize / 8);
         Argument::Stack(((n - registers.len() + skipped) * size) as u64)
+    }
+
+    // The same for the calling convention of Windows. Its version for 32-bit x86
+    // and those of the ARM architectures place arguments as everybody else does.
+    pub fn argument_of(self, n: usize, windows: bool) -> Argument {
+        if !windows || self != Arch::X86_64 { return self.argument(n); }
+        match [1, 2, 8, 9].get(n) {
+            Some(&slot) => Argument::Register(slot),
+            // The return address comes first, then room for the arguments that came
+            // in registers
+            None => Argument::Stack(8 * (n as u64 + 1)),
+        }
+    }
+
+    // Find an architecture by its usual name
+    pub fn by_name(name: &str) -> Option<Self> {
+        let mips = |abi, big| Arch::Mips { abi, big };
+        Some(match name {
+            "riscv64" => Arch::Riscv64,
+            "riscv32" => Arch::Riscv32,
+            "x86_64" | "x86-64" | "amd64" => Arch::X86_64,
+            "i386" | "i686" | "x86" => Arch::I386,
+            "aarch64" | "arm64" => Arch::Aarch64,
+            "arm" => Arch::Arm,
+            "mips" => mips(MipsAbi::O32, true),
+            "mipsel" => mips(MipsAbi::O32, false),
+            "mips64" => mips(MipsAbi::N64, true),
+            "mips64el" => mips(MipsAbi::N64, false),
+            "mipsn32" => mips(MipsAbi::N32, true),
+            "mipsn32el" => mips(MipsAbi::N32, false),
+            _ => return None,
+        })
     }
 
     // Identify the architecture of an ELF file
@@ -348,6 +401,22 @@ impl Arch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registers_keep_their_names() {
+        let mips = |abi| Arch::Mips { abi, big: false };
+        for arch in [
+            Arch::Riscv64, Arch::Riscv32, Arch::X86_64, Arch::I386, Arch::Aarch64, Arch::Arm, mips(MipsAbi::O32), mips(MipsAbi::N32),
+            mips(MipsAbi::N64),
+        ] {
+            let count = match arch { Arch::I386 => 8, Arch::X86_64 => 16, Arch::Arm => 15, _ => 32 };
+            for slot in 0..34 {
+                let name = arch.register_name(slot);
+                assert_eq!(name.is_some(), slot < count, "{arch:?} {slot}");
+                if let Some(name) = name { assert_eq!(arch.register(&name), Some(slot), "{arch:?} {name}"); }
+            }
+        }
+    }
 
     #[test]
     fn signals_have_the_names_of_their_architecture() {

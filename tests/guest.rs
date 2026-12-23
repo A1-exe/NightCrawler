@@ -2,13 +2,15 @@
 // with its default flags, and compare NightCrawler with QEMU.
 //
 // The tests need gcc-riscv64-linux-gnu, g++-riscv64-linux-gnu, qemu-user and
-// python3. Without those tools they report a skip and pass. The last tests cover
-// the other architectures with the toolchains of tests/toolchains.sh.
+// python3, and one of them gdb-multiarch. Without those tools they report a skip
+// and pass. The last tests cover the other architectures with the toolchains of
+// tests/toolchains.sh.
 
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
 
 const SYSROOT: &str = "/usr/riscv64-linux-gnu";
 const NIGHTCRAWLER: &str = env!("CARGO_BIN_EXE_nightcrawler");
@@ -36,6 +38,13 @@ fn compile(source: &str, flags: &[&str]) -> PathBuf {
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     std::fs::rename(&part, &output).unwrap();
     output
+}
+
+// The core for sessions with one worker: the first that this process may use, so
+// that `taskset` can move the tests
+fn core() -> &'static str {
+    static CORE: OnceLock<String> = OnceLock::new();
+    CORE.get_or_init(|| nightcrawler::allowed_cores()[0].to_string())
 }
 
 fn run(command: &mut Command, stdin: &[u8]) -> Output {
@@ -269,14 +278,14 @@ fn vector_fuzzer_matches_single_lane() {
     if !tools_present() { return; }
     let program = compile("crash.c", &[]);
     let output = run(Command::new(NIGHTCRAWLER)
-        .args(["fuzz", "--engine", "verify-vector", "--cores", "0", "--seed", "1", "--cases", "200", "--max-instrs", "1000000"])
+        .args(["fuzz", "--engine", "verify-vector", "--cores", core(), "--seed", "1", "--cases", "200", "--max-instrs", "1000000"])
         .arg(&program), b"");
     assert!(output.status.success(), "{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
 }
 
 // Fuzz one program with a fixed seed, and return its output without the timings
 fn fuzz(program: &PathBuf, extra: &[&str]) -> String {
-    let output = run(Command::new(NIGHTCRAWLER).args(["fuzz", "--cores", "0", "--seed", "1"]).args(extra).arg(program), b"");
+    let output = run(Command::new(NIGHTCRAWLER).args(["fuzz", "--cores", core(), "--seed", "1"]).args(extra).arg(program), b"");
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     String::from_utf8_lossy(&output.stdout).lines().filter(|line| !line.starts_with('[')).map(|l| format!("{l}\n")).collect()
 }
@@ -307,6 +316,26 @@ fn value_profile_finds_a_magic_number_behind_a_xor() {
         assert!(text.contains("New fault: SIGABRT (signal 6)"), "{flags:?}:\n{text}");
         assert_eq!(text, fuzz(&program, &arguments), "{flags:?}");
     }
+}
+
+// No edge and no comparison tells how far an input leads into a state machine
+#[test]
+fn register_coverage_opens_a_state_machine() {
+    if !tools_present() { return; }
+    let program = compile("registers.c", &["-O2"]);
+    let arguments = ["--cases", "300000", "--max-len", "16", "--snapshot", "walk", "--input", "pointer=arg0,length=arg1"];
+    assert!(!fuzz(&program, &arguments).contains("New fault"));
+    for values in ["on", "8"] {
+        let arguments = [&arguments[..], &["--register-coverage", values]].concat();
+        let text = fuzz(&program, &arguments);
+        assert!(text.contains("New fault"), "{values}:\n{text}");
+        assert_eq!(text, fuzz(&program, &arguments), "{values}");
+    }
+    // Groups report what single runs do, with the checks in their code
+    let output = run(Command::new(NIGHTCRAWLER)
+        .args(["fuzz", "--engine", "verify-vector", "--cores", core(), "--seed", "1", "--cases", "4000", "--max-len", "16"])
+        .args(["--register-coverage", "4"]).arg(&program), b"");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
 }
 
 #[test]
@@ -351,7 +380,7 @@ fn a_fault_found_while_shortening_keeps_its_input() {
 // cases that ran in groups
 fn summary(program: &PathBuf, engine: &str, cases: u32) -> (String, u32) {
     let output = run(Command::new(NIGHTCRAWLER)
-        .args(["fuzz", "--cores", "0", "--seed", "3", "--uninit", "off", "--engine", engine, "--cases", &cases.to_string()])
+        .args(["fuzz", "--cores", core(), "--seed", "3", "--uninit", "off", "--engine", engine, "--cases", &cases.to_string()])
         .arg(program), b"");
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let text = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -403,7 +432,7 @@ fn harnesses_place_inputs_at_any_snapshot() {
     let session = |engine: &str, cases: &str, options: &[&str], arguments: &[&str]| {
         let _ = std::fs::remove_dir_all(&root);
         let output = run(Command::new(NIGHTCRAWLER)
-            .args(["fuzz", "--cores", "0", "--seed", "1", "--max-len", "40", "--cases", cases, "--engine", engine])
+            .args(["fuzz", "--cores", core(), "--seed", "1", "--max-len", "40", "--cases", cases, "--engine", engine])
             .arg("--output").arg(&root).args(options).arg(&program).args(arguments), b"");
         assert!(output.status.success(), "{options:?}: {}", String::from_utf8_lossy(&output.stderr));
         let text = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -464,10 +493,71 @@ fn a_harness_that_cannot_work_says_why() {
         (&["--snapshot", "parse", "--input", "at=0x10"], "does not fit"),
         (&["--input", "pointer=arg0"], "needs --snapshot"),
     ] {
-        let output = run(Command::new(NIGHTCRAWLER).args(["fuzz", "--cores", "0", "--cases", "10"]).args(options).arg(&program), b"");
+        let output = run(Command::new(NIGHTCRAWLER).args(["fuzz", "--cores", core(), "--cases", "10"]).args(options).arg(&program), b"");
         assert!(!output.status.success(), "{options:?}");
         let text = String::from_utf8_lossy(&output.stderr);
         assert!(text.contains(message), "{options:?}: {text}");
+    }
+}
+
+// Memory dumps of Windows, for programs and for whole machines
+#[test]
+fn windows_dumps_become_snapshots() {
+    if Command::new("python3").arg("--version").output().is_err() { return eprintln!("skipped: Python is missing"); }
+    let output = Command::new("python3").args([concat!(env!("CARGO_MANIFEST_DIR"), "/tests/windows_dump.py"), NIGHTCRAWLER]).output().unwrap();
+    let report = String::from_utf8_lossy(&output.stdout);
+    assert!(report.contains(" 0 failures"), "{report}{}", String::from_utf8_lossy(&output.stderr));
+}
+
+// A program that a debugger stopped finds the same faults as one that NightCrawler
+// ran to the same function
+#[test]
+fn debuggers_capture_programs() {
+    if !tools_present() { return; }
+    if Command::new("gdb-multiarch").arg("--version").output().is_err() { return eprintln!("skipped: gdb-multiarch is missing"); }
+    let source = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/guest/harness.c");
+    let mut programs = vec![("riscv64", PathBuf::from("qemu-riscv64"), compile("harness.c", &["-O1"]), PathBuf::from(SYSROOT))];
+    for (directory, prefix, qemu) in ARCHITECTURES {
+        if !matches!(directory, "aarch64" | "x86-i686" | "mips32") || Command::new(qemu).arg("--version").output().is_err() { continue; }
+        let Some((compiler, sysroot)) = toolchain(directory, prefix) else { continue };
+        let program = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("captured-{directory}"));
+        let result = Command::new(compiler).args(["-O1", "-w", source, "-o"]).arg(&program).output().unwrap();
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        programs.push((directory, qemu.into(), program, sysroot));
+    }
+    for (name, qemu, program, sysroot) in programs {
+        let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("capture-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        // The path of a socket has a limit of about a hundred bytes, so it is a relative one
+        let mut stopped = Command::new(&qemu).current_dir(&root).arg("-L").arg(&sysroot).args(["-g", "gdb"]).arg(&program)
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        for _ in 0..200 {
+            if root.join("gdb").exists() { break; }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let output = Command::new("gdb-multiarch").current_dir(&root).args(["-q", "-nx", "-batch", "-iex", "set debuginfod enabled off"])
+            .args(["-iex", &format!("set sysroot {}", sysroot.display()), "-ex", "target remote gdb", "-ex", "break *parse", "-ex", "continue"])
+            .args(["-ex", concat!("source ", env!("CARGO_MANIFEST_DIR"), "/tools/capture.py"), "-ex", "capture state", "-ex", "kill"])
+            .arg(&program).output().unwrap();
+        let _ = stopped.kill();
+        stopped.wait().unwrap();
+        assert!(root.join("state/registers").exists(), "{name}: {}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+
+        let session = |from: &[&str], target: &PathBuf| {
+            let output = run(Command::new(NIGHTCRAWLER)
+                .args(["fuzz", "--cores", core(), "--seed", "1", "--max-len", "40", "--cases", "4000", "--input", "pointer=arg0,length=arg1", "--until", "return"])
+                .arg("--sysroot").arg(&sysroot).args(from).arg(target), b"");
+            assert!(output.status.success(), "{name}: {}", String::from_utf8_lossy(&output.stderr));
+            let text = String::from_utf8_lossy(&output.stdout).into_owned();
+            // Addresses differ between QEMU and NightCrawler
+            let mut faults: Vec<String> = text.lines().filter(|line| line.starts_with("New fault"))
+                .map(|line| format!("{} {}", line.split('(').next().unwrap(), line.split("input").nth(1).unwrap())).collect();
+            faults.sort();
+            assert!(!faults.is_empty(), "{name}: {text}");
+            faults
+        };
+        assert_eq!(session(&[], &root.join("state")), session(&["--snapshot", "parse"], &program), "{name}");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
 

@@ -13,7 +13,8 @@ use crate::il::fp::{INT_ARM, INT_ROUND};
 use crate::il::{mask, sext, Builder, Code, Equality, Helper, Stop, Val, KEEP_MODE};
 use crate::lift::cpsr::Flags;
 use crate::lift::{fetch, nzcv, FrontEnd};
-use crate::state::{CC_D, EFLAGS, FP, FPCR, FPSR, GE, MODE, NEXT_PC, RESERVED, RESERVED_SIZE, TLS, TLS2};
+use crate::machine::{self, arm_id, CPSR, NOWHERE, SPSR};
+use crate::state::{CC_D, EFLAGS, FP, FPCR, FPSR, GE, MODE, NEXT_PC, RESERVED, RESERVED_SIZE, SCRATCH, TLS, TLS2};
 
 const SP: u32 = 13;
 const LR: u32 = 14;
@@ -21,10 +22,10 @@ const PC: u32 = 15;
 
 // Bit of the decoder mode that selects Thumb. The state of an IT block takes bits
 // 8 and up.
-const THUMB: u64 = 1;
+pub const THUMB: u64 = 1;
 
 // Position of the Q flag in its slot and in the status register
-const Q: u64 = 27;
+pub const Q: u64 = 27;
 
 // Data processing operations by their number in A32, and one that only T32 has
 const AND: u32 = 0;
@@ -57,7 +58,13 @@ pub struct Arm {
     // Condition and remaining length of an IT block, as the processor keeps them
     it: u8,
     state: State,
+    // Address and bytes of the current instruction
     pc: u64,
+    size: usize,
+    // Whether the code runs with the rights of a kernel, and whether the processor
+    // belongs to the M profile
+    kernel: bool,
+    m_profile: bool,
     // Rule for results that are no number
     nan: u64,
     nan_kind: u64,
@@ -88,18 +95,23 @@ fn read_status(emu: &mut Emulator, [rt, ..]: [u64; 3]) -> Result<(), EmuExit> {
 
 fn write_status(emu: &mut Emulator, [rt, ..]: [u64; 3]) -> Result<(), EmuExit> {
     let val = emu.regs.get(rt as usize);
+    set_status(emu, val);
+    Ok(())
+}
+
+pub fn set_status(emu: &mut Emulator, val: u64) {
     fp::set_control(emu, val);
     fp::set_status(emu, val);
     emu.regs.set(FPSR, val & fp::QC);
     emu.regs.set(CC_D, val & 0xF000_0000);
-    Ok(())
 }
 
 impl Arm {
-    pub fn new(mode: u64) -> Self {
+    pub fn new(emu: &Emulator, mode: u64) -> Self {
         let (nan, nan_kind) = fp::nan_rules(mode);
         Self {
-            thumb: mode & THUMB != 0, it: (mode >> 8) as u8, state: State { flags: Flags::new(), compared: None }, pc: 0,
+            thumb: mode & THUMB != 0, it: (mode >> 8) as u8, state: State { flags: Flags::new(), compared: None }, pc: 0, size: 0,
+            kernel: emu.privileged(), m_profile: emu.machine.as_ref().is_some_and(|machine| machine.m_profile),
             nan, nan_kind,
         }
     }
@@ -608,9 +620,57 @@ impl Arm {
         let all = b.or(raw, saturated);
         let all = b.or(all, bits);
         // The mode of user programs
-        let mode = b.c(0x10);
+        let mode = b.c(if self.kernel { 0 } else { 0x10 });
         let all = b.or(all, mode);
         self.set(b, rd, all);
+        if self.kernel && !self.m_profile { machine::call(b, machine::join_control, [CPSR, rd as u64, 0], 1 << rd, 1 << rd); }
+        Next
+    }
+
+    // Write the fields of CPSR that the four bits of `fields` select
+    fn write_state(&mut self, b: &mut Builder, val: Val, fields: u32) -> Outcome {
+        self.write_flags(b, val, fields >> 2);
+        if self.kernel && fields & 3 != 0 {
+            b.set(SCRATCH, val);
+            machine::call(b, machine::write_status, [fields as u64 & 3, 0, 0], 1 << SCRATCH, 0);
+        }
+        Next
+    }
+
+    // CPSIE and CPSID: enable or disable the interrupts of `kinds`, which holds A, I
+    // and F from bit 2 down
+    fn change_interrupts(&self, b: &mut Builder, disable: bool, kinds: u32) -> Outcome {
+        if self.m_profile {
+            machine::call(b, machine::change_masks, [kinds as u64, disable as u64, 0], 0, 0);
+        } else {
+            machine::call(b, machine::change_control, [CPSR, NOWHERE, (kinds as u64) << 6 | (disable as u64) << 63], 0, 0);
+        }
+        Next
+    }
+
+    fn leave(&self, b: &mut Builder) -> Outcome {
+        b.stop(Stop::Leave, 0);
+        Next
+    }
+
+    // MRS and MSR of the M profile, whose registers have numbers
+    fn special_register(&mut self, b: &mut Builder, number: u32, read: Option<u32>, write: Option<u32>) -> Outcome {
+        if [read, write].contains(&Some(PC)) { return Unknown; }
+        match (read, write) {
+            (Some(rd), _) if number < 8 => {
+                if number & 4 == 0 { self.read_flags(b, rd); } else {
+                    let zero = b.c(0);
+                    self.set(b, rd, zero);
+                }
+                // The number of the current interrupt
+                if number & 1 != 0 { machine::call(b, machine::join_control, [CPSR, rd as u64, 0], 1 << rd, 1 << rd); }
+            }
+            (Some(rd), _) => {
+                machine::call(b, machine::read_special, [if number == 18 { 17 } else { number } as u64, rd as u64, 0], 1 << SP, 1 << rd);
+            }
+            (None, Some(rn)) => machine::call(b, machine::write_special, [number as u64, rn as u64, 0], 1 << rn, 1 << SP),
+            _ => return Unknown,
+        }
         Next
     }
 
@@ -657,7 +717,21 @@ impl Arm {
                 b.set(TLS2, val);
             }
             (false, (0, 7, 5, 4) | (0, 7, 10, 4) | (0, 7, 10, 5)) => {}
-            _ => return Unknown,
+            _ if !self.kernel || rt == PC => return Unknown,
+            (false, (0, 13, 0, 3)) => {
+                let val = self.r(b, rt);
+                b.set(TLS, val);
+            }
+            // Translation of an address, and an older form of WFI
+            (false, (_, 7, 8, _) | (_, 7, 0, 4)) => return self.leave(b),
+            // Caches of memory and of page tables
+            (false, (_, 7 | 8, _, _)) => {}
+            (read, (op1, crn, crm, op2)) => {
+                let args = [arm_id(op1 as u64, crn as u64, crm as u64, op2 as u64), rt as u64, 0];
+                if read { machine::call(b, machine::read_control, args, 0, 1 << rt); } else {
+                    machine::call(b, machine::write_control, args, 1 << rt, 0);
+                }
+            }
         }
         Next
     }
@@ -1089,6 +1163,11 @@ impl Arm {
             }
             // PLD and PLI
             2 | 3 if bit(instr, 20) && field(instr, 12, 4) == 15 => Next,
+            // CPS without a change of the mode, then SRS and RFE
+            0 if self.kernel && instr & 0xFFF1_FE20 == 0xF100_0000 && bit(instr, 19) && !bit(instr, 17) => {
+                self.change_interrupts(b, bit(instr, 18), field(instr, 6, 3))
+            }
+            4 if self.kernel => self.leave(b),
             _ => Unknown,
         }
     }
@@ -1201,11 +1280,12 @@ impl Arm {
         if bit(instr, 25) {
             return match op {
                 0 | 2 => self.move_half(b, op == 2, rd, rn << 12 | instr & 0xFFF),
-                // Hints
+                // Hints, among them WFI
+                1 if rn == 0 && self.kernel && instr & 0xFF == 3 => self.leave(b),
                 1 if rn == 0 => Next,
                 1 => {
                     let (val, _) = self.rotated(b, instr);
-                    self.write_flags(b, val, rn >> 2)
+                    self.write_state(b, val, rn)
                 }
                 _ => Unknown,
             };
@@ -1223,8 +1303,14 @@ impl Arm {
             (0, 0) => self.read_flags(b, rd),
             (0, 1) if rm != PC => {
                 let val = self.r(b, rm);
-                self.write_flags(b, val, rn >> 2)
+                self.write_state(b, val, rn)
             }
+            (0, 2) if self.kernel && rd != PC => {
+                machine::call(b, machine::read_control, [SPSR, rd as u64, 0], 0, 1 << rd);
+                Next
+            }
+            // ERET, HVC and SMC
+            (6, 3) | (7, 2 | 3) if self.kernel => self.leave(b),
             // BX and BXJ
             (1 | 2, 1) => {
                 let target = self.r(b, rm);
@@ -1411,8 +1497,11 @@ impl Arm {
                 b.stop(Stop::Breakpoint, 0);
                 Next
             }
-            // Hints
+            // Hints, among them WFI
+            15 if self.kernel && instr == 0xBF30 => self.leave(b),
             15 if instr & 0xF == 0 => Next,
+            // CPSIE and CPSID
+            6 if self.kernel && instr & 0xE8 == 0x60 => self.change_interrupts(b, bit(instr, 4), instr & 7),
             _ => Unknown,
         }
     }
@@ -1544,13 +1633,35 @@ impl Arm {
         let (sign, first, second) = (field(instr, 26, 1), field(instr, 13, 1), field(instr, 11, 1));
         if !bit(instr, 14) && !bit(instr, 12) {
             let op = field(instr, 20, 7);
+            if self.m_profile && matches!(op, 0x38 | 0x3E) {
+                let (number, write) = (instr & 0xFF, op == 0x38);
+                // The flags and the number of the interrupt share a register
+                if write && number < 4 {
+                    let val = self.r(b, field(instr, 16, 4));
+                    return self.write_flags(b, val, field(instr, 10, 2));
+                }
+                let (read, write) = ((!write).then(|| field(instr, 8, 4)), write.then(|| field(instr, 16, 4)));
+                return self.special_register(b, number, read, write);
+            }
             return match op {
                 // MSR and MRS
                 0x38 if field(instr, 16, 4) != PC => {
                     let val = self.r(b, field(instr, 16, 4));
-                    self.write_flags(b, val, field(instr, 10, 2))
+                    self.write_state(b, val, field(instr, 8, 4))
                 }
                 0x3E => self.read_flags(b, field(instr, 8, 4)),
+                0x3F if self.kernel && field(instr, 8, 4) != PC => {
+                    let rd = field(instr, 8, 4);
+                    machine::call(b, machine::read_control, [SPSR, rd as u64, 0], 0, 1 << rd);
+                    Next
+                }
+                // Returns from exceptions, HVC and SMC
+                0x3D | 0x7E | 0x7F if self.kernel => self.leave(b),
+                // CPS without a change of the mode, and WFI
+                0x3A if self.kernel && bit(instr, 10) && !bit(instr, 8) => {
+                    self.change_interrupts(b, bit(instr, 9), field(instr, 5, 3))
+                }
+                0x3A if self.kernel && instr & 0x7FF == 3 => self.leave(b),
                 // Hints and barriers
                 0x3A if field(instr, 8, 3) == 0 => Next,
                 0x3B => {
@@ -1728,9 +1839,13 @@ impl Arm {
 }
 
 impl FrontEnd for Arm {
+    fn size(&self) -> usize { self.size }
+
     fn lift(&mut self, emu: &Emulator, b: &mut Builder, pc: u64) -> Result<u64, EmuExit> {
         self.pc = pc;
-        if self.kernel_helper(b, pc) { return Ok(pc); }
+        if !self.kernel && self.kernel_helper(b, pc) { return Ok(pc); }
+        // Processors of the M profile only run Thumb code
+        if self.m_profile && !self.thumb { return Err(EmuExit::ExecFault(crate::mmu::VirtAddr(pc as usize))); }
         let (instr, size) = if self.thumb {
             let first = fetch(emu, pc, 2)? as u32;
             if first >> 11 >= 0x1D { (first << 16 | fetch(emu, pc.wrapping_add(2), 2)? as u32, 4) } else { (first, 2) }
@@ -1738,6 +1853,7 @@ impl FrontEnd for Arm {
             (fetch(emu, pc, 4)? as u32, 4)
         };
         b.begin(pc);
+        self.size = size as usize;
         let next = pc.wrapping_add(size) & mask(32);
 
         // IT makes the next one to four instructions conditional
@@ -1814,7 +1930,7 @@ mod tests {
 
     #[test]
     fn constants_expand() {
-        let front = Arm::new(0);
+        let front = Arm::new(&Emulator::new(crate::arch::Arch::Arm, 0x10_0000, crate::mmu::UninitMode::Off), 0);
         let mut b = Builder::new(32);
         b.begin(0);
         let (val, carry) = front.rotated(&mut b, 0x4FF);

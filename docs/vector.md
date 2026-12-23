@@ -18,7 +18,7 @@ gamozolabs built his emulator for AVX-512. This project's development machine, a
 | Arithmetic right shift of 64 bits | One instruction | Several instructions |
 | Store to unrelated addresses | Scatter | One store for each lane |
 
-No AVX-512 version exists. The development machine cannot run one, so its code would have no test.
+No AVX-512 version exists. The development machine cannot run one, so its code would have no test. [avx512.md](avx512.md) explains what that costs.
 
 ## Expected gain
 
@@ -53,6 +53,8 @@ The third rule wins everywhere, and by a wide margin on Lua. All lanes of a step
 ## Two kinds of code
 
 Vector code runs while all four lanes agree on five things: the program counter, the stack pointer, the guest's mode, the version of the guest's code, and the settings for floating point, such as the rounding mode. In every other state, one lane at a time runs scalar code. Vector code therefore needs no masks and never holds an idle lane.
+
+Lanes that travel alone share the scalar JIT's code generator, but not all of its advantages: the words of their memory lie one row apart, and their blocks end wherever lanes can meet. Values that cross two words take the instruction `pdep` where the processor runs it fast, and shorter encodings keep the code small. An instruction of such a lane costs 1.4 to 1.6 times as much as one of the scalar JIT.
 
 The original plan asked for one kind of code that serves any number of active lanes, and allowed scalar code only for a gain of at least 10%. The figures above decide that question. In units of one scalar instruction, a step without masks costs 1.10, and a step with the few masks of the plan costs 1.49. The simulation counts the steps:
 
@@ -117,11 +119,13 @@ An access takes the first of these paths that fits:
 
 If an access fails in any lane, the block restores the state before the instruction and leaves. Scalar code then runs each lane, so the lane at fault reports the same error as a single run.
 
-**Window.** The bounds check compares an address with the end of the flat window. Behind a failed check, a table finds memory that a 64-bit guest mapped at a high address, so no ordinary access pays for that table. A software TLB would cost every access: in a test of the scalar loop, flat memory ran at 18.6 billion instructions per second, a TLB that always hits at 12.7, and a walk of five levels at 9.4. A guest of 32 bits owns a window of 4 GiB per lane and needs no bounds check.
+**Window.** The bounds check compares an address with the end of the flat window. Behind a failed check, a table finds memory that a 64-bit guest mapped at a high address, so no ordinary access pays for that table. A software TLB would cost every access: in a test of the scalar loop, flat memory ran at 18.6 billion instructions per second, a TLB that always hits at 12.7, and a walk of five levels at 9.4. A guest of 32 bits owns a window of 4 GiB per lane and needs no bounds check. In a [snapshot of another machine](snapshots.md), all memory of a 64-bit guest lies in pieces of 1 MiB at scattered addresses, and the code looks up the place of a piece before each access. The lanes share the layout of these pieces, so one lookup serves all four. Only lanes that disagree on the address call a shared routine, which looks up each one.
 
 A group reserves its memory without using it: four lanes of a 32-bit guest take 32 GiB of host addresses, half of them for permissions. The host commits only the pages that a guest touches.
 
-**Reset.** The group starts its cases together and resets once all of them finish. Each lane keeps its own list of dirty blocks, but the reset merges the four lists and restores every listed block in all lanes: one load from the snapshot and one store of 32 bytes bring back a word of the whole group.
+**Reset.** The group starts its cases together and resets once all of them finish. Each lane keeps its own list of dirty blocks, but the reset merges the four lists and restores every listed block in all lanes: one load from the snapshot and one store of 32 bytes bring back a word of the whole group. A block that no lane changed leaves the list. Memory that the heap or `mmap` handed out during the case never enters it, because the reset turns all of that back into zeros at once.
+
+**Large blocks.** Image parsers and compressors ask for megabytes and touch a few pages. A page table handles that for free. In a flat window, every byte needs its permission before the first access and loses it at the end, four times over in a group. The memory manager therefore postpones that work for whole pages inside of blocks from 32 KiB on. A side table notes the permissions of such a page, while the page itself keeps none. Generated code then finds an access that it may not do and asks Rust, which prepares the page, mostly for all four lanes at once. A `free` changes the note only, and a reset skips the page. A program that allocates 8 MiB and touches 60 bytes runs over 60 times as many cases per second this way, in single runs and in groups.
 
 ## Vector code
 
@@ -135,11 +139,43 @@ A group reserves its memory without using it: four lanes of a 32-bit guest take 
 
 Results that are NaN, and conversions of values that do not fit, also go to a Rust function, because each architecture defines them in its own way.
 
-**Undefined bits.** Vector code follows the scalar rule: a block runs as long as it reads no register with undefined bits. If one lane holds undefined bits in a register that the block reads, all lanes leave vector code for that block.
+**Undefined bits.** Vector code follows the scalar rule: a block runs as long as it reads no register with undefined bits. If one lane holds undefined bits in a register that the block reads, all lanes leave vector code for that block. One case is common enough for a rule of its own: functions save registers that their caller never set, and `pop` brings the undefined words back. The code goes on after such a load, notes in a flag of the block that the register is undefined, and settles the matter when it leaves the block (`src/il/carried.rs`).
 
-**Helpers, heap and system calls.** A helper or a heap function runs for each lane in turn, without leaving vector code unless a lane stops. `malloc` and `free` go further: if all lanes pass the same argument and their heaps have the same state, one pass serves all four. System calls return to the scheduler, and each lane performs its own.
+**Chains.** Vector code used to run one block at a time, with a check of the instruction limit and of undefined bits at the top of each. Hot loops now run as chains (`src/jit/chain.rs`): the engine interrupts vector code now and then, notes the block, and watches four runs from a block that comes up eight times. The rounds that all four took the same way become one long block, with a single check at its top. Registers keep their values across the seams, and the counters of the edges change once per chain instead of once per round. Loops gain 9% to 74% from this. Other hot paths gained nothing in the same trial, so chains cover loops only.
+
+**Heap and library functions.** NightCrawler serves the memory and string functions of the C library itself. The lanes of a group mostly call them with the same arguments, and then one pass over the rows of their memory does the work of four calls (`src/jit/serve.rs`). This covers `malloc`, `calloc`, `realloc`, `free`, copies, fills, searches and comparisons. Each lane receives its own result, and the byte of a fill or a search may differ between lanes. If other arguments differ, each lane gets a quick answer of its own. Only a lane that meets something unusual, such as undefined bytes, takes the long way through a helper.
+
+These calls decide more than they seem to. GCC compiles the inner loop of SHA-256 to 64 overlapping moves of 28 bytes per block. While one pass could not serve an overlap, that loop ran at a fifth of the JIT's speed in groups. A test now counts how such calls end, so a loss of this kind can no longer hide. Generated code calls these functions directly, and only an unusual call still goes through a helper.
+
+**Helpers and system calls.** A helper runs for each lane in turn, without leaving vector code unless a lane stops. System calls return to the scheduler, and each lane performs its own. A shared call would save 2% at most on real programs.
 
 **Coverage.** The counters of one edge form four neighbouring bytes, and one vector instruction updates them. They stop at 128, which falls into the same class as every higher count.
+
+## Register coverage
+
+All lanes of a group start from the same state and differ in their input alone. A register that holds different values at the same instruction therefore depends on the input. gamozolabs calls this comparison the main reason to vectorize an emulator, and `--register-coverage on` makes use of it (`src/differ.rs`).
+
+**Checks.** At each exit of a block, vector code compares the registers that the block wrote with those of lane 0. It leaves out copies, and registers that cannot differ. One test and one jump end the check, and only a difference leads to Rust code. Lanes that ran alone skip these checks, so the scheduler compares all registers when the lanes meet or part. The result of a served function such as `strcmp` gets a check of its own.
+
+**Events.** The first 16 different values of a register at an instruction count as news. After those, only a new lowest or highest value does. The reason lies in two kinds of registers: one with few values looks like a state, and one with many like a number. Each caller of a function counts separately, because two state machines may share one loop that walks their tables.
+
+**Use.** Inputs with such events never enter the corpus. They wait in a queue of their own, which receives one in four rounds of mutation, and leave it once later inputs own all of their events. The status line shows their number as `hints`.
+
+`bench/stages.c` holds seven locks, each with a crash behind it. Five seeds with 20 seconds each opened them as follows. A cell gives the median time to the crash and the number of seeds that got there:
+
+| Lock, x86-64 | Edges only | `--value-profile on` | `--register-coverage on` | `--register-coverage 64` |
+| --- | --- | --- | --- | --- |
+| Eight magic bytes | 0.02 s | 0.03 s | 0.05 s | 0.06 s |
+| Three strings through one loop | 1 of 5 | 1 of 5 | 1 of 5 | 1 of 5 |
+| A number behind an exclusive or | never | 1 of 5 | never | never |
+| State machine with 9 states | never | never | 0.40 s | 0.73 s |
+| 12 records, counted without a branch | never | never | 1.39 s | 4.84 s |
+| More than 40 separators | 0.21 s | 0.07 s | 0.19 s | 0.52 s |
+| State machine with 25 states | never | never | never | 0.98 s |
+
+The same three locks fall on RISC-V, and only with register coverage. A simpler form, which counts each register once per place, opened none of them. gamozolabs tried that form in 2022 and saw "almost no effects" either. It has one advantage: a check can remove itself after its report, as his did. Ours look for new values, so they have to stay in the code.
+
+The signal has a price. The checks take up to 21% of the speed, and the queue takes cases from the rest of the session. On libtiff and libxml2, sessions of a minute ended with 5% to 11% fewer edges in the median, and all 20 pairs of sessions with equal seeds lost some. The JSON parser showed no difference. The option therefore stays off by default, and [chains](#vector-code) pause while it is on, because they keep registers out of the places where the checks look.
 
 ## Differences from the plan
 
@@ -149,58 +185,81 @@ The appendix of [roadmap.md](roadmap.md) holds the original directive. The engin
 - **Guests of 32 bits** use four lanes of 64 bits instead of eight lanes of 32 bits.
 - **Equal allocations** return the addresses of separate runs. The plan wanted equal addresses in all lanes after equal requests, but `verify-vector` can only compare lanes with single runs if the addresses match those runs.
 - **Equal system calls** run once per lane instead of once per group.
-- **Graphs** exist for scalar code only. Vector code runs single blocks.
-- **Differential coverage** does not exist. [roadmap.md](roadmap.md#6-later) records what the measurements for it showed.
+- **Graphs** exist for scalar code only. Vector code runs single blocks and [chains](#vector-code) for hot loops.
+- **Differential coverage** looks at registers only, and stays off by default. The plan also wanted the addresses of loads and stores, but they come from registers that the checks see already.
 
 ## Results
 
-Vector code runs most of the guest's instructions: about 59% in the JSON parser and 74% to 79% in Lua. Whether that makes fuzzing faster depends on the program and on the length of the session. The table gives the cases per second of all three ways in alternation, with seed 2. Rows of up to 600,000 parser cases or 6,000 Lua cases show the median of three or five runs, and the others a single run.
+Groups win on programs that treat every input alike, by a factor of up to 4.3. On parsers they come close to single runs, and mostly stay behind them. All figures count cases per second on one core. The engines took turns on that core, and each figure is the median of three rounds.
 
-A parser case starts at the function `parse_value` and ends when it returns. The Lua rows come from an earlier build, and their cases cover everything from the first read to the end of the process:
+**Parsers.** Each case starts at the function under test and ends when it returns. The sessions took 2 to 5 seconds and started from a few small files:
+
+| Program | Architecture | Scalar JIT | Vector groups | Groups / JIT |
+| --- | --- | --- | --- | --- |
+| JSON parser | x86-64 | 179,345 | 153,194 | 0.85 |
+| | RISC-V | 132,268 | 152,316 | 1.15 |
+| | i386 | 83,460 | 80,775 | 0.97 |
+| | 32-bit ARM | 84,880 | 83,389 | 0.98 |
+| libtiff | x86-64 | 11,354 | 9,168 | 0.81 |
+| | RISC-V | 13,484 | 10,164 | 0.75 |
+| | i386 | 6,946 | 6,215 | 0.89 |
+| | 32-bit ARM | 12,141 | 9,251 | 0.76 |
+| libxml2 | x86-64 | 13,458 | 10,147 | 0.75 |
+| | RISC-V | 14,990 | 11,779 | 0.79 |
+| | i386 | 9,478 | 8,187 | 0.86 |
+| | 32-bit ARM | 12,767 | 9,192 | 0.72 |
+
+The machine also ran other work, so a single ratio may be off by several percent. The JSON parser on RISC-V shows this: a repeat with longer sessions gave 0.92 instead of 1.15.
+
+**Longer sessions.** Here `auto` has time to measure both ways:
 
 | Program | Cases | Scalar JIT | Vector groups | `auto` | Groups / JIT | `auto` / JIT |
 | --- | --- | --- | --- | --- | --- | --- |
-| JSON parser, rv64gc library | 100,000 | 229,890 | 199,960 | 234,030 | 0.87 | 1.02 |
-| | 600,000 | 217,210 | 204,180 | 216,240 | 0.94 | 1.00 |
-| | 2,500,000 | 263,790 | 248,250 | 270,710 | 0.94 | 1.03 |
-| JSON parser, Ubuntu's library | 100,000 | 185,770 | 164,480 | 187,900 | 0.89 | 1.01 |
-| Lua, RISC-V | 6,000 | 6,560 | 5,960 | 6,680 | 0.91 | 1.02 |
-| | 20,000 | 7,590 | 7,890 | 7,760 | 1.04 | 1.02 |
-| | 60,000 | 8,220 | 9,230 | 8,860 | 1.12 | 1.08 |
-| | 200,000 | 7,880 | 8,770 | 8,770 | 1.11 | 1.11 |
-| Lua, AArch64 | 6,000 | 7,120 | 6,160 | 7,160 | 0.87 | 1.01 |
-| | 60,000 | 10,710 | 11,330 | 11,010 | 1.06 | 1.03 |
-| Lua, 32-bit ARM | 6,000 | 6,370 | 5,900 | 6,450 | 0.93 | 1.01 |
-| | 60,000 | 8,600 | 9,540 | 9,130 | 1.11 | 1.06 |
-| Lua, x86-64 | 6,000 | 5,630 | 5,050 | 5,690 | 0.90 | 1.01 |
-| | 60,000 | 7,440 | 7,810 | 7,490 | 1.05 | 1.01 |
+| JSON parser, x86-64 | 2,000,000 | 193,509 | 185,572 | 206,449 | 0.96 | 1.07 |
+| JSON parser, RISC-V | 2,000,000 | 224,265 | 206,302 | 218,676 | 0.92 | 0.98 |
+| libtiff, x86-64 | 120,000 | 14,421 | 13,210 | 15,476 | 0.92 | 1.07 |
+| libtiff, RISC-V | 120,000 | 17,198 | 13,374 | 16,899 | 0.78 | 0.98 |
+| libxml2, x86-64 | 120,000 | 18,212 | 18,028 | 17,832 | 0.99 | 0.98 |
+| libxml2, RISC-V | 120,000 | 22,011 | 20,565 | 22,275 | 0.93 | 1.01 |
+| SHA-256, x86-64 | 100,000 | 12,524 | 26,289 | 21,968 | 2.10 | 1.75 |
 
-Sessions of one second favor the JIT. The groups gain ground in longer ones, but only on Lua do they pass it. Short sessions spend much of their time on new corpus entries and on translation, and a group translates more code: vector code for the common path, and scalar code for lanes that travel alone. `auto` covers both cases. It matches the JIT in short sessions and stays within 5% of the faster engine in all others.
+**Uniform loops.** `bench/groups/` holds programs whose cases take the same path for every input. `auto` needs a second of work before its first comparison, so short sessions show the speed of the JIT:
 
-Programs that treat every input alike gain far more. `bench/groups/` holds such loops. Their cases cover the function `work`, which contains the loop. The sessions ran for 2 to 5 seconds, and each figure is the median of three:
-
-| Program | Scalar JIT | Vector groups | `auto` | Groups / JIT |
+| Program | Architecture | Scalar JIT | Vector groups | Groups / JIT |
 | --- | --- | --- | --- | --- |
-| SHA-256 | 8,110 | 20,440 | 14,970 | 2.52 |
-| Integer arithmetic | 10,340 | 21,780 | 16,850 | 2.11 |
-| Floating point | 8,860 | 15,170 | 12,890 | 1.71 |
-| CRC-32, bit by bit | 6,530 | 8,890 | 8,040 | 1.36 |
-| CRC-32 with a table | 29,590 | 23,880 | 29,640 | 0.81 |
+| SHA-256 | x86-64 | 9,821 | 20,341 | 2.07 |
+| | RISC-V | 10,156 | 27,817 | 2.74 |
+| | i386 | 3,908 | 16,296 | 4.17 |
+| | 32-bit ARM | 6,017 | 25,665 | 4.27 |
+| Integer arithmetic | x86-64 | 6,287 | 23,433 | 3.73 |
+| | RISC-V | 7,660 | 18,315 | 2.39 |
+| | i386 | 7,359 | 21,178 | 2.88 |
+| | 32-bit ARM | 7,587 | 21,871 | 2.88 |
+| Floating point | x86-64 | 6,672 | 16,712 | 2.50 |
+| | RISC-V | 6,449 | 14,435 | 2.24 |
+| | 32-bit ARM | 6,622 | 18,518 | 2.80 |
+| CRC-32 with a table | x86-64 | 17,749 | 25,717 | 1.45 |
+| | RISC-V | 23,430 | 25,934 | 1.11 |
+| | i386 | 18,039 | 25,786 | 1.43 |
+| | 32-bit ARM | 28,338 | 28,400 | 1.00 |
 
-When the engine first worked, the ratios for the parser and Lua lay between 0.54 and 0.79. The roadmap lists the changes since then, in [two](roadmap.md#most-instructions-in-vector-code) [rounds](roadmap.md#groups-in-everyday-use).
+When the engine first worked, the ratios for the parser and Lua lay between 0.54 and 0.79. The roadmap lists the changes since then, in three rounds: [one](roadmap.md#most-instructions-in-vector-code), [two](roadmap.md#groups-in-everyday-use) and [three](roadmap.md#gaps-to-avx-512).
 
 Both engines build the same corpus and find the same edges and faults, wherever a case limit ends the session. A group runs its four cases first, and then counts and evaluates them one by one, in the order of single runs.
 
-The engine reaches its target of 1.5 times the JIT's speed on three of the five loops, and misses it on both real programs. Profiles of the JSON parser (200,000 cases) and of Lua on RISC-V (60,000 cases) show why. Both cover the whole program. The table counts host cycles per guest instruction and lane:
+The original target asked for 1.5 times the JIT's speed. The engine reaches it on every architecture for the first three kinds of loops, and on no parser. Profiles show why. The table counts host cycles per guest instruction and lane:
 
-| Program | Scalar JIT | Vector code | Scalar code in a group | Mean of a group |
+| Program | Scalar JIT | Vector code | Lanes that travel alone | Instructions in vector code |
 | --- | --- | --- | --- | --- |
-| JSON parser, rv64gc library | 3.9 | 2.8 | 5.2 | 3.5 |
-| Lua, RISC-V | 5.6 | 3.6 | 7.0 | 4.4 |
+| JSON parser, x86-64 | 3.9 | 2.4 | 6.2 | 63% |
+| JSON parser, RISC-V | 4.0 | 1.8 | 5.6 | 63% |
+| libtiff, x86-64 | 3.3 | 1.8 | 4.8 | 46% |
+| libtiff, RISC-V | 2.8 | 1.9 | 4.4 | 38% |
+| libxml2, x86-64 | 7.8 | 6.0 | 10.9 | 53% |
 
-- **Vector code gains less than its four lanes promise.** A step that serves four lanes costs 11.1 cycles in the parser and 14.3 in Lua, against 15.6 and 22.2 for four scalar instructions. Fuzz cases are short walks through a large amount of code, so waiting for code and data takes more time than the arithmetic that vectors speed up.
-- **Lanes that travel alone cost more than in a session of their own.** Their blocks end at every meeting point and compare their keys there.
-- **Much of the work happens outside of translated code, once per lane.** Helpers take 30% of the JIT's time in Lua, and heap calls another 12%. A group saves nothing on the former, and little on the latter. In the parser, the scheduler adds its own cost: the engine loop takes 7.0% of a group's time and 2.9% of the JIT's.
+- **Vector code gains less than its four lanes promise.** Fuzz cases are short walks through a large amount of code. Waiting for code and data takes more time than the arithmetic that vectors speed up, above all in libxml2.
+- **Lanes that travel alone cost 1.4 to 1.6 times as much as single runs.** Their blocks end at every meeting point and compare their keys there. Their data also lies in four times as many cache lines, because the lanes interleave.
+- **Work outside of translated code costs more per case.** This covers resets, heap calls, the scheduler, and the translation of code in two forms. The [third round](roadmap.md#gaps-to-avx-512) removed most of the excess.
 
 `fuzz` therefore uses `--engine auto` by default. `--engine vector` and `--engine jit` fix the choice, which helps to compare them.
 

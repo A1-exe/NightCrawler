@@ -205,7 +205,7 @@ nightcrawler: ReadFault(VirtAddr(401012)) at pc 0x100dc2 (server+0xdc2)
 ## Limits
 
 - **All cases share one snapshot.** A target that needs several states takes one session for each.
-- **The snapshot belongs to the session.** NightCrawler does not save it to a file. Every start runs the program up to that point again. For the server above, this takes a few hundredths of a second. [snapshots.md](snapshots.md) describes an idea for snapshots from other tools.
+- **The snapshot belongs to the session.** NightCrawler does not save it to a file. Every start runs the program up to that point again. For the server above, this takes a few hundredths of a second. If NightCrawler cannot run the program that far, let a debugger save the state instead, as [snapshots.md](snapshots.md) shows.
 - **One input per case.** Two buffers, or a file and a buffer, cannot change together.
 - **Arguments beyond the pointer and the length keep the values of the call at the snapshot.** Choose the visit whose other arguments suit you.
 - **A place that ends the case applies to the whole program.** Nothing ends a case that runs in circles except the instruction limit, `--max-instrs`.

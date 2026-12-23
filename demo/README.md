@@ -8,6 +8,8 @@ A second demo, [`demo/targets.sh`](targets/README.md), runs 27 small test progra
 
 A third demo, [`demo/fuzzweek/run.sh`](fuzzweek/run.sh), fuzzes the programs that gamozo fuzzed in and after his Fuzz Week: objdump from binutils 2.24 and 2.34, libtiff 4.0.4 and libxml2 2.9.2, all on RISC-V. It downloads and builds each program once, starts from the small files in [`fuzzweek/seeds`](fuzzweek/seeds), and replays the first report. All four sessions together take about 25 seconds after the build. They need the compiler from `tests/toolchains.sh riscv64-lp64d`.
 
+The directory [`demo/snapshots`](snapshots/README.md) holds code that NightCrawler cannot start by itself: a module of the Linux kernel, firmware for a Cortex-M3 and a Windows library. [docs/snapshots.md](../docs/snapshots.md) stops each of them with a debugger and fuzzes the saved state.
+
 ## The bug
 
 [`target.c`](target.c) reads an image with a palette. A file starts with the magic number `NCIM`, the version 2 and the number of colors, and three bytes per color follow. The program allocates space for 16 colors and never compares the number in the file with that limit, so a file with 17 colors or more writes behind the heap block.

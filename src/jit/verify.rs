@@ -29,18 +29,21 @@ impl Emulator {
             self.jit.as_mut().unwrap().single = round % 2 == 0;
             let result = self.run_generated();
             self.next_event = end;
+            let step = |twin: &mut Self, limit: u64| {
+                let done = twin.translation().and_then(|block| twin.interpret(&block, limit));
+                // Generated code serves functions without an exit, or leaves them to the
+                // caller of this function
+                if done != Err(EmuExit::Call) || result == done && twin.instret == self.instret { return done; }
+                let call = twin.served_at(twin.pc()).unwrap();
+                twin.serve_call(call).map(|()| twin.instret += 1)
+            };
             let mut other = Ok(());
             while other.is_ok() && twin.instret < self.instret {
                 let limit = self.instret - twin.instret;
-                other = twin.translation().and_then(|block| twin.interpret(&block, limit));
-                // Generated code serves allocation functions without an exit
-                if other == Err(EmuExit::HeapCall) {
-                    let call = twin.heap_calls[&(twin.pc() as usize)];
-                    other = twin.heap_call(call).map(|()| twin.instret += 1);
-                }
+                other = step(&mut twin, limit);
             }
             // An exit leaves the instruction unfinished, so it needs one more step
-            if result.is_err() && other.is_ok() { other = twin.translation().and_then(|block| twin.interpret(&block, 1)); }
+            if result.is_err() && other.is_ok() { other = step(&mut twin, 1); }
 
             let context = format!("after {} instructions from {start:#x}", self.instret - base);
             if result != other { panic!("{context}: {result:?} at {:#x} instead of {other:?} at {:#x} {}", self.pc(), twin.pc(), self.describe_last()); }
@@ -50,6 +53,7 @@ impl Emulator {
                 assert!(slot == MXCSR || self.taint.get(slot) == twin.taint.get(slot), "{context}: slot {slot} has undefined bits {:#x} instead of {:#x}",
                     self.taint.get(slot), twin.taint.get(slot));
             }
+            assert!(self.control.taken == twin.control.taken, "{context}: devices took {} bytes instead of {}", self.control.taken, twin.control.taken);
             if let Some(at) = self.memory.first_difference(&twin.memory) { panic!("{context}: memory differs at {at:#x}, {}", self.describe_last()); }
             result?;
         }
@@ -62,8 +66,9 @@ mod tests {
     use super::*;
     use crate::arch::Arch;
     use crate::il::opt::Analysis;
+    use crate::jit::group::{Group, LANES};
     use crate::il::{Builder, Code, Helper, Stop};
-    use crate::mmu::{Perm, PermBit, UninitMode, VirtAddr, PAGE_SIZE, WINDOW_32};
+    use crate::mmu::{Mmu, Perm, PermBit, UninitMode, VirtAddr, FAR_PIECE, PAGE_SIZE, WINDOW_32};
 
     const CODE_PC: u64 = 0x10000;
     const DONE_PC: u64 = 0x10040;
@@ -79,7 +84,17 @@ mod tests {
         retries: Vec<crate::il::Block>,
         setup: impl Fn(&mut Emulator),
     ) -> Result<(), EmuExit> {
-        let mut base = Emulator::new(arch, 1024 * 1024, uninit);
+        compare_block_on(Emulator::new(arch, 1024 * 1024, uninit), block, retries, setup)
+    }
+
+    // The same in the memory of `base`
+    fn compare_block_on(
+        mut base: Emulator,
+        block: crate::il::Block,
+        retries: Vec<crate::il::Block>,
+        setup: impl Fn(&mut Emulator),
+    ) -> Result<(), EmuExit> {
+        let arch = base.arch;
         let rx = Perm(PermBit::Read as u8 | PermBit::Execute as u8);
         base.memory.map(VirtAddr(CODE_PC as usize), PAGE_SIZE, &[], rx).unwrap();
         setup(&mut base);
@@ -162,6 +177,134 @@ mod tests {
         }
     }
 
+    // Accesses to scattered memory around the ends of its pieces, at addresses where
+    // kernels live, and at addresses that share an entry of the lookup table with
+    // memory but hold none
+    #[test]
+    fn scattered_accesses_match() {
+        const PIECE: usize = FAR_PIECE;
+        let rw = Perm(PermBit::Read as u8 | PermBit::Write as u8);
+        // Two pieces in a row, single ones, and the last one of all. Two of them compete
+        // for an entry of the lookup table.
+        let runs = [(0x7F12_3450_0000usize, 1), (0xFFFF_8880_0410_0000, 2), (0xFFFF_C900_0410_0000, 1), (0xFFFF_FFFF_8100_0000, 1),
+            (0xFFFF_FFFF_FFF0_0000, 1)];
+        let pieces: Vec<usize> = runs.iter().flat_map(|&(start, count)| (0..count).map(move |i| start / PIECE + i)).collect();
+        // The last page of the address space stays empty
+        let mapped = |start: usize, count: usize| (count * PIECE).min((usize::MAX - PAGE_SIZE + 1).wrapping_sub(start));
+        let mut found = [0; 2];
+        let mut base = Emulator::over(Arch::Riscv64, Mmu::scattered(PIECE, &pieces, UninitMode::Word).unwrap());
+        for (start, count) in runs { base.memory.map(VirtAddr(start), mapped(start, count), &[0x5A; 64], rw).unwrap(); }
+        let entries = base.memory.table().entries;
+        let places = runs.iter().flat_map(|&(start, count)| {
+            let ends = (0..=count).map(move |i| start.wrapping_add(i * PIECE));
+            ends.chain([start + 0x100, start.wrapping_add(entries * PIECE), start.wrapping_sub(entries * PIECE)])
+        }).chain([PIECE, 1 << 63, usize::MAX - 0xFFF]);
+        for place in places {
+            for (width, delta) in [(8u8, 1), (16, 1), (32, 2), (64, 0), (64, 8), (64, 3)] {
+                let addr = place.wrapping_sub(delta);
+                for kind in 0..3 {
+                    let mut b = Builder::new(64);
+                    b.begin(CODE_PC);
+                    let a = b.get(1);
+                    match kind {
+                        0 => {
+                            let val = b.load(width, a);
+                            b.set(3, val);
+                        }
+                        1 => {
+                            let val = b.get(2);
+                            b.store(width, a, val);
+                        }
+                        _ => {
+                            // One word, and more of them
+                            let size = [8, 48, 128, 200][width.trailing_zeros() as usize - 3];
+                            let end = b.add_c(64, a, size);
+                            b.push(Code::Forget, 64, a, end, 0, 0);
+                        }
+                    }
+                    b.jump(DONE_PC, 0);
+                    let result = compare_block_on(base.fork(), b.finish(CODE_PC, 0), Vec::new(), |emu| {
+                        emu.set_gpr(1, addr as u64);
+                        emu.set_gpr(2, 0x0102_0304_0506_0708);
+                    });
+                    let size = width as usize / 8;
+                    let inside = runs.iter().any(|&(start, count)| addr.wrapping_sub(start) < mapped(start, count)
+                        && addr.wrapping_sub(start) + size <= mapped(start, count));
+                    assert_eq!(result.is_ok(), inside || kind == 2, "kind {kind} w={width} {addr:#x}: {result:?}");
+                    found[inside as usize] += 1;
+                }
+            }
+        }
+        assert!(found.iter().all(|&count| count > 100), "{found:?}");
+    }
+
+    // The code for new stack frames tests several words at once. Whatever a frame covers,
+    // and wherever it begins and ends, it must leave the same behind as the interpreter,
+    // for lanes that run together and for those that run alone.
+    #[test]
+    fn new_stack_frames_of_a_group_match_interpreter() {
+        const SIZE: usize = 512;
+        const PIECE: usize = FAR_PIECE;
+        let [read, write, raw, execute] = [PermBit::Read, PermBit::Write, PermBit::ReadAfterWrite, PermBit::Execute].map(|bit| bit as u8);
+        for scattered in [false, true] {
+            let mut emu = if !scattered { Emulator::new(Arch::Riscv64, 1 << 20, UninitMode::Word) } else {
+                Emulator::over(Arch::Riscv64, Mmu::scattered(1 << 20, &[5, 6], UninitMode::Word).unwrap())
+            };
+            let at = if scattered { 6 * PIECE } else { 0x20000 };
+            for block in [at - PAGE_SIZE, at] { emu.memory.map(VirtAddr(block), PAGE_SIZE, &[1; PAGE_SIZE], Perm(read | write)).unwrap(); }
+            // sub sp, sp, a1; ecall, once for each lane
+            let code: Vec<u8> = [0x40B1_0133u32, 0x73].repeat(LANES).into_iter().flat_map(u32::to_le_bytes).collect();
+            emu.memory.map(VirtAddr(CODE_PC as usize), PAGE_SIZE, &code, Perm(read | execute)).unwrap();
+            emu.engine = EngineKind::Jit;
+            let mut group = Group::new(&emu);
+            // Generated code without a group has a thunk of its own
+            let mut plain = emu.fork();
+            let mut single = emu.fork();
+            single.engine = EngineKind::Interpreter;
+            let mut rng = nightcrawler::Rng::new_with_seed(11);
+            let mut pick = |n: usize| (rng.rng() >> 8) % n;
+            for round in 0..3000 {
+                group.reset(&emu);
+                // Most memory is open or fresh, as below a stack pointer
+                let odd = pick(3) == 0;
+                let mut states = Vec::new();
+                for _ in 0..pick(40) {
+                    let grain = [1, 4, 8, 8, 32, 64][pick(6)];
+                    let (start, size) = (pick(SIZE / grain) * grain, (pick(4) + 1) * grain);
+                    let state = [read | write, write | raw, write, read, 0, execute | read | write][pick(if odd { 6 } else { 2 })];
+                    states.push((at - SIZE / 2 + start, size, Perm(state), [LANES, LANES, pick(LANES)][pick(3)]));
+                }
+                let grain = [1, 4, 4, 8, 8][pick(5)];
+                let (end, size) = (at - SIZE / 2 + pick(SIZE / grain) * grain, [0, 1, 2, 3, 4, 5, 8, 16, 31, 40][pick(10)] * grain);
+                let alone = round % 2;
+                let init = |emu: &mut Emulator, lane: usize| {
+                    // Writes make the blocks known to a reset. Some rounds leave them out.
+                    if round % 5 != 0 { emu.memory.write_from(VirtAddr(at - SIZE / 2), &[lane as u8; SIZE]).unwrap(); }
+                    for &(start, size, perm, only) in &states {
+                        if only == LANES || only == lane { emu.memory.set_perms(VirtAddr(start), size, perm).unwrap(); }
+                    }
+                    emu.set_gpr(2, end as u64);
+                    emu.set_gpr(11, size as u64);
+                    emu.set_pc(CODE_PC + (alone * lane * 8) as u64);
+                };
+                for (i, lane) in group.lanes.iter_mut().enumerate() { init(lane, i); }
+                assert_eq!(group.run(|_, _, exit| Some(exit)), std::array::from_fn(|_| EmuExit::Syscall));
+                for (i, lane) in group.lanes.iter().enumerate() {
+                    single.reset(&emu);
+                    init(&mut single, i);
+                    assert_eq!(single.run(), EmuExit::Syscall);
+                    let what = format!("scattered {scattered}, alone {alone}, lane {i}: {size} bytes below {end:#x}, {states:x?}");
+                    assert_eq!(lane.memory.first_difference(&single.memory), None, "{what}");
+                    assert_eq!(lane.regs.save(), single.regs.save(), "{what}");
+                    plain.reset(&emu);
+                    init(&mut plain, i);
+                    assert_eq!(plain.run(), EmuExit::Syscall);
+                    assert_eq!(plain.memory.first_difference(&single.memory), None, "without a group, {what}");
+                }
+            }
+        }
+    }
+
     // Part C: dominating permission checks across load/load, load/store,
     // store/store, store/load, Forget, and a helper that unmaps memory.
     #[test]
@@ -188,7 +331,7 @@ mod tests {
             assert!(info.checked[v1 as usize] && !info.checked[v2 as usize]);
             for addr in [near, far] {
                 let res = compare_block(Arch::Riscv64, UninitMode::Word,
-                    crate::il::Block { pc: block.pc, mode: block.mode, ops: block.ops.clone(), helpers: Vec::new(), insns: block.insns, reads: block.reads, writes: block.writes },
+                    block.clone(),
                     Vec::new(),
                     |emu| {
                         emu.memory.reach(VirtAddr(addr), PAGE_SIZE).unwrap();

@@ -1,6 +1,6 @@
 # Roadmap
 
-**Status:** Branch `main` holds all six steps, the [profile of the whole system](#profile-of-the-whole-system) and three later rounds: [most instructions in vector code](#most-instructions-in-vector-code), [groups in everyday use](#groups-in-everyday-use) and [fewer misses on test programs](#fewer-misses-on-test-programs). The second of them also added [snapshots at any place](harness.md). Branch `trace-jit` adds a fourth round, [tracing in translated code](#tracing-in-translated-code). Steps 3 and 4 miss their speed targets on real programs. The fourth round reached its own, ten times the interpreter's speed, in one set of measurements, but three later sets gave about eight times. Its probe budget also costs `SimpleCmpTest` 10 to 142 cases on four guests. The measurements of step 6 speak against all three of its ideas. No step is open.
+**Status:** Branch `main` holds all six steps, the [profile of the whole system](#profile-of-the-whole-system) and three later rounds: [most instructions in vector code](#most-instructions-in-vector-code), [groups in everyday use](#groups-in-everyday-use) and [fewer misses on test programs](#fewer-misses-on-test-programs). The second of them also added [snapshots at any place](harness.md). Branch `trace-jit` adds a fourth round, [tracing in translated code](#tracing-in-translated-code), and branch `long-cases` a fifth, [long cases](#long-cases), together with [snapshots from debuggers](snapshots.md), and a sixth, [gaps to AVX-512](#gaps-to-avx-512). Steps 3 and 4 miss their speed targets on real programs. The fourth round reached its own, ten times the interpreter's speed, in one set of measurements, but three later sets gave about eight times. Its probe budget also costs `SimpleCmpTest` 10 to 142 cases on four guests. The measurements of step 6 spoke against all three of its ideas, but the sixth round found a form of register coverage that pays on state machines. No step is open.
 
 NightCrawler runs programs for RISC-V, ARM, x86 and MIPS, each with 32 and 64 bits, on an interpreter and a scalar JIT. The work ahead makes it faster. Six steps lead there, in this order, and each one ends with numbers that a command can check.
 
@@ -179,7 +179,7 @@ The first version of the window made 32-bit guests up to 40% slower. Its permiss
 
 The directive names three ideas and asks for a measurement before each one: coverage from comparisons, coverage from registers that differ between lanes, and snapshot memory as a constant. I built a trial version of each on the interpreter, in a branch that never joins this one, and measured what it would gain.
 
-**Outcome.** None of the three pays on the two real programs, so the fuzzer keeps edge coverage and ordinary loads.
+**Outcome.** None of the three pays on the two real programs, so the fuzzer keeps edge coverage and ordinary loads. Two of the signals later became options for programs that need them: [`--value-profile`](#fewer-misses-on-test-programs) and [`--register-coverage`](#gaps-to-avx-512).
 
 ### Coverage from comparisons and registers
 
@@ -553,6 +553,148 @@ On the demo programs, the sessions trace few instructions, so translating trace 
 - **Cheaper trace translation.** Translation is now the largest cost of tracing, and a run-count threshold did not lower it.
 - **Probes that do not delay other programs.** Each probe counts as a case, so the larger budget costs `SimpleCmpTest` 10 to 142 cases on four guests. A budget that grows only while probes keep finding progress could avoid that.
 - **Order of examination.** The `SimpleCmpTest` results above suggest that examining entries in another order could pay off on some programs.
+
+## Long cases
+
+The JSON parser ran far ahead of the QEMU mode of AFL++, while on libtiff and libxml2 it led by a factor of 1.6 at best. This round looked for the cause. It started from commit `49b153b` on branch `trace-jit`.
+
+**Outcome.** Most of the difference comes from the work itself. A case of the JSON parser takes 1,500 to 4,000 instructions, one of libxml2 26,000, and one of libtiff 66,000 or more. Everything that NightCrawler saves around a case, such as a new process or a system call, weighs less the longer the case runs. Waste caused the rest. Without it, the same sessions run 14% to 83% faster.
+
+### Where the time went
+
+The profiles come from x86-64 builds of libtiff and libxml2, with the scalar JIT:
+
+| Cause | Evidence | Change |
+| --- | --- | --- |
+| Resets restored blocks that no longer changed | libtiff restored about 1,500 blocks after each case, and 250 of them had changed. That took 14% of its time | A block that stays the same in three resets leaves the list. The heap of a case goes back to zeros as a whole |
+| Each `call` and `push` marked its own piece of the stack as unwritten | 13% of the time in libxml2 and 15% in libtiff | One mark covers the start of a function, and a short routine handles the 128 bytes below a `call` |
+| Undefined bits in registers that nobody reads | 40% of the instructions in libxml2 ran with such bits in the upper halves of XMM registers, and every block looked them up in a table | Each block tests one flag, and only blocks that use vector registers test the flag for those |
+| Vector code of glibc left translated code | `strlen` and `memcpy` read bytes that nobody wrote, so the interpreter repeated them at about 250 cycles per instruction. That took 13% of the time in libxml2 | NightCrawler serves [25 functions](../README.md#string-functions) itself |
+| Heap calls | 8% in libxml2, at 420 cycles per call | A table by address replaces the hash map, and generated code calls the function without a detour through the engine |
+
+Serving the string functions also removed false reports: a session on libxml2 with 40,000 cases reported 616 reads of undefined memory before, and 8 after.
+
+One cost remains. Translated code for x86-64 guests takes about 33 bytes per guest instruction on the common path. libxml2 walks through so much of it that the processor waits for instructions, at 7 cycles for each against 3 in libtiff.
+
+### Speed
+
+Old and new sessions of one minute ran side by side, with three seeds for each program and `--engine auto`. The figures are medians in cases per second, and the gain is the median of the three pairs:
+
+| Program | Before | After | Gain |
+| --- | --- | --- | --- |
+| JSON parser, x86-64 | 105,607 | 153,666 | 46% |
+| libtiff, x86-64 | 5,420 | 9,939 | 83% |
+| libxml2, x86-64 | 5,069 | 9,143 | 81% |
+| JSON parser, RISC-V | 143,564 | 175,752 | 21% |
+| libtiff, RISC-V | 6,897 | 10,849 | 56% |
+| libxml2, RISC-V | 9,177 | 10,457 | 14% |
+
+RISC-V gains less, because two of the causes above belong to x86-64: the undefined halves of XMM registers and the vector code of glibc.
+
+### Against AFL++
+
+AFL++ 5.04a ran on the same cores, with the same seeds, for one minute per session. On x86-64 it used its fastest setup, persistent mode with CMPLOG. Its QEMU has no persistent mode for RISC-V, so the fork server ran there. Both tools start each case at the same function. The lead compares medians in cases per second. `afl-showmap` counted the edges of both corpora with the same instrumentation:
+
+| Program | AFL++ | Lead before | Lead after | Edges of AFL++ | Edges before | Edges after |
+| --- | --- | --- | --- | --- | --- | --- |
+| JSON parser, x86-64 | 15,717 | 6.7 | 9.8 | 323 | 322 | 322 |
+| libtiff, x86-64 | 3,382 | 1.6 | 2.9 | 4,017 | 4,568 | 4,962 |
+| libxml2, x86-64 | 4,865 | 1.04 | 1.9 | 9,463 | 10,696 | 12,525 |
+| JSON parser, RISC-V | 1,055 | 136 | 167 | 285 | 337 | 337 |
+| libtiff, RISC-V | 649 | 10.6 | 16.7 | 3,590 | 4,901 | 4,923 |
+| libxml2, RISC-V | 582 | 15.8 | 18 | 8,479 | 12,130 | 12,541 |
+
+NightCrawler checks every access to memory during these cases, and AFL++ in this setup does not.
+
+### Groups
+
+Vectors do not close this gap on AVX2, although they run four machines on one core. On libtiff, one step of a group costs 9 cycles, or 2.3 for each lane, against 3.3 for an instruction of the scalar JIT. Even lanes that never part would therefore gain a factor of 1.4 only. About half of the instructions run in lanes that travel alone, at 5.9 cycles each. The sum of both leaves groups behind single runs:
+
+| Program | Scalar JIT | Vector groups | `auto` |
+| --- | --- | --- | --- |
+| JSON parser, x86-64 | 189,415 | 156,451 | 185,731 |
+| libtiff, x86-64 | 13,045 | 8,313 | 12,234 |
+| libxml2, x86-64 | 13,499 | 9,816 | 13,117 |
+| JSON parser, RISC-V | 187,657 | 153,381 | 175,787 |
+| libtiff, RISC-V | 15,667 | 10,120 | 14,541 |
+| libxml2, RISC-V | 20,482 | 15,733 | 19,779 |
+
+The figures count cases per second, with six sessions at a time. Every build ran at about half of these speeds when I measured the final one, and its groups reached 0.52 to 0.72 of the JIT. This round made the groups faster too, by up to 12% on libtiff, but the scalar JIT gained more. Groups keep their place on loops that treat every input alike, where they reach 2.5 times the speed of the JIT ([vector.md](vector.md#results)).
+
+AVX-512 would change this calculation. It offers eight lanes, masks on every instruction, and twice the registers. The development machine lacks it, so nobody can test such code here.
+
+### Snapshots from debuggers
+
+This round also added [snapshots of other machines](snapshots.md): Linux programs and kernels, firmware, and Windows code. Their memory lies at scattered addresses, and three changes made it fast:
+
+- **A table without tags.** All accesses of a kernel would fail the bounds check of the flat window. Generated code therefore looks each piece of 1 MiB up in a small table first. An entry that belongs to another address leads behind the end of the storage, where the usual bounds check stops the access. libtiff on RISC-V spends 3.5 cycles per instruction that way, against 2.7 in a flat window.
+- **A fold of the address.** Kernels place their regions at round addresses, so the code, the stack and the heap all competed for the same entries, and slow accesses took 45% of the time. If the pieces of a snapshot clash, generated code now mixes higher bits of the address into the index with two more instructions.
+- **One lookup for four lanes.** The tables of all lanes stay equal, so a group looks an address up once if its lanes agree on it.
+
+The fold gave these speeds on the scalar JIT, in cases per second:
+
+| Target | Before | After | Factor |
+| --- | --- | --- | --- |
+| `x509_cert_parse`, Linux on AArch64 | 7,348 | 20,917 | 2.8 |
+| `x509_cert_parse`, Linux on RISC-V | 4,852 | 16,208 | 3.3 |
+| Module with planted mistakes, Linux on x86-64 | 251,894 | 515,358 | 2.0 |
+
+On these kernels, groups come closer to the JIT than on ordinary programs, with 0.79 to 0.90 of its speed.
+
+Linux on MIPS lets programs run their stacks. Every store to the stack therefore counted as a change of the code, and NightCrawler translated the program again and again. User programs now follow the rule for firmware: only code from the snapshot runs, unless `target` says `writes-code`. A captured test program for `mipsel` went from about 570 to 9,226 cases per second.
+
+Firmware gained from two more changes:
+
+- **Devices in translated code.** Every access to a register of a device used to fall back to the interpreter, at 1,700 cycles each. That took 40% to 60% of a session. The slow path of translated code now answers such accesses itself. One kind of access still goes to the interpreter: a read of the input by an instruction that may have to run twice, because the second run would take further bytes.
+- **Blocks for empty memory.** Zeros are harmless instructions on ARM and MIPS, so a corrupt jump into empty flash runs through all of it. Each of these runs started at another offset and needed about 2,000 new blocks. Long blocks now end at round addresses there, and all runs share them.
+
+| Firmware | Before | After | Factor |
+| --- | --- | --- | --- |
+| Example board, Cortex-M3 | 41,792 | 223,522 | 5.3 |
+| Test program in RAM, AArch64 | 149,970 | 292,835 | 2.0 |
+| Test program in RAM, RISC-V | 149,236 | 277,073 | 1.9 |
+
+### Left for later
+
+- **Smaller code.** Stores that accept new and written memory on one path, and shorter encodings for the flags of x86, would shrink the common path.
+- **A faster check of large snapshots.** `--engine verify` compares all memory of a machine after each stretch, which takes most of its time there.
+
+## Gaps to AVX-512
+
+[avx512.md](avx512.md) explains why gamozolabs' emulator for AVX-512 beats the vector engine of this project. This round closed the gaps that do not depend on the instruction set. It started from the state of the round before, on branch `long-cases`.
+
+**Outcome.** Groups run 51% faster on parsers, on average over twelve pairs of program and architecture, and 2.8 times as fast on 15 pairs with uniform loops. Single runs gained 17% on the parsers. The ratio between groups and single runs rose from 0.66 to 0.85 on parsers and from 0.94 to 2.30 on loops. [vector.md](vector.md#results) holds the tables. The target of 1.5 stays out of reach on parsers.
+
+### What changed
+
+| Change | Reason | Gain |
+| --- | --- | --- |
+| **One pass for four calls** (`src/jit/serve.rs`) | `malloc`, `memcpy` and their relatives ran once per lane. SHA-256 made 64 overlapping copies per block that way | SHA-256 in groups 14 to 18 times as fast, parsers in groups 11% to 41% |
+| **Chains** (`src/jit/chain.rs`) | Vector code ran single blocks, with checks at the top of each and all registers in memory | Loops 9% to 74%, parsers 2% to 8% |
+| **Loads that may carry undefined bits** (`src/il/carried.rs`) | A `pop` of a register that the caller never set sent every lane to the interpreter or out of vector code | libtiff on x86-64: 46% in single runs, 26% in groups |
+| **Pages that wait for their first access** (`src/mmu.rs`) | Large blocks received permissions for every byte, although programs touch a few pages | libtiff 7% to 54%, and over 60 times as many cases on a target with blocks of 8 MiB |
+| **Heap memory behind the arena** (`src/mmu.rs`) | Blocks that did not fit into the arena went through the list of changed blocks | Part of the row above |
+| **Cheaper lone lanes** (`src/jit/scalar.rs`) | The place of an address took five instructions, and slots of registers had long encodings | libtiff and libxml2 in groups 3% to 7% |
+| **Resets that ask each lane** (`src/mmu.rs`) | A page that one lane never asked for counted as touched. libtiff on RISC-V wiped 121 KB per group instead of 23 KB | libtiff in groups 11% to 31%, together with the next row |
+| **One signature for four lanes** (`src/coverage.rs`) | Shortening a new entry scanned all counters edge by edge, once per lane | |
+| **Register coverage** (`src/differ.rs`) | Nothing compared the lanes | Three locks of `bench/stages.c` open that no other signal opens |
+
+### What did not pay off
+
+- **Eight lanes of 32 bits.** A model with recorded paths predicts 14% less speed without masks. With masks, short sessions would gain 12%, and sessions that mostly mutate would lose 10%.
+- **Masks from three lanes on.** They would gain 4% at first, lose 3% later, and carry one parser across the line, by 1%.
+- **Chains for every hot path.** They covered most steps of the parsers and gained nothing. Only closed loops pay for their translation.
+- **Shared access checks inside a block.** Compilers leave too few checks that could share one.
+- **Equal heap addresses in all lanes.** They would save 2% at most in libxml2, and nothing elsewhere.
+- **One event for each register and place.** This form of register coverage opened nothing that edges miss.
+
+### Left for later
+
+- **The x87 unit.** Its instructions run in helpers. Floating point on i386 therefore reaches 51 cases per second on `bench/groups/floats.c`, against 6,600 on 32-bit ARM. libtiff on i386 spends 23% of its time there.
+- **Register checks that retire.** The checks of `--register-coverage` take up to 21% of the speed, because they look for new values and never finish. A check without news for a long time could leave the code, at the risk of missing a later value. Nobody has measured the gain or the loss. The change would not return all of the edges that the option costs, because its queue also takes cases from the rest of the session.
+- **Work of one lane in a group.** If a single lane frees a large block, that costs four to six times as much as in a single run.
+- **The solver's share.** In sessions of a minute, libtiff for x86-64 found 24% more edges without the solver, and libxml2 15% more. Each of five seeds agreed. A better rule for its share could keep both strengths.
+- **An AVX-512 back end.** It needs a machine that runs one.
 
 ## Measurements
 

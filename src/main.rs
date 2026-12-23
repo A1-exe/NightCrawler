@@ -1,6 +1,7 @@
 pub mod arch;
 pub mod arm;
 pub mod coverage;
+pub mod differ;
 pub mod emu;
 pub mod files;
 pub mod fuzz;
@@ -12,6 +13,7 @@ pub mod il;
 pub mod jit;
 pub mod lift;
 pub mod loader;
+pub mod machine;
 pub mod mips;
 pub mod mmu;
 pub mod mutate;
@@ -19,6 +21,7 @@ pub mod pace;
 pub mod profile;
 pub mod riscv;
 pub mod routines;
+pub mod snapshot;
 pub mod softfloat;
 pub mod state;
 pub mod sys;
@@ -30,9 +33,11 @@ use arch::Arch;
 use emu::{EmuExit, EngineKind, Emulator};
 use files::FileType;
 use harness::Harness;
-use mmu::UninitMode;
+use machine::{Kind, System};
+use mmu::{Mmu, UninitMode};
 use nightcrawler::allowed_cores;
 use profile::Activity;
+use snapshot::Snapshot;
 use sys::handle_sys;
 
 use std::collections::HashSet;
@@ -43,11 +48,16 @@ const DEFAULT_PROGRAM: &str = "./test_overflow";
 
 const USAGE: &str = "\
 Usage: nightcrawler [fuzz|run] [options] [program [args...]]
+       nightcrawler [fuzz|run] [options] <snapshot directory>
 
 Commands:
   fuzz   Feed random input to the program (default)
   run    Run the program once, connected to this terminal. With --snapshot,
          --input or --until, it runs one case, with stdin as the input
+
+A snapshot directory holds the state of a process, a kernel, firmware or a
+Windows program that a debugger stopped. tools/capture.py and
+tools/windows_dump.py write such directories, and docs/snapshots.md shows how.
 
 Options:
   --uninit <off|word|precise|strict>
@@ -55,6 +65,8 @@ Options:
                               (default: word)
   --heap <on|off>             Check malloc, free and accesses to the heap
                               (default: on)
+  --strings <native|guest>    Serve functions such as memcpy and strlen with
+                              exact checks (default), or run the program's own
   --divide-by-zero <fault|value>
                               What an integer division by zero does where the
                               processor does not trap, as on RISC-V, AArch64,
@@ -63,6 +75,13 @@ Options:
   --value-profile <on|off>    Count how many bytes the operands of a branch on
                               equality have in common, as coverage that guides
                               the fuzzer towards magic values (default: off)
+  --register-coverage <off|on|n>
+                              Also keep inputs that do something new to a
+                              register in which the inputs of a group differ:
+                              the first n values at a place (on: 16), then a
+                              new lowest or highest value (default: off)
+  --solver <on|off>           Trace new inputs and solve the comparisons that
+                              they met (default: on)
   --sysroot <dir>             Root directory for the guest's shared libraries
                               (default: the first that exists of the host's
                               cross-compiler directories for the architecture)
@@ -127,8 +146,11 @@ pub struct Options {
     fuzz: bool,
     uninit: UninitMode,
     check_heap: bool,
+    serves_strings: bool,
     divide_faults: bool,
     value_profile: bool,
+    register_coverage: Option<usize>,
+    solver: bool,
     strace: bool,
     sysroot: Option<String>,
     engine: Option<EngineKind>,
@@ -174,8 +196,11 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Options, String>
         fuzz: true,
         uninit: UninitMode::Word,
         check_heap: true,
+        serves_strings: true,
         divide_faults: true,
         value_profile: false,
+        register_coverage: None,
+        solver: true,
         strace: false,
         sysroot: None,
         engine: None,
@@ -227,12 +252,24 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Options, String>
                 _ => return Err(format!("unknown uninit mode '{val}'")),
             },
             "--heap" => opts.check_heap = switch(&arg, val)?,
+            "--strings" => opts.serves_strings = match val.as_str() {
+                "native" => true,
+                "guest" => false,
+                _ => return Err(format!("{arg} needs 'native' or 'guest', got '{val}'")),
+            },
             "--divide-by-zero" => opts.divide_faults = match val.as_str() {
                 "fault" => true,
                 "value" => false,
                 _ => return Err(format!("{arg} needs 'fault' or 'value', got '{val}'")),
             },
             "--value-profile" => opts.value_profile = switch(&arg, val)?,
+            "--register-coverage" => opts.register_coverage = match val.as_str() {
+                "off" => None,
+                "on" => Some(differ::LIMIT),
+                _ => Some(val.parse().ok().filter(|limit| (1..=256).contains(limit))
+                    .ok_or_else(|| format!("{arg} needs 'on', 'off' or a number from 1 to 256, got '{val}'"))?),
+            },
+            "--solver" => opts.solver = switch(&arg, val)?,
             "--strace" => opts.strace = switch(&arg, val)?,
             "--profile" => match val.as_str() {
                 "off" => {}
@@ -266,6 +303,9 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Options, String>
             _ => return Err(format!("unknown option '{arg}'")),
         }
     }
+    if opts.register_coverage.is_some() && !matches!(opts.engine, None | Some(EngineKind::Auto | EngineKind::Vector | EngineKind::VerifyVector)) {
+        return Err("--register-coverage compares the inputs of a group, so it needs the engine 'auto', 'vector' or 'verify-vector'".to_string());
+    }
     if opts.command.is_empty() {
         opts.command.push(DEFAULT_PROGRAM.to_string());
     }
@@ -286,23 +326,37 @@ fn main() {
         std::process::exit(1);
     }
 
+    let outside = snapshot::is_snapshot(&opts.command[0]).then(|| Snapshot::open(&opts.command[0]).unwrap_or_else(|e| fail(e)));
+    if outside.is_some() && opts.command.len() > 1 { fail(format!("a snapshot takes no arguments, and options stand in front of it: {}", opts.command[1..].join(" "))); }
     // Whether this process runs one case instead of a whole session or program
-    let single = !opts.fuzz && (opts.snapshot.is_some() || opts.input.is_some() || opts.until.is_some());
+    let single = !opts.fuzz && (outside.is_some() || opts.snapshot.is_some() || opts.input.is_some() || opts.until.is_some());
     let stdin = if opts.fuzz || single { FileType::FuzzInput } else { FileType::HostInput };
-    let load = || -> Result<Emulator, EmuExit> {
-        let program = loader::inspect(&opts.command[0])?;
-        // Images linked above 1 GiB on 64-bit guests live in far memory so they
-        // do not inflate the flat window.
-        let start = if program.arch.register_bits() == 64 && program.end > 1 << 30 { 0x10_0000 } else { program.end };
-        let mut emu = Emulator::new(program.arch, start + opts.memory * 1024 * 1024, opts.uninit);
-        let sysroot = opts.sysroot.clone().or_else(|| program.arch.sysroots().into_iter().next()).unwrap_or_default();
+    let configure = |emu: &mut Emulator| {
+        let sysroot = opts.sysroot.clone().or_else(|| emu.arch.sysroots().into_iter().next()).unwrap_or_default();
         emu.sysroot = std::fs::canonicalize(&sysroot).map_or(sysroot, |dir| dir.to_string_lossy().into_owned());
         emu.echo = !opts.fuzz;
         emu.check_heap = opts.check_heap;
+        emu.serves_strings = opts.serves_strings;
         emu.divide_faults = opts.divide_faults;
         emu.value_profile = opts.value_profile;
+        emu.register_coverage = opts.register_coverage;
         emu.strace = opts.strace;
         emu.engine = opts.engine.unwrap_or(EngineKind::Auto);
+    };
+    let load = || -> Result<Emulator, EmuExit> {
+        if let Some(outside) = &outside {
+            return outside.load(opts.memory * 1024 * 1024, opts.uninit, configure).map_err(EmuExit::LoadError);
+        }
+        let program = loader::inspect(&opts.command[0])?;
+        // Images linked above 1 GiB on 64-bit guests live in scattered memory, so
+        // they do not inflate the flat window.
+        let room = opts.memory * 1024 * 1024;
+        let mut emu = if program.arch.register_bits() == 64 && program.end > 1 << 30 {
+            Emulator::over(program.arch, Mmu::scattered(0x10_0000 + room, &program.pieces, opts.uninit)?)
+        } else {
+            Emulator::new(program.arch, program.end + room, opts.uninit)
+        };
+        configure(&mut emu);
         // Resolve library functions at the start, not at their first call. That
         // call comes after the snapshot, so every case would repeat the work.
         emu.load(&opts.command[0], &opts.command, &["LD_BIND_NOW=1".to_string()], stdin)?;
@@ -316,7 +370,16 @@ fn main() {
         std::process::exit(1);
     });
 
-    let harness = Harness::parse(emu.arch, opts.snapshot.as_deref(), opts.input.as_deref(), opts.until.as_deref())
+    let settings = outside.as_ref().map(|outside| &outside.settings);
+    let option = |own: &Option<String>, saved: fn(&snapshot::Settings) -> &Option<String>| own.clone().or_else(|| settings.and_then(|settings| saved(settings).clone()));
+    // Only Linux programs ask for their input with system calls that we serve
+    let waits = outside.as_ref().is_none_or(|outside| outside.kind == Kind::User && outside.system == System::Linux)
+        && !option(&opts.input, |settings| &settings.input).is_some_and(|input| outside.is_some() && input.contains('='));
+    let [start, input, until] = [
+        option(&opts.snapshot, |settings| &settings.snapshot), option(&opts.input, |settings| &settings.input),
+        option(&opts.until, |settings| &settings.until),
+    ];
+    let harness = Harness::parse(&emu, waits, start.as_deref(), input.as_deref(), until.as_deref())
         .unwrap_or_else(|e| {
             eprintln!("nightcrawler: {e}");
             std::process::exit(2);
@@ -356,7 +419,7 @@ pub fn settle(
     emu: &mut Emulator,
     exit: EmuExit,
     stop: impl Fn(&Emulator) -> bool,
-    mut on_uninit: impl FnMut(&mut Emulator, &EmuExit),
+    mut on_report: impl FnMut(&mut Emulator, &EmuExit),
 ) -> Option<EmuExit> {
     let exit = match exit {
         EmuExit::Arrived if emu.ends_at_mark() => return Some(EmuExit::Arrived),
@@ -377,9 +440,17 @@ pub fn settle(
         }
         exit => exit,
     };
-    if !matches!(exit, EmuExit::UninitFault(_) | EmuExit::UninitUse(_)) { return Some(exit); }
-    on_uninit(emu, &exit);
-    emu.accept_uninit(&exit);
+    match exit {
+        EmuExit::UninitFault(_) | EmuExit::UninitUse(_) => {
+            on_report(emu, &exit);
+            emu.accept_uninit(&exit);
+        }
+        EmuExit::Warning(_) => {
+            on_report(emu, &exit);
+            emu.pass_warning();
+        }
+        exit => return Some(exit),
+    }
     None
 }
 
@@ -387,16 +458,17 @@ pub fn settle(
 // ends the run early by returning true.
 //
 // A read of uninitialized memory does not end the run. It may be harmless, and
-// stopping there would hide every real crash behind it. `on_uninit` receives the
-// fault, then the guest repeats the instruction.
+// stopping there would hide every real crash behind it. `on_report` receives the
+// fault, then the guest repeats the instruction. A warning of a kernel works the
+// same way.
 pub fn run_guest(
     emu: &mut Emulator,
     stop: impl Fn(&Emulator) -> bool,
-    mut on_uninit: impl FnMut(&mut Emulator, &EmuExit),
+    mut on_report: impl FnMut(&mut Emulator, &EmuExit),
 ) -> EmuExit {
     loop {
         let exit = emu.run();
-        if let Some(done) = settle(emu, exit, &stop, &mut on_uninit) { return done; }
+        if let Some(done) = settle(emu, exit, &stop, &mut on_report) { return done; }
     }
 }
 
@@ -404,6 +476,7 @@ pub fn run_guest(
 fn run_once(emu: &mut Emulator) -> i32 {
     const SIGILL: i32 = 4;
     const SIGTRAP: i32 = 5;
+    const SIGABRT: i32 = 6;
     const SIGBUS: i32 = 7;
     const SIGFPE: i32 = 8;
     const SIGKILL: i32 = 9;
@@ -413,7 +486,7 @@ fn run_once(emu: &mut Emulator) -> i32 {
     let exit = run_guest(emu, |_| false, |emu, fault| {
         let pc = emu.pc();
         if seen.insert(pc) {
-            eprintln!("nightcrawler: warning: {fault:x?} at pc {}", emu.location());
+            eprintln!("nightcrawler: warning: {} at pc {}", fault.describe(emu.arch), emu.location());
         }
     });
     let signal = match exit {
@@ -429,9 +502,10 @@ fn run_once(emu: &mut Emulator) -> i32 {
         EmuExit::Misaligned(_) if !matches!(emu.arch, Arch::X86_64 | Arch::I386) => SIGBUS,
         EmuExit::DivideError(_) => SIGFPE,
         EmuExit::Timeout | EmuExit::Deadlock => SIGKILL,
+        EmuExit::Abort(_) => SIGABRT,
         _ => SIGSEGV,
     };
-    eprintln!("nightcrawler: {} at pc {}", exit.describe(emu.arch), emu.location());
+    eprintln!("nightcrawler: {} at pc {}", exit.describe(emu.arch), emu.location_of(&exit));
     128 + signal
 }
 

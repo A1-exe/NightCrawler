@@ -52,7 +52,8 @@ pub fn rdtsc(emu: &mut Emulator, [with_id, ..]: [u64; 3]) -> Result<(), EmuExit>
     let time = emu.instret;
     emu.regs.set(0, time & 0xFFFF_FFFF);
     emu.regs.set(2, time >> 32);
-    if with_id != 0 { emu.regs.set(1, 0); }
+    // The number of the processor is zero, unless a snapshot says otherwise
+    if with_id != 0 { emu.regs.set(1, emu.control.get(crate::machine::TIME_STAMP_AUX).unwrap_or(0)); }
     Ok(())
 }
 
@@ -83,7 +84,7 @@ const MASKS: u64 = 0x1F80;
 
 fn mxcsr(emu: &Emulator) -> u64 { emu.regs.get(MXCSR) & !emu.regs.get(FPCR) & 0xFFFF }
 
-fn set_mxcsr(emu: &mut Emulator, val: u64) {
+pub fn set_mxcsr(emu: &mut Emulator, val: u64) {
     emu.regs.set(MXCSR, val & 0xFFFF | MASKS);
     emu.regs.set(FPCR, !val & MASKS);
 }

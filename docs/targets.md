@@ -6,7 +6,7 @@ All figures count cases per second on one core of a Ryzen 7 5800X. Unless a tabl
 
 ## 1. Leave out vector extensions
 
-NightCrawler translates scalar instructions into machine code. Most instructions of the RISC-V vector extension run in Rust functions instead, one call at a time. The hash function below runs seven times slower because of that, and groups suffer as much as single runs.
+NightCrawler translates scalar instructions into machine code. Most instructions of the RISC-V vector extension run in Rust functions instead, one call at a time. The hash function below runs 13 times slower because of that, and groups lose even more.
 
 Recent versions of Ubuntu compile for the RVA23 profile, which includes that extension. The compiler then uses it wherever a loop allows, even at `-O2`. One flag prevents this:
 
@@ -16,9 +16,9 @@ riscv64-linux-gnu-gcc -O2 -march=rv64gc -o program program.c
 
 | `bench/groups/sha256.c`, 64 bytes of input | JIT | Groups |
 | --- | --- | --- |
-| Ubuntu's default | 1,020 | 1,030 |
-| `-march=rv64gc`, Ubuntu's C library | 7,240 | 19,510 |
-| Compiler and C library for rv64gc | 8,030 | 19,810 |
+| Ubuntu's default | 990 | 1,040 |
+| `-march=rv64gc`, Ubuntu's C library | 12,770 | 33,570 |
+| Compiler and C library for rv64gc | 13,280 | 32,140 |
 
 **The C library counts as well.** The flag affects your own code only, and `strlen` or `memcpy` come from the library. `tests/rv64gc_sysroot.sh` builds GCC and glibc for plain rv64gc:
 
@@ -58,20 +58,21 @@ Do not replace `malloc` with an allocator of your own, such as one that hands ou
 
 ## What suits groups
 
-`--engine auto`, the default, measures single runs against groups of four inputs and uses whatever runs faster. You need not decide. It still helps to know what groups like, because the difference reaches a factor of 2.5:
+`--engine auto`, the default, measures single runs against groups of four inputs and uses whatever runs faster. You need not decide. It still helps to know what groups like, because the difference reaches a factor of 2.8 on RISC-V, and [more than 4](vector.md#results) on 32-bit targets:
 
 | Program | JIT | Groups | Ratio |
 | --- | --- | --- | --- |
-| SHA-256 | 8,110 | 20,440 | 2.52 |
-| Integer arithmetic | 10,340 | 21,780 | 2.11 |
-| Floating point | 8,860 | 15,170 | 1.71 |
-| CRC-32, bit by bit | 6,530 | 8,890 | 1.36 |
-| CRC-32 with a table | 29,590 | 23,880 | 0.81 |
+| CRC-32, bit by bit | 5,878 | 16,604 | 2.82 |
+| Integer arithmetic | 8,790 | 21,663 | 2.46 |
+| SHA-256 | 10,823 | 25,597 | 2.37 |
+| Floating point | 7,960 | 17,582 | 2.21 |
+| CRC-32 with a table | 27,395 | 26,170 | 0.96 |
+| JSON parser | 180,031 | 172,073 | 0.96 |
 
 - **Loops of arithmetic over the whole input** gain most. All inputs take the same path through hashes, checksums, ciphers and filters, so the four lanes never part.
-- **Parsers gain little.** Each input takes its own way, and lanes that separate run one after the other. On `bench/json.c`, groups reach 0.87 to 0.94 times the speed of single runs, and on the Lua interpreter 0.87 to 1.12 times. Longer sessions suit them better.
-- **Tables lose.** The lanes read from different addresses, and AVX2 has no fast way to do that.
+- **Parsers gain nothing, or little.** Each input takes its own way, and lanes that separate run one after the other. In short sessions, groups reach 0.72 to 1.15 times the speed of single runs on `bench/json.c`, libtiff and libxml2. Longer sessions suit them better: with 120,000 cases, they draw level on libxml2 for x86-64.
+- **Tables cost most of the gain.** The lanes read from different addresses, and AVX2 has no fast way to do that.
 
-Do not rewrite a program only to please the groups. The version of CRC-32 without a table gains more from them, and still runs at less than a third of the speed of the version with one.
+Do not rewrite a program only to please the groups. The version of CRC-32 without a table gains more from them, and still runs at less than two thirds of the speed of the version with one.
 
 `bench/engines.sh` prints such a table for your machine. It takes about a minute and needs the toolchain from the first section. Its sessions last about a second, so `auto` mostly shows the speed of the JIT there: it starts to compare the engines after about a second of work.

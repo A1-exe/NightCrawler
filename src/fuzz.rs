@@ -10,12 +10,14 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem::Discriminant;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use crate::coverage::{Coverage, Mode, Seen, EDGE_FACTOR};
+use crate::differ::{Event, Kind};
 use crate::emu::{EmuExit, EngineKind, Emulator};
 use crate::jit::group::{Group, LANES};
+use crate::mmu::{VirtAddr, PAGE_SIZE};
 use crate::mutate::{dictionary, mutate, solve, tokens, Source};
 use crate::pace::{Cost, Pace};
 use crate::profile::{self, Activity};
@@ -52,6 +54,17 @@ const PROBE_ALLOWANCE: u64 = 400_000;
 // Cases that ran out of instructions and that a session reports. A slow program
 // may run out in many places, so only the first few count.
 const MAX_TIMEOUTS: usize = 8;
+// The same for cases that left the snapshot. The file `missing` of the snapshot
+// lists every page all the same.
+const MAX_GAPS: usize = 16;
+
+// Register coverage adds inputs to a queue of its own. One in HINT_SHARE rounds of
+// mutation takes its input from there, half of the time one of the newest.
+const HINT_SHARE: usize = 4;
+const MAX_HINTS: usize = 4096;
+// The first rounds of a hint append each value of a byte once. A short input that
+// just reached a state mostly ends there, so the next byte decides what follows.
+const SWEEP_ROUNDS: usize = 256 / ROUNDS;
 
 // Instructions that a case may run for, as a multiple of the slowest input in
 // the corpus, and the bounds of that limit
@@ -70,6 +83,8 @@ struct Stats {
     uninits: u64,
     // Cases that hit the instruction limit
     timeouts: u64,
+    // Cases that needed something that an external snapshot lacks
+    left: u64,
 
     // Processor cycles: all of them, those that reset the guest and those that
     // ran it
@@ -87,6 +102,7 @@ impl Stats {
         self.crashes += other.crashes;
         self.uninits += other.uninits;
         self.timeouts += other.timeouts;
+        self.left += other.left;
         self.cycles += other.cycles;
         self.reset_cycles += other.reset_cycles;
         self.run_cycles += other.run_cycles;
@@ -103,6 +119,64 @@ struct Entry {
     wins: AtomicU32,
 }
 
+// An input that did something new to a register
+struct Hint {
+    data: Mutex<Vec<u8>>,
+    // Events that no later input replaced
+    wins: AtomicU32,
+    // Rounds that started from this input
+    rounds: AtomicU32,
+    // The worker that found the input, its events, and an input that lacks them
+    finder: u64,
+    events: Vec<Event>,
+    sibling: Vec<u8>,
+}
+
+// The inputs behind the values of one register at one place
+#[derive(Default)]
+struct Owners {
+    values: Vec<(u64, Arc<Hint>)>,
+    low: Option<(u64, Arc<Hint>)>,
+    high: Option<(u64, Arc<Hint>)>,
+    // The register took too many values for a state
+    full: bool,
+}
+
+impl Owners {
+    // Give a lowest or highest value to `hint`, unless another one has a better value
+    fn extreme(&mut self, kind: Kind, value: u64, hint: &Arc<Hint>) {
+        let place = if kind == Kind::Low { &mut self.low } else { &mut self.high };
+        if place.as_ref().is_some_and(|&(old, _)| if kind == Kind::Low { old <= value } else { old >= value }) { return; }
+        hint.wins.fetch_add(1, Relaxed);
+        if let Some((_, loser)) = place.replace((value, hint.clone())) { loser.wins.fetch_sub(1, Relaxed); }
+    }
+}
+
+#[derive(Default)]
+struct Hints {
+    // The owners keep a hint alive, and each worker until it finds it without wins
+    entries: Vec<Weak<Hint>>,
+    owners: FastMap<u64, Owners>,
+}
+
+impl Hints {
+    // Give the event to `hint`, unless another worker was first
+    fn claim(&mut self, event: &Event, hint: &Arc<Hint>, limit: usize) {
+        let owners = self.owners.entry(event.cell).or_default();
+        if event.kind != Kind::Value { return owners.extreme(event.kind, event.value, hint); }
+        if owners.full || owners.values.iter().any(|&(known, _)| known == event.value) { return; }
+        hint.wins.fetch_add(1, Relaxed);
+        owners.values.push((event.value, hint.clone()));
+        if owners.values.len() < limit { return; }
+        // Only the inputs with the extremes stay
+        owners.full = true;
+        for (value, hint) in std::mem::take(&mut owners.values) {
+            for kind in [Kind::Low, Kind::High] { owners.extreme(kind, value, &hint); }
+            hint.wins.fetch_sub(1, Relaxed);
+        }
+    }
+}
+
 #[derive(Default)]
 struct Corpus {
     entries: Vec<Arc<Entry>>,
@@ -117,9 +191,9 @@ struct Corpus {
     saved: HashSet<u64>,
 }
 
-// Kind and code address of a fault
 // Kind, signal number and code address of a fault. Different signals at one
-// place count as different faults.
+// place count as different faults. If a case left the snapshot, the missing page
+// or register takes the place of the code address.
 type FaultKey = (Discriminant<EmuExit>, i32, u64);
 
 struct Session {
@@ -131,17 +205,22 @@ struct Session {
     limit: u64,
     seen: Seen,
     corpus: Mutex<Corpus>,
+    hints: Mutex<Hints>,
+    hint_count: AtomicUsize,
     // Number of entries and tokens, so that workers notice new ones
     corpus_size: AtomicUsize,
     token_count: AtomicUsize,
     // Inputs to try first
     seeds: Mutex<VecDeque<Vec<u8>>>,
     faults: Mutex<HashSet<FaultKey>>,
-    // Timeouts among them
+    // Timeouts among them, and cases that left the snapshot
     timeouts: AtomicUsize,
+    gaps: AtomicUsize,
     // Instructions that a case may use, and whether the user chose the number
     budget: AtomicU64,
     fixed_budget: bool,
+    // Whether the workers solve comparisons
+    solves: bool,
     max_len: usize,
     output: Option<PathBuf>,
     // Whether a write to the output directory failed
@@ -169,7 +248,7 @@ pub fn fuzz(mut base: Emulator, harness: &Harness, opts: &Options) {
     // No instruction before the snapshot depends on the input, so every case can
     // start from there
     let placement = harness.reach(&mut base, |emu, fault| {
-        println!("Before the snapshot: {} at pc {}", fault.describe(emu.arch), emu.location());
+        println!("Before the snapshot: {} at pc {}", fault.describe(emu.arch), emu.location_of(fault));
     }).unwrap_or_else(|e| fail(e));
     println!("Snapshot taken after {} instructions at pc {}", base.instret, base.location());
     if let Err(exit) = placement.place(&mut base.fork(), &vec![b'A'; opts.max_len]) {
@@ -217,9 +296,13 @@ pub fn fuzz(mut base: Emulator, harness: &Harness, opts: &Options) {
         token_count: AtomicUsize::new(corpus.tokens.len()),
         corpus: Mutex::new(corpus),
         corpus_size: AtomicUsize::new(0),
+        hints: Mutex::default(),
+        hint_count: AtomicUsize::new(0),
+        solves: opts.solver,
         seeds: Mutex::new(seeds.into()),
         faults: Mutex::default(),
         timeouts: AtomicUsize::new(0),
+        gaps: AtomicUsize::new(0),
         budget: AtomicU64::new(opts.max_instrs.unwrap_or(MAX_BUDGET)),
         fixed_budget: opts.max_instrs.is_some(),
         max_len: opts.max_len,
@@ -233,7 +316,7 @@ pub fn fuzz(mut base: Emulator, harness: &Harness, opts: &Options) {
             // Fuzzing still works if the host refuses to pin the thread
             if set_thread_affinity(core).is_err() { eprintln!("nightcrawler: Cannot pin a worker to core {core}"); }
             profile::begin();
-            Worker::new(&session, seed ^ (id as u64).wrapping_mul(EDGE_FACTOR)).work();
+            Worker::new(&session, id as u64, seed ^ (id as u64).wrapping_mul(EDGE_FACTOR)).work();
             profile::collect();
             Instant::now()
         })
@@ -267,12 +350,24 @@ impl Session {
         } else {
             String::new()
         };
-        println!("[{:10.6}] cases {:6} | crashes {:6} | uninit {:6} | timeouts {:4} \
+        let hints = match self.base.register_coverage {
+            Some(_) => {
+                let hints = self.hints.lock().unwrap();
+                format!(" | hints {:5}", hints.entries.iter().filter(|hint| hint.strong_count() > 0).count())
+            }
+            None => String::new(),
+        };
+        let left = match self.base.machine {
+            Some(_) => format!(" | left {:4}", stats.left),
+            None => String::new(),
+        };
+        println!("[{:10.6}] cases {:6} | crashes {:6} | uninit {:6} | timeouts {:4}{left} \
             | corpus {:5} | edges {:5} | faults {:3} \
             | fcps {:8.2} | reset {:6.2} | run {:6.2} \
-            | {:8.2} inst/s{groups}",
+            | {:8.2} inst/s{groups}{hints}",
             elapsed, stats.cases, stats.crashes, stats.uninits, stats.timeouts,
-            self.corpus_size.load(Relaxed), self.seen.count(), self.faults.lock().unwrap().len(),
+            self.corpus_size.load(Relaxed), self.seen.count(),
+            self.faults.lock().unwrap().iter().filter(|key| !is_gap(key)).count(),
             stats.cases as f64 / elapsed,
             stats.reset_cycles as f64 / total_cycles,
             stats.run_cycles as f64 / total_cycles,
@@ -316,6 +411,10 @@ struct Run {
 
 impl Run {
     fn ended(&self) -> bool { is_normal(&self.exit) }
+
+    // Whether new coverage of this run counts. A crash ends a run too early to say
+    // much. A gap in the snapshot says nothing against the input.
+    fn covers(&self) -> bool { self.ended() || self.exit.leaves_snapshot() }
 }
 
 // Whether a case ended as the program or the harness wanted
@@ -332,6 +431,10 @@ impl Found {
         Self { signature: coverage.signature(), edges: coverage.edges().collect() }
     }
 }
+
+// What an input must still do after it lost a part: visit edges with this signature,
+// or cause a fault
+enum Keep { Edges(u64), Fault(FaultKey) }
 
 // Next attempt to shorten an input: cut out the `size` bytes in front of `end`
 #[derive(Clone)]
@@ -403,6 +506,7 @@ enum Work {
 
 struct Worker<'a> {
     session: &'a Session,
+    id: u64,
     emu: Emulator,
     // Exists from the first case that runs in a group on
     group: Option<Group>,
@@ -428,17 +532,24 @@ struct Worker<'a> {
     known_faults: HashSet<FaultKey>,
     // Recent attempts to shorten an input, and how many of them succeeded
     cuts: [u32; 2],
+    // Inputs with new register values, oldest first, and how many of the session's
+    // this worker has seen
+    hints: Vec<Arc<Hint>>,
+    hints_seen: usize,
 }
 
 impl<'a> Worker<'a> {
-    fn new(session: &'a Session, seed: u64) -> Self {
+    fn new(session: &'a Session, id: u64, seed: u64) -> Self {
         let engine = session.base.engine;
+        // Only groups see registers that differ
+        let registers = session.base.register_coverage.is_some();
         Self {
             session,
+            id,
             emu: session.base.fork(),
-            grouped: matches!(engine, EngineKind::Vector | EngineKind::VerifyVector),
+            grouped: matches!(engine, EngineKind::Vector | EngineKind::VerifyVector) || registers,
             group: None,
-            paces: (engine == EngineKind::Auto).then(|| [Pace::new(), Pace::new()]),
+            paces: (engine == EngineKind::Auto && !registers).then(|| [Pace::new(), Pace::new()]),
             executed: 0,
             probed: 0,
             // The generator cannot leave a state of zero
@@ -451,6 +562,8 @@ impl<'a> Worker<'a> {
             fresh: Vec::new(),
             known_faults: HashSet::new(),
             cuts: [0; 2],
+            hints: Vec::new(),
+            hints_seen: 0,
         }
     }
 
@@ -478,11 +591,23 @@ impl<'a> Worker<'a> {
                 self.try_input(&input)?;
                 continue;
             };
+            let hint = match self.pick_hint() { Some(hint) => Some(self.start_hint(&hint)?), None => None };
+            let (data, round) = hint.as_ref().map_or((&entry.data, u32::MAX), |(data, round)| (data, *round));
             const { assert!(ROUNDS % LANES == 0) };
+            if (round as usize) < SWEEP_ROUNDS && data.len() < self.session.max_len {
+                for first in (0..ROUNDS).step_by(LANES) {
+                    for (lane, slot) in inputs.iter_mut().enumerate() {
+                        slot.clone_from(data);
+                        slot.push((round as usize * ROUNDS + first + lane) as u8);
+                    }
+                    self.try_group(&inputs)?;
+                }
+                continue;
+            }
             self.paced(Work::Mutate, |worker| {
                 for _ in 0..ROUNDS / LANES {
                     for slot in &mut inputs {
-                        slot.clone_from(&entry.data);
+                        slot.clone_from(data);
                         let _scope = profile::scope(Activity::Mutate);
                         mutate(slot, &mut worker.rng, &other.data, &worker.tokens, worker.session.max_len);
                     }
@@ -512,6 +637,13 @@ impl<'a> Worker<'a> {
             self.entries.extend_from_slice(&corpus.entries[self.entries.len()..]);
             self.tokens.extend_from_slice(&corpus.tokens[self.tokens.len()..]);
         }
+        if session.hint_count.load(Relaxed) != self.hints_seen {
+            let hints = session.hints.lock().unwrap();
+            self.hints.extend(hints.entries[self.hints_seen..].iter().filter_map(Weak::upgrade));
+            self.hints_seen = hints.entries.len();
+            let extra = self.hints.len().saturating_sub(MAX_HINTS);
+            self.hints.drain(..extra);
+        }
     }
 
     // Choose an input, usually one that is the cheapest way to some edge
@@ -524,6 +656,23 @@ impl<'a> Worker<'a> {
                 return Some(entry.clone());
             }
         }
+    }
+
+    // Now and then, choose an input that did something new to a register: one of the
+    // newest, or the one of three that had the fewest rounds
+    fn pick_hint(&mut self) -> Option<Arc<Hint>> {
+        if self.hints.is_empty() || (self.rng.rng() >> 8) % HINT_SHARE != 0 { return None; }
+        self.hints.retain(|hint| hint.wins.load(Relaxed) > 0);
+        let count = self.hints.len();
+        if count == 0 { return None; }
+        let roll = self.rng.rng() >> 8;
+        let at = if roll % 2 == 0 {
+            // Each one gets three quarters of what the newer ones left
+            count - 1 - ((roll >> 1 | 1 << 40).trailing_zeros() as usize / 2).min(count - 1)
+        } else {
+            (0..3).map(|_| (self.rng.rng() >> 8) % count).min_by_key(|&at| self.hints[at].rounds.load(Relaxed)).unwrap()
+        };
+        Some(self.hints[at].clone())
     }
 
     // Run the program on `input`. The guest keeps its final state until the next
@@ -552,7 +701,7 @@ impl<'a> Worker<'a> {
         session.placement.place(&mut self.emu, input).expect("a longer input fitted before");
 
         let mut watch = Watch::new(&self.known_faults);
-        let exit = run_guest(&mut self.emu, |_| false, |emu, fault| watch.uninit(emu, fault));
+        let exit = run_guest(&mut self.emu, |_| false, |emu, fault| watch.report(emu, fault));
         let run = watch.finish(&self.emu, exit, &session.base);
         self.stats.reset_cycles += run_start - reset_start;
         self.stats.run_cycles += rdstc() - run_start;
@@ -610,11 +759,13 @@ impl<'a> Worker<'a> {
     }
 
     // Run up to LANES inputs as a group. Lanes without an input repeat the last
-    // one, and their results do not count.
-    fn run_group(&mut self, inputs: &[&[u8]]) -> Vec<Run> {
+    // one, and their results do not count. Register coverage looks at them if they
+    // are `recording`.
+    fn run_group(&mut self, inputs: &[&[u8]], recording: bool) -> Vec<Run> {
         let session = self.session;
         let limit = session.base.instret.saturating_add(session.budget.load(Relaxed));
         let group = self.group.get_or_insert_with(|| Group::new(&session.base));
+        if let Some(differ) = &mut group.differ { differ.recording = recording; }
         let reset_start = rdstc();
         group.reset(&session.base);
         let run_start = rdstc();
@@ -626,7 +777,7 @@ impl<'a> Worker<'a> {
 
         let mut watches: [Watch; LANES] = std::array::from_fn(|_| Watch::new(&self.known_faults));
         let exits = group.run(|lane, emu, exit| {
-            settle(emu, exit, |_| false, |emu, fault| watches[lane].uninit(emu, fault))
+            settle(emu, exit, |_| false, |emu, fault| watches[lane].report(emu, fault))
         });
         let runs = watches.into_iter().zip(&group.lanes).zip(&exits).take(inputs.len())
             .map(|((watch, emu), exit)| watch.finish(emu, exit.clone(), &session.base)).collect();
@@ -641,7 +792,8 @@ impl<'a> Worker<'a> {
     // Add a run to the statistics
     fn count(&mut self, run: &Run) {
         self.stats.cases += 1;
-        self.stats.crashes += !(run.ended() || run.exit == EmuExit::Timeout) as u64;
+        self.stats.crashes += !(run.covers() || run.exit == EmuExit::Timeout) as u64;
+        self.stats.left += run.exit.leaves_snapshot() as u64;
         self.stats.uninits += run.uninit as u64;
         self.stats.timeouts += (run.exit == EmuExit::Timeout) as u64;
         self.stats.instrs += run.instrs;
@@ -654,6 +806,7 @@ impl<'a> Worker<'a> {
         let mut faults = std::mem::take(&mut run.faults);
         faults.retain(|fault| self.known_faults.insert(fault.key) && self.session.faults.lock().unwrap().insert(fault.key));
         faults.retain(|fault| fault.key.0 != timeout() || self.session.timeouts.fetch_add(1, Relaxed) < MAX_TIMEOUTS);
+        faults.retain(|fault| !is_gap(&fault.key) || self.session.gaps.fetch_add(1, Relaxed) < MAX_GAPS);
         faults
     }
 
@@ -663,7 +816,7 @@ impl<'a> Worker<'a> {
         let found = {
             let _scope = profile::scope(Activity::Corpus);
             let coverage = &self.emu.coverage;
-            (run.ended() && self.session.seen.lacks(coverage)).then(|| Found::new(coverage))
+            (run.covers() && self.session.seen.lacks(coverage)).then(|| Found::new(coverage))
         };
         self.learn(input, &mut run, found)
     }
@@ -678,17 +831,19 @@ impl<'a> Worker<'a> {
         let session = self.session;
         let budget = session.budget.load(Relaxed);
         let refs: Vec<&[u8]> = inputs.iter().map(|input| &input[..]).collect();
-        let mut runs = self.run_group(&refs);
+        let mut runs = self.run_group(&refs, true);
+        let counts = std::array::from_fn(|lane| runs.get(lane).is_some_and(Run::covers));
+        let events = self.group.as_mut().unwrap().events(counts);
         // The next group overwrites the coverage, so take it out first
         let found: Vec<_> = {
             let _scope = profile::scope(Activity::Corpus);
             let coverage = self.group.as_ref().unwrap().coverage();
             let new = session.seen.lacks_group(&coverage);
             runs.iter().zip(coverage).zip(new)
-                .map(|((run, coverage), new)| (run.ended() && new).then(|| Found::new(coverage)))
+                .map(|((run, coverage), new)| (run.covers() && new).then(|| Found::new(coverage)))
                 .collect()
         };
-        for ((input, run), found) in inputs.iter().zip(&mut runs).zip(found) {
+        for (((input, run), found), events) in inputs.iter().zip(&mut runs).zip(found).zip(events) {
             if run.exit == EmuExit::Timeout && session.budget.load(Relaxed) > budget {
                 // An input before this one raised the limit
                 self.try_input(input)?;
@@ -698,6 +853,10 @@ impl<'a> Worker<'a> {
             self.stats.grouped += 1;
             self.count(run);
             self.learn(input, run, found)?;
+            if !events.is_empty() {
+                let sibling = inputs.iter().find(|other| *other != input).unwrap_or(input);
+                self.add_hint(input, sibling, events);
+            }
         }
         Ok(())
     }
@@ -711,6 +870,61 @@ impl<'a> Worker<'a> {
         }
         for fault in faults { self.report(fault, input)?; }
         Ok(())
+    }
+
+    // Keep an input that did something new to a register, next to one that ran in
+    // the same group
+    fn add_hint(&mut self, input: &[u8], sibling: &[u8], events: Vec<Event>) {
+        let _scope = profile::scope(Activity::Corpus);
+        let limit = self.session.base.register_coverage.expect("only register coverage finds events");
+        let mut hints = self.session.hints.lock().unwrap();
+        let hint = Arc::new(Hint {
+            data: Mutex::new(input.to_vec()), wins: AtomicU32::new(1), rounds: AtomicU32::new(0),
+            finder: self.id, events, sibling: sibling.to_vec(),
+        });
+        for event in &hint.events { hints.claim(event, &hint, limit); }
+        // The hint held one win itself, so that it could not lose them all before
+        if hint.wins.fetch_sub(1, Relaxed) == 1 { return; }
+        hints.entries.push(Arc::downgrade(&hint));
+        self.session.hint_count.store(hints.entries.len(), Relaxed);
+    }
+
+    // The input of a hint for one round of mutation, and the number of rounds that it
+    // had before. The worker that found it shortens it at the first time.
+    fn start_hint(&mut self, hint: &Hint) -> Result<(Vec<u8>, u32), Finished> {
+        let data = hint.data.lock().unwrap().clone();
+        let round = hint.rounds.fetch_add(1, Relaxed);
+        if round > 0 || hint.finder != self.id { return Ok((data, round)); }
+        let mut cut = Cut::new(&data);
+        let mut attempts = 0;
+        // One lane runs the sibling, because the lanes must differ to show the events
+        const TRIES: usize = LANES - 1;
+        while attempts < CORPUS_TRIMS && !cut.finished() {
+            let odds = (self.cuts[1] + 1) as f64 / (self.cuts[0] + 2) as f64;
+            let steps = plan(cut, TRIES, odds);
+            let mut inputs: Vec<&[u8]> = steps.iter().map(|step| &step.input[..]).collect();
+            inputs.resize(LANES, &hint.sibling);
+            self.group.as_mut().unwrap().differ.as_mut().unwrap().aim(&hint.events);
+            let mut runs = self.run_group(&inputs, true);
+            let differ = self.group.as_mut().unwrap().differ.as_mut().unwrap();
+            let hits = differ.hits();
+            differ.aim(&[]);
+            let mut at = 0;
+            cut = loop {
+                if !self.session.claim() { return Err(Finished); }
+                attempts += 1;
+                self.stats.grouped += 1;
+                self.count(&runs[at]);
+                let accepted = hits[at] && runs[at].covers();
+                for fault in self.new_faults(&mut runs[at]) { self.announce(fault, &steps[at].input); }
+                match steps[at].next[accepted as usize] {
+                    Some(next) => at = next,
+                    None => break steps[at].cut.next(accepted),
+                }
+            };
+        }
+        hint.data.lock().unwrap().clone_from(&cut.data);
+        Ok((cut.data, round))
     }
 
     // Repeat every lane's input on the single emulator and stop on any mismatch
@@ -756,7 +970,7 @@ impl<'a> Worker<'a> {
 
     // Add an input to the corpus after a run of `instrs` instructions
     fn add_entry(&mut self, input: &[u8], instrs: u64, found: Found) -> Result<(), Finished> {
-        let (data, instrs) = self.shorten(input, instrs, CORPUS_TRIMS, |coverage, _| coverage.signature() == found.signature)?;
+        let (data, instrs) = self.shorten(input, instrs, CORPUS_TRIMS, Keep::Edges(found.signature))?;
         let entry = Arc::new(Entry { cost: instrs.saturating_mul(data.len() as u64 + 16), data, wins: AtomicU32::new(0) });
 
         let session = self.session;
@@ -783,15 +997,13 @@ impl<'a> Worker<'a> {
         let save = corpus.saved.insert(name);
         drop(corpus);
         if save { session.save(&format!("corpus/{name:016x}"), &entry.data); }
-        self.fresh.push(entry);
+        if session.solves { self.fresh.push(entry); }
         Ok(())
     }
 
-    // Remove parts of an input while `same` accepts the result. This returns the
-    // rest and the number of instructions that it takes.
-    fn shorten(
-        &mut self, input: &[u8], mut instrs: u64, limit: usize, same: impl Fn(&Coverage, &[FaultKey]) -> bool,
-    ) -> Result<(Vec<u8>, u64), Finished> {
+    // Remove parts of an input that its effect does not need. This returns the rest
+    // and the number of instructions that it takes.
+    fn shorten(&mut self, input: &[u8], mut instrs: u64, limit: usize, keep: Keep) -> Result<(Vec<u8>, u64), Finished> {
         let mut cut = Cut::new(input);
         let mut attempts = 0;
         while attempts < limit && !cut.finished() {
@@ -801,16 +1013,22 @@ impl<'a> Worker<'a> {
             let steps = plan(cut, count, odds);
             let mut runs = match &steps[..] {
                 [step] => vec![self.run_single(&step.input, Mode::Edges)],
-                _ => self.run_group(&steps.iter().map(|step| &step.input[..]).collect::<Vec<_>>()),
+                _ => self.run_group(&steps.iter().map(|step| &step.input[..]).collect::<Vec<_>>(), false),
             };
+            let signatures = matches!(keep, Keep::Edges(_)).then(|| {
+                let emu = if steps.len() == 1 { &self.emu } else { &self.group.as_ref().unwrap().lanes[0] };
+                emu.coverage.signatures()
+            });
             let mut at = 0;
             cut = loop {
                 if !self.session.claim() { return Err(Finished); }
                 attempts += 1;
                 self.stats.grouped += (steps.len() > 1) as u64;
                 self.count(&runs[at]);
-                let coverage = if steps.len() == 1 { &self.emu.coverage } else { &self.group.as_ref().unwrap().lanes[at].coverage };
-                let accepted = same(coverage, &runs[at].keys);
+                let accepted = match &keep {
+                    Keep::Edges(signature) => signatures.is_some_and(|signatures| signatures[at] == *signature),
+                    Keep::Fault(key) => runs[at].keys.contains(key),
+                };
                 if accepted { instrs = runs[at].instrs; }
                 self.cuts = [self.cuts[0] + 1, self.cuts[1] + accepted as u32];
                 if self.cuts[0] >= 256 { self.cuts = self.cuts.map(|count| count / 2); }
@@ -934,18 +1152,20 @@ impl<'a> Worker<'a> {
     // Shorten the input behind a new fault, then report it
     fn report(&mut self, fault: Fault, input: &[u8]) -> Result<(), Finished> {
         let key = fault.key;
-        // Every attempt to shorten a timeout would use up the whole limit
-        if key.0 == timeout() {
+        // Every attempt to shorten a timeout would use up the whole limit, and a gap
+        // in the snapshot is no fault of the input
+        if key.0 == timeout() || is_gap(&key) {
             self.announce(fault, input);
             return Ok(());
         }
-        let shortened = self.shorten(input, 0, FAULT_TRIMS, |_, keys| keys.contains(&key));
+        let shortened = self.shorten(input, 0, FAULT_TRIMS, Keep::Fault(key));
         // Report the fault even if the case limit cut this short
         self.announce(fault, shortened.as_ref().map_or(input, |(data, _)| data));
         shortened.map(|_| ())
     }
 
     fn announce(&self, fault: Fault, input: &[u8]) {
+        if is_gap(&fault.key) { return println!("Left the snapshot: {}", fault.description); }
         const SHOWN: usize = 64;
         let name = format!("faults/{}-{:x}", fault.kind, fault.key.2);
         let place = self.session.save(&name, input).map_or(String::new(), |path| format!(", saved to {}", path.display()));
@@ -975,8 +1195,9 @@ impl<'a> Watch<'a> {
         Self { known, uninit: false, keys: Vec::new(), faults: Vec::new() }
     }
 
-    fn uninit(&mut self, emu: &Emulator, exit: &EmuExit) {
-        self.uninit = true;
+    // Note a fault that does not end the run
+    fn report(&mut self, emu: &Emulator, exit: &EmuExit) {
+        self.uninit |= matches!(exit, EmuExit::UninitFault(_) | EmuExit::UninitUse(_));
         self.record(emu, exit);
     }
 
@@ -1010,16 +1231,31 @@ fn compares_level() -> u8 {
 
 fn timeout() -> Discriminant<EmuExit> { std::mem::discriminant(&EmuExit::Timeout) }
 
+// Whether a fault only says that a case left the snapshot
+fn is_gap(key: &FaultKey) -> bool {
+    let zero = VirtAddr(0);
+    [EmuExit::Missing(zero), EmuExit::MissingRegister(String::new()), EmuExit::Unsupported(zero), EmuExit::UnknownInstruction(zero, 0)]
+        .iter().any(|exit| std::mem::discriminant(exit) == key.0)
+}
+
 fn fault_key(emu: &Emulator, exit: &EmuExit) -> FaultKey {
-    // A jump through a corrupt pointer may lead anywhere, so its origin counts
-    let place = if matches!(exit, EmuExit::ExecFault(_)) { emu.jump_source } else { emu.pc() };
+    let place = match exit {
+        // A jump through a corrupt pointer may lead anywhere, so its origin counts
+        exit if emu.is_astray(exit) => emu.jump_source,
+        EmuExit::Missing(addr) => (addr.0 & !(PAGE_SIZE - 1)) as u64,
+        EmuExit::MissingRegister(name) => hash(name.as_bytes()),
+        _ => emu.caller().unwrap_or(emu.pc()),
+    };
     let signal = if let EmuExit::Signal(signal) = exit { *signal } else { 0 };
     (std::mem::discriminant(exit), signal, place)
 }
 
 impl Fault {
     fn new(key: FaultKey, emu: &Emulator, exit: &EmuExit) -> Self {
-        let description = format!("{} at pc {}", exit.describe(emu.arch), emu.location());
+        let mut description = format!("{} at pc {}", exit.describe(emu.arch), emu.location_of(exit));
+        if matches!(exit, EmuExit::ExecFault(at) if emu.machine.as_ref().is_some_and(|machine| machine.is_open(at.0 as u64))) {
+            description += " (the case wrote this code, and the snapshot has no line `writes-code`)";
+        }
         Self { key, kind: exit.kind(emu.arch), description }
     }
 }
@@ -1059,6 +1295,27 @@ mod tests {
             assert!(decisions > 5 || keep == 0, "{decisions}");
             assert!(accepts(&group.data));
         }
+    }
+
+    // A register with many values keeps only the inputs behind its extremes, and those
+    // go once an input does better
+    #[test]
+    fn hints_lose_their_events_to_better_ones() {
+        let hint = || Arc::new(Hint {
+            data: Mutex::default(), wins: AtomicU32::new(0), rounds: AtomicU32::new(0), finder: 0, events: Vec::new(), sibling: Vec::new(),
+        });
+        let event = |kind, value| Event { cell: 1, kind, value, place: 0, slot: 0 };
+        let wins = |hint: &Arc<Hint>| hint.wins.load(Relaxed);
+        let mut hints = Hints::default();
+        let [middle, lowest, highest, better] = [hint(), hint(), hint(), hint()];
+        hints.claim(&event(Kind::Value, 5), &middle, 3);
+        hints.claim(&event(Kind::Value, 3), &lowest, 3);
+        assert_eq!([&middle, &lowest].map(wins), [1, 1]);
+        hints.claim(&event(Kind::Value, 9), &highest, 3);
+        assert_eq!([&middle, &lowest, &highest].map(wins), [0, 1, 1]);
+        hints.claim(&event(Kind::High, 12), &better, 3);
+        hints.claim(&event(Kind::High, 10), &middle, 3);
+        assert_eq!([&middle, &lowest, &highest, &better].map(wins), [0, 1, 0, 1]);
     }
 
     #[test]

@@ -43,7 +43,7 @@ fn packed_code(opcode: u32) -> Option<(Code, u8)> {
 fn integer_shape(opcode: u32) -> Option<Shape> {
     match opcode {
         0x63 | 0x67 | 0x6B => Some(Shape::Join),
-        0xD8 | 0xD9 | 0xDC | 0xDD | 0xE0 | 0xE3 | 0xE4 | 0xE5 | 0xE8 | 0xE9 | 0xEC | 0xED | 0xF4 | 0xF5 | 0xF6 => Some(Shape::Half),
+        0xD8 | 0xD9 | 0xDC | 0xDD | 0xE0 | 0xE3 | 0xE4 | 0xE5 | 0xE8 | 0xE9 | 0xEC | 0xED | 0xF5 | 0xF6 => Some(Shape::Half),
         _ => None,
     }
 }
@@ -131,6 +131,12 @@ impl X86 {
         let (low, high) = (self.word_of(b, low.0, low.1), self.word_of(b, high.0, high.1));
         let high = b.shl(64, high, 32);
         b.or(low, high)
+    }
+
+    // PMULUDQ: the product of the low elements of 32 bits, with all of its bits
+    fn wide_product(&self, b: &mut Builder, x: Val, y: Val) -> Val {
+        let (x, y) = (b.zext(32, x), b.zext(32, y));
+        b.alu(Code::Mul, 64, x, y)
     }
 
     // ---- Stubs ----
@@ -521,6 +527,7 @@ impl X86 {
                 let kind = match opcode { 0xDB => 0, 0xDF => 1, 0xEB => 2, _ => 3 };
                 [0, 1].map(|i| self.bitwise(b, kind, d[i], s[i]))
             }
+            0xF4 => [0, 1].map(|i| self.wide_product(b, d[i], s[i])),
             _ => match (packed_code(opcode), integer_shape(opcode)) {
                 (Some((code, w)), _) => [0, 1].map(|i| b.packed(code, w, d[i], s[i], 0)),
                 (_, Some(shape)) => self.by_halves(b, self.key(shape, opcode, None), d, s, false),
@@ -569,6 +576,7 @@ impl X86 {
             0xDF => self.bitwise(b, 1, d, s),
             0xEB => self.bitwise(b, 2, d, s),
             0xEF => self.bitwise(b, 3, d, s),
+            0xF4 => self.wide_product(b, d, s),
             _ => match (packed_code(opcode), integer_shape(opcode)) {
                 (Some((code, w)), _) => b.packed(code, w, d, s, 0),
                 (_, Some(shape)) => b.call(stub(key(shape)), d, s, zero),

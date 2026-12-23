@@ -19,7 +19,8 @@ use crate::jit::{LOG_HEADROOM, LOG_KEEP, LOG_RATIO};
 use crate::il::taint::compares;
 use crate::il::fp::{nan_rule, INT_HOST, INT_ROUND, NAN_ARM, NAN_HOST};
 use crate::il::opt::{Analysis, Plan, NEVER};
-use crate::il::{forgotten, Block, Code, Op, Stop, Val, KEEP_MODE, NO_OPERAND};
+use crate::heap::direct_call;
+use crate::il::{forgotten, trimmed, Block, Code, Op, Stop, Val, KEEP_MODE, NO_OPERAND};
 use crate::jit::asm::*;
 use crate::jit::runtime::*;
 use crate::mmu::WINDOW_32;
@@ -81,18 +82,24 @@ enum Cold {
     // `back` is None when this load proves a later unchecked access: the slow
     // path leaves directly for the interpreter so far memory, `Tail` or `wide`
     // loads never let a later unchecked inline access run.
-    Load { slow: Label, back: Option<Label>, addr: u8, into: Place, w: u8, extend: u8, wide: u64, exit: Exit },
+    Load { slow: Label, back: Option<Label>, addr: u8, into: Place, w: u8, extend: u8, kind: u64, exit: Exit },
     // `fresh` handles a word that no store has touched since a new stack frame;
     // `bail` leaves directly for the interpreter when `locate` fails on a store
     // that proves a later unchecked store.
     Store { slow: Label, back: Label, fresh: Option<Label>, bail: Option<Label>, addr: u8, val: Src, w: u8, exit: Exit },
     // Leave the instruction at `from` for another block, with the edge to report
-    Go { at: Label, from: u64, target: u64, mode: Option<u64>, changes: bool, edge: Option<usize>, exit: Exit },
+    // and the slots that only the rest of the block would write
+    Go { at: Label, from: u64, target: u64, mode: Option<u64>, changes: bool, edge: Option<usize>, exit: Exit, later: Unwritten },
+    // Slots that the block will not write after all, because it ends early
+    Unwritten { at: Label, back: Label, slots: Unwritten },
     Trap { at: Label, stop: u64, operand: Src, exit: Exit },
     // The count of an edge went past 255, or (for groups) a hashed edge saw its
     // first visit on this lane
     Edge { at: Label, back: Label, counter: Rm, first: Option<(Label, Option<usize>)> },
-    // RAX and RDX hold the range
+    // An access of `w` bits at an address that is no multiple of its size. It may
+    // still lie inside one word.
+    Crooked { at: Label, back: Label, addr: u8, w: u8, slow: Label },
+    // RAX and RDX hold the range, which is one word
     Forget { at: Label, back: Label },
     FixNan { at: Label, back: Label, rule: u64, operands: [Src; 3], x: u8 },
     // Evaluate an operation once more, in Rust
@@ -218,7 +225,6 @@ fn emit_block(
     block: &Arc<Block>,
     opts: &Options,
     first_link: usize,
-    table: u64,
     graph: Option<&Graph>,
     // Where code that rarely runs goes, unless it stays with the rest
     far: Option<usize>,
@@ -226,7 +232,8 @@ fn emit_block(
     let count = block.ops.len();
     {
         let _scope = profile::scope(if opts.trace == 0 { Activity::Optimize } else { Activity::TraceTranslate });
-        work.info.analyze(&block.ops, opts.word, true, opts.trace != 0);
+        // Each access to scattered memory needs its own lookup
+        work.info.analyze(&block.ops, opts.word, opts.entries == 0, opts.trace != 0);
     }
     let _scope = profile::scope(if opts.trace == 0 { Activity::Generate } else { Activity::TraceTranslate });
     work.places.clear();
@@ -308,9 +315,10 @@ fn emit_block(
         full
     });
     // While registers hold undefined bits, check inline whether the block may run
+    let high = checks_high(block);
     let taint = opts.watch_taint.then(|| {
         let (at, back) = (gen.a.label(), gen.a.label());
-        gen.a.alu_imm(Alu::Cmp, 64, gen.slot(TAINTED), 0);
+        if high { gen.a.alu_imm(Alu::Cmp, 8, gen.slot(TAINTED), 0) } else { gen.a.test_imm(8, gen.slot(TAINTED), TAINTED_LOW as i32) }
         gen.a.jump_if(Cond::NotEqual, at);
         gen.a.bind(back);
         (at, back)
@@ -320,50 +328,49 @@ fn emit_block(
     gen.cold_code(link_start, far);
     if let Some((at, back)) = taint {
         gen.mark_rare("check for undefined bits");
-        let (fresh, clean, slow) = (gen.a.label(), gen.a.label(), gen.a.label());
+        let slow = gen.a.label();
         let insns = block.insns as i32;
         gen.a.bind(at);
-        gen.a.load(64, RDX, gen.slot(RUN_TABLE));
-        gen.a.test(64, Rm::R(RDX), RDX);
-        gen.a.jump_if(Cond::Equal, fresh);
-        // Clear the slots that the previous block defined before it left
-        gen.a.load(64, RAX, gen.slot(RUN_START));
-        gen.a.lea(64, RCX, mem(R15, insns));
-        gen.a.alu(Alu::Sub, 64, RAX, Rm::R(RCX));
-        gen.a.shift_imm(Shift::Shl, 64, Rm::R(RAX), 4);
-        gen.a.alu(Alu::Add, 64, RDX, Rm::R(RAX));
-        gen.a.load(64, RCX, mem(RDX, 0));
-        gen.a.alu_store(Alu::And, 64, gen.slot(LIVE), RCX);
-        gen.a.load(64, RCX, mem(RDX, 8));
-        gen.a.alu_store(Alu::And, 64, gen.slot(LIVE + 1), RCX);
-        gen.a.bind(fresh);
-        gen.a.load(64, RAX, gen.slot(LIVE));
-        gen.a.load(64, RCX, gen.slot(LIVE + 1));
-        gen.a.mov(RDX, RAX);
-        gen.a.alu(Alu::Or, 64, RDX, Rm::R(RCX));
-        gen.a.jump_if(Cond::Equal, clean);
-        let (reads_lo, reads_hi) = (block.reads as u64, (block.reads >> 64) as u64);
-        if reads_lo != 0 {
-            gen.a.constant(RDX, reads_lo);
-            gen.a.test(64, Rm::R(RAX), RDX);
-            gen.a.jump_if(Cond::NotEqual, slow);
+        let halves = [(RAX, block.reads as u64, block.writes as u64), (RCX, (block.reads >> 64) as u64, (block.writes >> 64) as u64)];
+        let halves = &halves[..1 + high as usize];
+        for (i, &(reg, reads, _)) in halves.iter().enumerate() {
+            gen.a.load(64, reg, gen.slot(LIVE + i));
+            if reads != 0 {
+                gen.a.constant(RDX, reads);
+                gen.a.test(64, Rm::R(reg), RDX);
+                gen.a.jump_if(Cond::NotEqual, slow);
+            }
         }
-        if reads_hi != 0 {
-            gen.a.constant(RDX, reads_hi);
-            gen.a.test(64, Rm::R(RCX), RDX);
-            gen.a.jump_if(Cond::NotEqual, slow);
+        // The block will run and define what it writes
+        for (i, &(reg, _, writes)) in halves.iter().enumerate() {
+            gen.a.store(64, gen.slot(SAVED + i), reg);
+            if writes != 0 {
+                gen.a.constant(RDX, !writes);
+                gen.a.alu(Alu::And, 64, reg, Rm::R(RDX));
+                gen.a.store(64, gen.slot(LIVE + i), reg);
+            }
         }
-        gen.a.constant(RAX, table);
-        gen.a.store(64, gen.slot(RUN_TABLE), RAX);
-        gen.a.lea(64, RAX, mem(R15, insns));
-        gen.a.store(64, gen.slot(RUN_START), RAX);
-        gen.a.jump(back);
-        gen.a.bind(clean);
-        gen.a.store_imm(64, gen.slot(TAINTED), 0);
-        gen.a.store_imm(64, gen.slot(RUN_TABLE), 0);
+        gen.a.constant(RDX, &**block as *const Block as u64);
+        gen.a.store(64, gen.slot(RUN_BLOCK), RDX);
+        gen.a.store(64, gen.slot(RUN_BUDGET), R15);
+        if opts.carries() && !block.carried(opts.sp).is_empty() {
+            for i in 0..2 { gen.a.store_imm(64, gen.slot(CARRIED + i), 0); }
+        }
+        if high {
+            gen.a.test(64, Rm::R(RAX), RAX);
+            gen.a.set(Cond::NotEqual, RAX);
+            gen.a.test(64, Rm::R(RCX), RCX);
+            gen.a.set(Cond::NotEqual, RCX);
+            gen.a.alu(Alu::Add, 32, RCX, Rm::R(RCX));
+            gen.a.alu(Alu::Or, 32, RAX, Rm::R(RCX));
+            gen.a.store(8, gen.slot(TAINTED), RAX);
+        } else {
+            gen.a.test(64, Rm::R(RAX), RAX);
+            gen.a.jump_if(Cond::NotEqual, back);
+            gen.a.alu_imm(Alu::And, 8, gen.slot(TAINTED), !(TAINTED_LOW as i32));
+        }
         gen.a.jump(back);
         gen.a.bind(slow);
-        gen.a.store_imm(64, gen.slot(RUN_TABLE), 0);
         gen.a.alu_imm(Alu::Add, 64, Rm::R(R15), insns);
         gen.set_slot(PC, block.pc);
         gen.leave(Reason::Continue);
@@ -409,10 +416,9 @@ pub fn compile(
     opts: &Options,
     (origin, far): (usize, usize),
     first_link: usize,
-    table: u64,
 ) -> Option<Unit> {
     work.reset(origin);
-    let (body, cold) = emit_block(work, block, opts, first_link, table, None, Some(far))?;
+    let (body, cold) = emit_block(work, block, opts, first_link, None, Some(far))?;
     work.a.resolve();
     Some(Unit { body, cold })
 }
@@ -421,7 +427,7 @@ pub fn compile(
 // every member block with direct internal jumps and pinned host registers.
 pub fn compile_graph(
     work: &mut Workspace,
-    members: &[(Arc<Block>, u64)],
+    members: &[Arc<Block>],
     pinned: &[(usize, Pin)],
     opts: &Options,
     origin: usize,
@@ -435,31 +441,30 @@ pub fn compile_graph(
         pinned_x: 0,
         members: Vec::with_capacity(members.len()),
     };
-    let stride = opts.lanes as i32 * 8;
     for &(slot, pin) in pinned {
         match pin {
             Pin::G(reg) => {
                 debug_assert!(slot < 32);
                 graph.pinned[slot] = Some(pin);
                 graph.pinned_g |= 1 << reg;
-                work.a.load(64, reg, mem(RBP, slot as i32 * stride));
+                work.a.load(64, reg, opts.slot(slot));
             }
             Pin::X(reg) => {
                 debug_assert!(slot >= FP && slot < SLOTS && (slot - FP).is_multiple_of(2));
                 graph.pinned[slot] = Some(pin);
                 graph.pinned_x |= 1 << reg;
-                work.a.vmov_from(64, reg, mem(RBP, slot as i32 * stride));
+                work.a.vmov_from(64, reg, opts.slot(slot));
             }
         }
     }
-    for (block, _) in members {
+    for block in members {
         graph.members.push(((block.pc, block.mode), work.a.label()));
     }
     work.a.jump(graph.members[0].1);
 
-    for (idx, (block, table)) in members.iter().enumerate() {
+    for (idx, block) in members.iter().enumerate() {
         work.a.bind(graph.members[idx].1);
-        emit_block(work, block, opts, first_link, *table, Some(&graph), None)?;
+        emit_block(work, block, opts, first_link, Some(&graph), None)?;
     }
     work.a.resolve();
     let cold = work.a.code.len();
@@ -467,8 +472,7 @@ pub fn compile_graph(
 }
 
 impl Gen<'_> {
-    fn stride(&self) -> i32 { self.opts.lanes as i32 * 8 }
-    fn slot_memory(&self, slot: usize) -> Rm { mem(RBP, slot as i32 * self.stride()) }
+    fn slot_memory(&self, slot: usize) -> Rm { self.opts.slot(slot) }
     fn pin(&self, slot: usize) -> Option<Pin> { self.graph?.pinned.get(slot).copied().flatten() }
     fn slot(&self, slot: usize) -> Rm {
         match self.pin(slot) {
@@ -1176,20 +1180,30 @@ impl Gen<'_> {
                 let (a, b) = (self.source(op.a), self.source(op.b));
                 self.fetch(RAX, a);
                 self.fetch(RDX, b);
-                let (start, end) = (op.imm & 0xFFFF_FFFF, op.imm >> 32);
+                let (start, end) = trimmed(op.imm);
                 // The words that the block overwrites first stay as they are
                 if start != 0 { self.a.lea(64, RAX, mem(RAX, start as i32)); }
                 if end != 0 { self.a.lea(64, RDX, mem(RDX, -(end as i32))); }
-                if forgotten(&self.block.ops, op) != Some(8) { return self.a.call_at(self.opts.thunks.forget); }
+                match forgotten(&self.block.ops, op) {
+                    Some(8) => {}
+                    Some(RED_ZONE) => return self.a.call_at(self.opts.thunks.forget_red),
+                    _ => return self.a.call_at(self.opts.thunks.forget),
+                }
                 // One word, such as each push of an x86-64 guest leaves behind
                 let (at, back) = (self.a.label(), self.a.label());
-                self.a.alu(Alu::Cmp, 64, RAX, self.slot(LIMIT));
-                self.a.jump_if(Cond::Above, at);
+                let mut word = RAX;
+                if self.opts.entries > 0 {
+                    emit_lookup(self.a, self.opts, RAX, RDX, at);
+                    word = RDX;
+                } else {
+                    self.a.alu(Alu::Cmp, 64, RAX, self.slot(LIMIT));
+                    self.a.jump_if(Cond::Above, at);
+                }
                 if self.opts.lanes > 1 {
                     self.a.test_imm(8, Rm::R(RAX), 7);
                     self.a.jump_if(Cond::NotEqual, at);
                 }
-                let perms = indexed(R13, RAX, self.opts.lanes as u8, 0);
+                let perms = indexed(R13, word, self.opts.lanes as u8, 0);
                 self.a.load(64, RCX, perms);
                 self.a.alu(Alu::Cmp, 64, RCX, Rm::At(self.opts.thunks.fresh));
                 self.a.jump_if(Cond::Equal, back);
@@ -1229,7 +1243,8 @@ impl Gen<'_> {
                 self.a.jump_if(cond, at);
                 let mode = if op.code == Leave && op.c as u64 != KEEP_MODE { Some(op.c as u64) } else { self.mode };
                 let changes = mode != self.mode;
-                self.cold.push(Cold::Go { at, from: self.pc, target: op.imm, mode, changes, edge: taken, exit });
+                let later = Unwritten::at(self.block, self.i, self.opts);
+                self.cold.push(Cold::Go { at, from: self.pc, target: op.imm, mode, changes, edge: taken, exit, later });
                 if let Some(index) = passed { self.count_edge(index); }
             }
             Trap => {
@@ -1256,7 +1271,7 @@ impl Gen<'_> {
                 }
             }
             JumpTo => self.jump_to(op),
-            Exit if op.imm == Stop::HeapCall as u64 => self.heap_call(op),
+            Exit if op.imm == Stop::Call as u64 => self.serve(op),
             Exit => {
                 let operand = self.source(op.b);
                 self.put(self.slot(EXIT_ARG), operand);
@@ -1507,6 +1522,7 @@ impl Gen<'_> {
     // Check the bounds of an access and return where its data and permissions
     // lie in the host. Groups need RCX as an index.
     fn locate(&mut self, addr: u8, w: u8, fits32: bool, slow: Label) -> (Rm, Rm) {
+        if self.opts.entries > 0 { return self.look_up(addr, w, slow); }
         if !(self.opts.size == WINDOW_32 && fits32) {
             match i32::try_from(self.opts.size - 8) {
                 Ok(limit) => self.a.alu_imm(Alu::Cmp, 64, Rm::R(addr), limit),
@@ -1521,16 +1537,49 @@ impl Gen<'_> {
             self.a.jump_if(Cond::NotEqual, slow);
             return (indexed(R12, addr, 4, 0), indexed(R13, addr, 4, 0));
         }
+        self.stay_inside_word(addr, w, slow);
+        self.spread(addr);
+        (indexed(R12, RCX, 1, 0), indexed(R13, RCX, 1, 0))
+    }
+
+    // Jump to `slow` if an access of a group runs into the next word, which
+    // belongs to another lane
+    fn stay_inside_word(&mut self, addr: u8, w: u8, slow: Label) {
+        if w == 8 { return; }
+        let (at, back) = (self.a.label(), self.a.label());
+        self.a.test_imm(8, Rm::R(addr), w as i32 / 8 - 1);
+        self.a.jump_if(Cond::NotEqual, at);
+        self.a.bind(back);
+        self.cold.push(Cold::Crooked { at, back, addr, w, slow });
+    }
+
+    // RCX = place of a guest address in the memory of a group, where each word is
+    // followed by the same word of the other lanes
+    fn spread(&mut self, addr: u8) {
+        if !self.opts.slow_pdep { return self.a.pdep(64, RCX, addr, Rm::At(self.opts.thunks.rows)); }
+        // 4 * (addr - low) + low
         self.a.load(32, RCX, Rm::R(addr));
         self.a.alu_imm(Alu::And, 32, Rm::R(RCX), 7);
-        if w > 8 {
-            self.a.alu_imm(Alu::Cmp, 32, Rm::R(RCX), 8 - w as i32 / 8);
-            self.a.jump_if(Cond::Above, slow);
-        }
-        // 4 * (addr - low) + low
         self.a.unary(Unary::Neg, 64, Rm::R(RCX));
         self.a.lea(64, RCX, indexed(RCX, RCX, 2, 0));
         self.a.lea(64, RCX, indexed(RCX, addr, 4, 0));
+    }
+
+    // The same for scattered memory
+    fn look_up(&mut self, addr: u8, w: u8, slow: Label) -> (Rm, Rm) {
+        if self.opts.lanes == 1 {
+            emit_lookup(self.a, self.opts, addr, RCX, slow);
+            return (indexed(R12, RCX, 1, 0), indexed(R13, RCX, 1, 0));
+        }
+        emit_lookup(self.a, self.opts, addr, RDX, slow);
+        if w == 64 {
+            self.a.test_imm(8, Rm::R(RDX), 7);
+            self.a.jump_if(Cond::NotEqual, slow);
+            self.a.mov(RCX, RDX);
+            return (indexed(R12, RCX, 4, 0), indexed(R13, RCX, 4, 0));
+        }
+        self.stay_inside_word(RDX, w, slow);
+        self.spread(RDX);
         (indexed(R12, RCX, 1, 0), indexed(R13, RCX, 1, 0))
     }
 
@@ -1540,11 +1589,7 @@ impl Gen<'_> {
         if self.opts.lanes == 1 { return indexed(R12, addr, 1, 0); }
         assert!(self.opts.lanes == 4);
         if w == 64 { return indexed(R12, addr, 4, 0); }
-        self.a.load(32, RCX, Rm::R(addr));
-        self.a.alu_imm(Alu::And, 32, Rm::R(RCX), 7);
-        self.a.unary(Unary::Neg, 64, Rm::R(RCX));
-        self.a.lea(64, RCX, indexed(RCX, RCX, 2, 0));
-        self.a.lea(64, RCX, indexed(RCX, addr, 4, 0));
+        self.spread(addr);
         indexed(R12, RCX, 1, 0)
     }
 
@@ -1596,7 +1641,8 @@ impl Gen<'_> {
             self.extended_load(into.g, data, w, extend);
         }
         if let Some(back) = back { self.a.bind(back); }
-        self.cold.push(Cold::Load { slow, back, addr, into, w, extend, wide: op.imm, exit });
+        let kind = carrying_kind(self.block, self.i, self.opts);
+        self.cold.push(Cold::Load { slow, back, addr, into, w, extend, kind, exit });
         if to_x { self.define_x(into.x) } else { self.define_g(into.g) }
     }
 
@@ -1973,16 +2019,17 @@ impl Gen<'_> {
         if helper.writes >> MODE & 1 != 0 { self.mode = None; }
     }
 
-    // Serve an allocation function, then go on at the return address that
-    // the call has set
-    fn heap_call(&mut self, op: &Op) {
-        let call = self.known(op.b).expect("the lifter names the allocation function");
+    // Serve a function of the C library, then go on at the return address that the
+    // call has set
+    fn serve(&mut self, op: &Op) {
+        let call = self.known(op.b).expect("the lifter names the function");
         debug_assert!(self.waiting.is_empty());
         self.set_slot(PC, self.pc);
         self.spill_pinned();
-        self.a.constant(RAX, &crate::heap::HEAP_HELPERS[call as usize] as *const crate::il::Helper as u64);
+        self.serve_directly(call);
+        self.a.constant(RAX, call);
         self.a.lea(64, RDX, mem(R15, 1));
-        self.a.call_at(self.opts.thunks.helper);
+        self.a.call_at(self.opts.thunks.serve);
         self.reload_pinned(!0);
         self.a.test(32, Rm::R(RAX), RAX);
         let unusual = self.a.label();
@@ -1999,6 +2046,57 @@ impl Gen<'_> {
         self.leave(Reason::Error);
         self.a.bind(finished);
         self.leave(Reason::Continue);
+    }
+
+    // Call the function without the usual detours if no register holds undefined
+    // bits. Otherwise, and if the function gives up, the code behind this goes on.
+    fn serve_directly(&mut self, call: u64) {
+        let abi = self.opts.arch.abi();
+        if self.opts.trace != 0 || self.graph.is_some() { return; }
+        let Some((function, arguments)) = direct_call(self.opts.arch, self.opts.windows, call) else { return };
+        let otherwise = self.a.label();
+        self.a.alu_imm(Alu::Cmp, 64, self.slot(TAINTED), 0);
+        self.a.jump_if(Cond::NotEqual, otherwise);
+        // The return address waits in RBX, which the function keeps
+        match abi.link {
+            Some(link) => self.a.load(64, RBX, self.slot(link)),
+            None => {
+                self.a.load(64, RAX, self.slot(abi.stack_pointer));
+                if self.opts.entries > 0 {
+                    emit_lookup(self.a, self.opts, RAX, RCX, otherwise);
+                    self.a.mov(RAX, RCX);
+                } else {
+                    self.a.alu(Alu::Cmp, 64, RAX, self.slot(LIMIT));
+                    self.a.jump_if(Cond::Above, otherwise);
+                }
+                if self.opts.lanes > 1 {
+                    // An aligned word starts at a multiple of the row
+                    self.a.test_imm(8, Rm::R(RAX), 7);
+                    self.a.jump_if(Cond::NotEqual, otherwise);
+                    self.a.shift_imm(Shift::Shl, 64, Rm::R(RAX), self.opts.lanes.ilog2() as u8);
+                }
+                self.a.mov(RDX, R14);
+                self.a.alu(Alu::And, 64, RDX, indexed(R13, RAX, 1, 0));
+                self.a.alu(Alu::Cmp, 64, RDX, Rm::R(R14));
+                self.a.jump_if(Cond::NotEqual, otherwise);
+                self.a.load(64, RBX, indexed(R12, RAX, 1, 0));
+            }
+        }
+        self.a.load(64, RDI, self.slot(EMU));
+        for (register, &slot) in [RSI, RDX, RCX].into_iter().zip(&arguments) { self.a.load(64, register, self.slot(slot)); }
+        self.a.constant(RAX, function as u64);
+        self.a.call_rm(Rm::R(RAX));
+        self.a.test(64, Rm::R(RDX), RDX);
+        self.a.jump_if(Cond::Equal, otherwise);
+        self.a.store(64, self.slot(abi.result), RAX);
+        if abi.link.is_none() { self.a.alu_imm(Alu::Add, 64, self.slot(abi.stack_pointer), 8); }
+        self.a.store(64, self.slot(PC), RBX);
+        if self.opts.has_modes {
+            self.a.jump_at(self.opts.thunks.dispatch);
+        } else {
+            emit_dispatch(&mut self.a, self.opts, RBX);
+        }
+        self.a.bind(otherwise);
     }
 
     // ---- Rare cases ----
@@ -2052,9 +2150,16 @@ impl Gen<'_> {
         // Taken branches and first stores to a new stack frame still run often
         for at in 0..count {
             match self.cold[at] {
-                Cold::Go { at, from, target, mode, changes, edge, exit } => {
+                Cold::Go { at, from, target, mode, changes, edge, exit, later } => {
                     self.mark_rare("exit of the block");
                     self.a.bind(at);
+                    if later.any() {
+                        let (unwritten, back) = (self.a.label(), self.a.label());
+                        self.a.alu(Alu::Cmp, 64, R15, self.slot(RUN_BUDGET));
+                        self.a.jump_if(Cond::Equal, unwritten);
+                        self.a.bind(back);
+                        self.cold.push(Cold::Unwritten { at: unwritten, back, slots: later });
+                    }
                     self.settle(exit);
                     if let (true, Some(mode)) = (changes, mode) { self.set_slot(MODE, mode); }
                     if let Some(index) = edge { self.count_edge(index); }
@@ -2072,6 +2177,8 @@ impl Gen<'_> {
                     // RDX still holds the permissions of the word. For groups
                     // `locate` already verified 8-byte alignment.
                     let scale = self.opts.lanes as u8;
+                    // A lookup left the place in the storage in RCX
+                    let place = if self.opts.entries > 0 { RCX } else { addr };
                     self.a.bind(fresh);
                     if scale == 1 {
                         self.a.test_imm(8, Rm::R(addr), 7);
@@ -2080,8 +2187,8 @@ impl Gen<'_> {
                     self.a.alu(Alu::Cmp, 64, RDX, Rm::At(self.opts.thunks.fresh));
                     self.a.jump_if(Cond::NotEqual, slow);
                     self.a.load(64, RDX, Rm::At(self.opts.thunks.writable));
-                    self.a.store(64, indexed(R13, addr, scale, 0), RDX);
-                    self.put_store(w, indexed(R12, addr, scale, 0), val);
+                    self.a.store(64, indexed(R13, place, scale, 0), RDX);
+                    self.put_store(w, indexed(R12, place, scale, 0), val);
                     self.a.jump(back);
                 }
                 _ => {}
@@ -2091,18 +2198,19 @@ impl Gen<'_> {
         for at in 0..count {
             let cold = self.cold[at];
             self.mark_rare(match &cold {
-                Cold::Load { .. } => "load", Cold::Store { .. } => "store", Cold::Go { .. } => continue,
+                Cold::Load { .. } => "load", Cold::Store { .. } => "store", Cold::Go { .. } | Cold::Unwritten { .. } => continue,
                 Cold::Trap { .. } => "trap", Cold::Edge { .. } => "edge", Cold::FixNan { .. } => "NaN",
                 Cold::Again { .. } => "operation in Rust", Cold::FixInt { .. } => "integer conversion",
                 Cold::Divide { .. } => "division", Cold::Helper { .. } => "helper",
-                Cold::Forget { .. } => "new stack frame",
+                Cold::Forget { .. } => "new stack frame", Cold::Crooked { .. } => "crooked access",
             });
             match cold {
-                Cold::Load { slow, back, addr, into, w, extend, wide, exit } => {
+                Cold::Load { slow, back, addr, into, w, extend, kind, exit } => {
                     self.a.bind(slow);
                     if let Some(back) = back {
                         self.a.mov(RAX, addr);
-                        self.a.constant(RDX, wide);
+                        self.a.constant(RDX, kind);
+                        if carries(kind) { self.a.constant(RCX, &**self.block as *const Block as u64); }
                         self.a.call_at(self.opts.thunks.load[w.trailing_zeros() as usize - 3]);
                         let failed = self.a.label();
                         self.a.jump_if(Cond::Below, failed);
@@ -2121,7 +2229,7 @@ impl Gen<'_> {
                     if let Some(bail) = bail { self.a.bind(bail); }
                     self.give_up(exit);
                 }
-                Cold::Go { .. } => {}
+                Cold::Go { .. } | Cold::Unwritten { .. } => {}
                 Cold::Trap { at, stop, operand, exit } => {
                     self.a.bind(at);
                     self.put(self.slot(EXIT_ARG), operand);
@@ -2131,8 +2239,18 @@ impl Gen<'_> {
                     self.leave(Reason::Stop);
                 }
                 Cold::Edge { .. } => self.cold.push(cold),
+                Cold::Crooked { at, back, addr, w, slow } => {
+                    self.a.bind(at);
+                    self.a.load(32, RCX, Rm::R(addr));
+                    self.a.alu_imm(Alu::And, 32, Rm::R(RCX), 7);
+                    self.a.alu_imm(Alu::Cmp, 32, Rm::R(RCX), 8 - w as i32 / 8);
+                    self.a.jump_if(Cond::Above, slow);
+                    self.a.jump(back);
+                }
                 Cold::Forget { at, back } => {
                     self.a.bind(at);
+                    // The lookup took RDX
+                    if self.opts.entries > 0 { self.a.lea(64, RDX, mem(RAX, 8)); }
                     self.a.call_at(self.opts.thunks.forget);
                     self.a.jump(back);
                 }
@@ -2191,9 +2309,29 @@ impl Gen<'_> {
                 }
             }
         }
+        self.mark_rare("check for undefined bits");
+        for at in count..self.cold.len() {
+            let Cold::Unwritten { at, back, slots } = self.cold[at] else { continue };
+            self.a.bind(at);
+            self.a.constant(RDX, &**self.block as *const Block as u64);
+            self.a.alu_store(Alu::Cmp, 64, self.slot(RUN_BLOCK), RDX);
+            self.a.jump_if(Cond::NotEqual, back);
+            for source in slots.sources(self.block, self.opts.sp) {
+                self.a.load(64, RAX, self.slot(source.from));
+                if source.turn != 0 { self.a.shift_imm(Shift::Ror, 64, Rm::R(RAX), source.turn); }
+                self.a.constant(RDX, source.slots);
+                self.a.alu(Alu::And, 64, RAX, Rm::R(RDX));
+                self.a.alu_store(Alu::Or, 64, self.slot(LIVE + source.half), RAX);
+                // The next block finds out whether anything is left
+                self.a.alu_imm(Alu::Or, 8, self.slot(TAINTED), source.flag() as i32);
+            }
+            // LIVE is exact again
+            self.a.store_imm(64, self.slot(RUN_BLOCK), 0);
+            self.a.jump(back);
+        }
         self.mark_rare("edge");
         for at in count..self.cold.len() {
-            let Cold::Edge { at, back, counter, first } = self.cold[at] else { unreachable!() };
+            let Cold::Edge { at, back, counter, first } = self.cold[at] else { continue };
             self.a.bind(at);
             // Moves leave the carry clear for the list
             self.a.store_imm(8, counter, SATURATED as i32);

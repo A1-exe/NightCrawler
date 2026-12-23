@@ -5,8 +5,9 @@ use crate::arch::Arch;
 use crate::emu::{EmuExit, Emulator};
 use crate::il::{mask, sext, slots, Builder, Code, Equality, Helper, HelperFn, Stop, Val};
 use crate::lift::eflags::{Flags, AF, CF, DF, OF, PF, SF, ZF};
-use crate::lift::FrontEnd;
-use crate::mmu::{Perm, PermBit, VirtAddr};
+use crate::lift::{read_code, FrontEnd};
+use crate::machine::{self, set_interrupts, NOWHERE};
+use crate::mmu::VirtAddr;
 use crate::state::{CC_A, CC_B, CC_OP, EFLAGS, NEXT_PC, SCRATCH, TLS, TLS2};
 use crate::x86::{self, T0, T1};
 
@@ -21,14 +22,22 @@ pub const RDI: usize = 7;
 
 // Bits of the flags register that EFLAGS keeps: DF, AC and ID
 const SYSTEM_FLAGS: u64 = DF | 1 << 18 | 1 << 21;
-// Bits that a program always finds set: the interrupt flag and bit 1
-const FIXED_FLAGS: u64 = 0x202;
+// Bits that a program always finds set: the interrupt flag and bit 1. A kernel
+// changes the interrupt flag, so there it lives in EFLAGS.
+const FIXED_FLAGS: u64 = 2;
 
 const LONGEST: usize = 15;
 
 pub struct X86 {
     pub long: bool,
     pub flags: Flags,
+    // Whether the code comes from an external snapshot, and whether it runs with
+    // the rights of a kernel
+    outside: bool,
+    kernel: bool,
+    // The segment registers of a snapshot. Code that loads one ends the case or
+    // changes nothing, so they stay the same.
+    selectors: [Option<u64>; 6],
 
     // The current instruction: its bytes, the position of the decoder, and the
     // number of bytes that the program may execute
@@ -60,9 +69,11 @@ pub struct ModRm {
 enum Count { Known(u32), In(Val) }
 
 impl X86 {
-    pub fn new(arch: Arch) -> Self {
+    pub fn new(emu: &Emulator) -> Self {
         Self {
-            long: arch == Arch::X86_64, flags: Flags::new(), bytes: [0; LONGEST], at: 0, limit: 0, start: 0,
+            long: emu.arch == Arch::X86_64, outside: emu.machine.is_some(), kernel: emu.privileged(),
+            selectors: if emu.machine.is_some() { std::array::from_fn(|i| emu.control.get(machine::ES + i as u64)) } else { [None; 6] },
+            flags: Flags::new(), bytes: [0; LONGEST], at: 0, limit: 0, start: 0,
             rex: 0, mandatory: 0, repeat: 0, operand16: false, narrow_address: false, segment: None,
         }
     }
@@ -192,8 +203,9 @@ impl X86 {
 
     // ---- Stack ----
 
-    // Functions may use 128 bytes below the stack pointer of 64-bit programs
-    fn red_zone(&self) -> u64 { if self.long { 128 } else { 0 } }
+    // Functions may use 128 bytes below the stack pointer of 64-bit programs. In a
+    // kernel, an interrupt would overwrite them.
+    fn red_zone(&self) -> u64 { if self.long && !self.kernel { 128 } else { 0 } }
 
     // Memory that comes to lie below the stack pointer and its red zone holds
     // nothing anymore. Every instruction reports its own bytes, so the result does
@@ -212,12 +224,19 @@ impl X86 {
     }
 
     fn push(&mut self, b: &mut Builder, w: u8, val: Val) {
+        let (sp, new) = self.store_below(b, w, val);
+        // Without a red zone, the push has just defined all it uncovers
+        if self.red_zone() > 0 { self.forget(b, new, sp); }
+    }
+
+    // Store a value below the stack pointer and move the pointer there. Returns the
+    // old and the new one.
+    fn store_below(&mut self, b: &mut Builder, w: u8, val: Val) -> (Val, Val) {
         let sp = b.get(RSP);
         let new = b.add_c(self.word(), sp, (w as u64 / 8).wrapping_neg());
         b.store(w, new, val);
-        // Without a red zone, the push has just defined all it uncovers
-        if self.long { self.forget(b, new, sp); }
         b.set(RSP, new);
+        (sp, new)
     }
 
     // Push the return address of a call. The red zone of the caller ends with
@@ -225,9 +244,8 @@ impl X86 {
     // starts uninitialized even when it lies within those 128 bytes.
     fn push_return(&mut self, b: &mut Builder, back: u64) {
         let back = b.c(back);
-        self.push(b, self.word(), back);
-        if self.long {
-            let sp = b.get(RSP);
+        let (_, sp) = self.store_below(b, self.word(), back);
+        if self.red_zone() > 0 {
             let low = b.add_c(self.word(), sp, self.red_zone().wrapping_neg());
             b.push(Code::Forget, 64, low, sp, 0, 0);
         }
@@ -715,19 +733,104 @@ impl X86 {
     fn flags_image(&mut self, b: &mut Builder) -> Val {
         let (raw, system) = (self.flags.raw(b), b.get(EFLAGS));
         let both = b.or(raw, system);
-        b.alu_c(Code::Or, 64, both, FIXED_FLAGS)
+        b.alu_c(Code::Or, 64, both, FIXED_FLAGS | if self.kernel { 0 } else { machine::IF })
     }
 
-    // Selectors that Linux gives to programs
-    fn selector(&self, reg: u32) -> u64 {
-        match (self.long, reg) {
+    fn set_flags_image(&mut self, b: &mut Builder, val: Val) {
+        self.flags.set_raw(b, val);
+        let system = b.and_c(val, SYSTEM_FLAGS | if self.kernel { machine::IF } else { 0 });
+        b.set(EFLAGS, system);
+    }
+
+    // The content of a segment register: what the snapshot says, or the selectors
+    // that Linux gives to programs
+    fn selector(&self, b: &mut Builder, reg: u32) -> Option<Val> {
+        if self.outside {
+            let selector = *self.selectors.get(reg as usize)?;
+            if selector.is_none() { b.stop(Stop::Lacks, machine::ES + reg as u64); }
+            return selector.map(|selector| b.c(selector));
+        }
+        Some(b.c(match (self.long, reg) {
             (true, 1) => 0x33,
             (true, 2) => 0x2B,
             (true, _) | (_, 4) => 0,
             (_, 1) => 0x23,
             (_, 5) => 0x63,
             _ => 0x2B,
+        }))
+    }
+
+    // Instructions with one opcode byte that only a kernel may run. Returns whether
+    // this is one of them.
+    fn kernel_byte(&mut self, b: &mut Builder, opcode: u32) -> bool {
+        match opcode {
+            // Ports: INS, OUTS, IN and OUT
+            0x6C..=0x6F | 0xEC..=0xEF => b.stop(Stop::Leave, 0),
+            0xE4..=0xE7 => {
+                self.imm(1);
+                b.stop(Stop::Leave, 0);
+            }
+            0xF4 => b.stop(Stop::Leave, 0),
+            0xFA | 0xFB => set_interrupts(b, machine::IF, opcode == 0xFB),
+            _ => return false,
         }
+        true
+    }
+
+    // The same for instructions behind the byte 0F
+    fn kernel_two_byte(&mut self, b: &mut Builder, opcode: u32) -> bool {
+        match opcode {
+            // LLDT, LTR and the like. VERW only clears buffers of the processor.
+            0x00 => {
+                let m = self.modrm(b, 0);
+                if m.raw >> 3 & 7 == 5 {
+                    let set = b.c(ZF);
+                    self.flags.replace(b, ZF, set);
+                } else {
+                    b.stop(Stop::Leave, 0);
+                }
+            }
+            // CLTS clears the task flag. INVD and WBINVD only concern the caches.
+            0x06 => self.helper(b, machine::change_control, [machine::CR0, NOWHERE, 8], 0, 0),
+            0x08 | 0x09 => {}
+            // SYSRET, SYSENTER and SYSEXIT
+            0x07 | 0x34 | 0x35 => b.stop(Stop::Leave, 0),
+            // Control and debug registers, whose operand is always a register
+            0x20..=0x23 => {
+                let raw = self.byte();
+                let (reg, slot) = (raw >> 3 & 7 | (self.rex & 4) << 1, raw & 7 | (self.rex & 1) << 3);
+                let args = [if opcode & 1 == 0 { machine::CR0 } else { machine::DR0 } + reg as u64, slot as u64, 0];
+                if opcode & 2 == 0 { self.helper(b, machine::read_control, args, 0, 1 << slot); } else {
+                    self.helper(b, machine::write_control, args, 1 << slot, 0);
+                }
+            }
+            0x30 => self.helper(b, machine::write_msr, [0; 3], slots(&[RAX, RCX, RDX]), slots(&[TLS, TLS2])),
+            0x32 => self.helper(b, machine::read_msr, [0; 3], slots(&[RCX, TLS, TLS2]), slots(&[RAX, RDX])),
+            _ => return false,
+        }
+        true
+    }
+
+    // Instructions behind 0F 01. Programs run a few of them as well.
+    fn system_group(&mut self, b: &mut Builder) -> Option<u64> {
+        let raw = self.peek();
+        if raw >> 6 != 3 {
+            let m = self.modrm(b, 0);
+            // INVLPG only concerns the cache of the page tables
+            if m.raw >> 3 & 7 != 7 { b.stop(Stop::Leave, 0); }
+            return self.kernel.then(|| self.next());
+        }
+        self.byte();
+        match raw {
+            0xD0 => self.helper(b, machine::read_extended_control, [0; 3], 1 << RCX, slots(&[RAX, RDX])),
+            0xF9 => self.helper(b, x86::rdtsc, [1, 0, 0], 0, slots(&[RAX, RDX, RCX])),
+            _ if !self.kernel => return None,
+            // CLAC, STAC and SWAPGS
+            0xCA | 0xCB => set_interrupts(b, machine::AC, raw == 0xCB),
+            0xF8 => self.helper(b, machine::swap_gs, [0; 3], 1 << TLS2, 1 << TLS2),
+            _ => b.stop(Stop::Leave, 0),
+        }
+        Some(self.next())
     }
 
     // Instructions with one opcode byte. Returns the address to continue at, or
@@ -736,6 +839,8 @@ impl X86 {
         // Most opcodes come in pairs, the first of which works on bytes
         let w = if opcode & 1 == 0 { 8 } else { self.operand_width() };
         let wide = self.operand_width();
+        let returns = opcode == 0xCF && self.long && w == 64;
+        if self.kernel && !returns && self.kernel_byte(b, opcode) { return Some(self.next()); }
         match opcode {
             0x00..=0x3F if opcode & 7 < 6 => {
                 let kind = opcode >> 3;
@@ -838,7 +943,7 @@ impl X86 {
             }
             0x8C => {
                 let m = self.modrm(b, 0);
-                let val = b.c(self.selector(m.raw >> 3 & 7));
+                let Some(val) = self.selector(b, m.raw >> 3 & 7) else { return b.done.then(|| self.next()) };
                 let w = if matches!(m.rm, Place::Mem(_)) { 16 } else { wide };
                 self.write(b, w, m.rm, val);
             }
@@ -851,9 +956,11 @@ impl X86 {
             }
             0x8E => {
                 // The thread area itself supplies the base address, so the
-                // selector has no effect
+                // selector has no effect. In a kernel, FS and GS take their base
+                // from a table.
                 let m = self.modrm(b, 0);
                 self.read(b, 16, m.rm);
+                if self.kernel && matches!(m.raw >> 3 & 7, 4 | 5) { b.stop(Stop::Leave, 0); }
             }
             0x8F => {
                 let w = self.stack_width();
@@ -889,9 +996,7 @@ impl X86 {
             0x9D => {
                 let w = self.stack_width();
                 let val = self.pop(b, w);
-                self.flags.set_raw(b, val);
-                let system = b.and_c(val, SYSTEM_FLAGS);
-                b.set(EFLAGS, system);
+                self.set_flags_image(b, val);
             }
             0x9E => {
                 let rax = b.get(RAX);
@@ -984,9 +1089,34 @@ impl X86 {
             }
             0xCC => b.stop(Stop::Breakpoint, 0),
             0xCD => {
-                if self.imm(1) != 0x80 || self.long { return None; }
+                match self.imm(1) {
+                    0x80 if !self.long => {}
+                    0x2E if self.outside => {}
+                    // With this one, Windows ends a program that found itself broken
+                    0x29 if self.outside => {
+                        b.stop(Stop::Abort, 0);
+                        return Some(self.next());
+                    }
+                    _ => return None,
+                }
                 b.set_c(NEXT_PC, self.next());
                 b.stop(Stop::Syscall, 0);
+            }
+            // IRETQ to code of the same privilege. Windows continues a program this way
+            // after an exception.
+            0xCF if returns => {
+                let sp = b.get(RSP);
+                let [target, segment, flags, stack] = std::array::from_fn(|i| {
+                    let at = b.add_c(64, sp, 8 * i as u64);
+                    b.load(64, at)
+                });
+                let Some(current) = self.selector(b, 1) else { return b.done.then(|| self.next()) };
+                let segment = b.and_c(segment, 0xFFFF);
+                let differs = b.xor(segment, current);
+                b.trap(differs, Stop::Leave, target);
+                self.set_flags_image(b, flags);
+                b.set(RSP, stack);
+                b.jump_to(target);
             }
             0xD0..=0xD3 => {
                 let m = self.modrm(b, 0);
@@ -1063,9 +1193,18 @@ impl X86 {
                         let val = self.read(b, w, m.rm);
                         self.push(b, w, val);
                     }
+                    3 | 5 if self.outside && matches!(m.rm, Place::Mem(_)) => b.stop(Stop::Leave, 0),
                     _ => return None,
                 }
             }
+            // Far calls, jumps and returns. A 32-bit program enters 64-bit Windows
+            // through one of them.
+            0x9A | 0xEA if self.outside && !self.long => {
+                self.imm(wide as usize / 8);
+                self.imm(2);
+                b.stop(Stop::Leave, 0);
+            }
+            0xCA | 0xCB | 0xCF if self.outside => b.stop(Stop::Leave, 0),
             _ => return None,
         }
         Some(self.next())
@@ -1113,7 +1252,9 @@ impl X86 {
         let opcode = self.byte();
         let wide = self.operand_width();
         let w = if opcode & 1 == 0 { 8 } else { wide };
+        if self.kernel && self.kernel_two_byte(b, opcode) { return Some(self.next()); }
         match opcode {
+            0x01 if self.outside => return self.system_group(b),
             0x05 if self.long => {
                 let next = self.next();
                 let image = self.flags_image(b);
@@ -1145,7 +1286,7 @@ impl X86 {
             }
             0xA0 | 0xA8 => {
                 let w = self.stack_width();
-                let val = b.c(self.selector(opcode >> 3 & 7));
+                let Some(val) = self.selector(b, opcode >> 3 & 7) else { return b.done.then(|| self.next()) };
                 self.push(b, w, val);
             }
             0xA1 | 0xA9 => {
@@ -1265,6 +1406,19 @@ impl X86 {
     fn group15(&mut self, b: &mut Builder) -> Option<u64> {
         let m = self.modrm(b, 0);
         let Place::Mem(addr) = m.rm else {
+            let Place::Reg(reg) = m.rm else { unreachable!() };
+            if self.repeat == 0xF3 && self.outside && self.long && m.raw >> 3 & 7 < 4 {
+                // RDFSBASE, RDGSBASE, WRFSBASE and WRGSBASE
+                let (w, slot) = (self.operand_width(), [TLS, TLS2][(m.raw >> 3 & 1) as usize]);
+                if m.raw & 0x10 == 0 {
+                    let base = b.get(slot);
+                    self.set_reg(b, w, reg, base);
+                } else {
+                    let base = self.reg(b, w, reg);
+                    b.set(slot, base);
+                }
+                return Some(self.next());
+            }
             // LFENCE, MFENCE and SFENCE
             return (m.raw >= 0xE8).then(|| self.next());
         };
@@ -1339,11 +1493,12 @@ impl X86 {
 }
 
 impl FrontEnd for X86 {
+    fn size(&self) -> usize { self.at.min(self.limit) }
+
     fn lift(&mut self, emu: &Emulator, b: &mut Builder, pc: u64) -> Result<u64, EmuExit> {
         // An instruction may end right before memory that the program cannot run
-        let exec = Perm(PermBit::Execute as u8);
         self.limit = LONGEST;
-        while let Err(_) = emu.memory.read_with_perms(VirtAddr(pc as usize), &mut self.bytes[..self.limit], exec) {
+        while read_code(emu, pc, &mut self.bytes[..self.limit]).is_err() {
             self.limit -= 1;
             if self.limit == 0 { return Err(EmuExit::ExecFault(VirtAddr(pc as usize))); }
         }
@@ -1351,6 +1506,7 @@ impl FrontEnd for X86 {
         (self.rex, self.mandatory, self.repeat) = (0, 0, 0);
         (self.operand16, self.narrow_address, self.segment) = (false, false, None);
         b.begin(pc);
+        let flags = self.flags;
         let opcode = loop {
             let byte = self.byte();
             match byte {
@@ -1380,8 +1536,14 @@ impl FrontEnd for X86 {
             _ => self.one_byte(b, opcode),
         };
         if self.at > self.limit {
-            b.cancel();
             let end = pc + self.limit as u64;
+            // The rest may turn out to be code
+            if emu.machine.as_ref().is_some_and(|machine| machine.is_open(end)) {
+                b.withdraw();
+                self.flags = flags;
+                return Err(EmuExit::ExecFault(VirtAddr(pc as usize)));
+            }
+            b.cancel();
             if self.limit == LONGEST { b.stop(Stop::Illegal, opcode as u64); } else { b.stop(Stop::Fetch, end); }
             return Ok(end);
         }

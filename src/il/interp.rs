@@ -5,7 +5,7 @@
 use crate::coverage::Mode;
 use crate::emu::{EmuExit, Emulator};
 use crate::il::taint::{compares, undefined, Bits};
-use crate::il::{eval, fp, is_integer, mask, Block, Code, Helper, Stop, KEEP_MODE};
+use crate::il::{eval, fp, is_integer, mask, trimmed, Block, Code, Helper, Stop, KEEP_MODE};
 use crate::mmu::{Undefined, VirtAddr};
 use crate::profile::{self, Activity};
 use crate::state::{FP, MODE, MXCSR, PC, SLOTS};
@@ -166,7 +166,14 @@ impl Emulator {
                                     undef[i] = state.bits as u64;
                                     origins[i] = state.origin;
                                 }
-                                Err(cause) => fail!(cause.into()),
+                                Err(cause) => match self.read_device(a, size) {
+                                    Some(Ok(val)) => {
+                                        values[i] = val;
+                                        undef[i] = 0;
+                                    }
+                                    Some(Err(exit)) => fail!(exit),
+                                    None => fail!(cause.into()),
+                                },
                             },
                         }
                         continue;
@@ -182,7 +189,9 @@ impl Emulator {
                             let undefined = Undefined { bits: state as u128, origin: origins[op.b as usize] };
                             self.memory.write_undefined(addr, &bytes[..size], undefined)
                         };
-                        if let Err(cause) = result { fail!(cause.into()); }
+                        if let Err(cause) = result {
+                            if !self.writes_device(a) { fail!(cause.into()); }
+                        }
                         continue;
                     }
                     Code::Require => {
@@ -194,7 +203,8 @@ impl Emulator {
                         continue;
                     }
                     Code::Forget => {
-                        let (start, end) = (a.wrapping_add(op.imm & 0xFFFF_FFFF), b.wrapping_sub(op.imm >> 32));
+                        let (head, tail) = trimmed(op.imm);
+                        let (start, end) = (a.wrapping_add_signed(head), b.wrapping_add_signed(-tail));
                         if a < b && start < end { self.memory.forget(start as usize, end as usize); }
                         continue;
                     }
@@ -220,12 +230,21 @@ impl Emulator {
                     }
                     Code::Trap => {
                         require!(op.a);
-                        if a != 0 { fail!(Emulator::stopped(Stop::from(op.imm), pc, b)); }
+                        if a != 0 { fail!(self.stopped(Stop::from(op.imm), pc, b)); }
                         continue;
                     }
                     Code::Jump => {
                         self.regs.set(PC, op.imm);
                         if op.c as u64 != KEEP_MODE { self.regs.set(MODE, op.c as u64); }
+                        self.instret += 1;
+                        return Ok(());
+                    }
+                    Code::Follow => {
+                        require!(op.a);
+                        self.jump_source = pc;
+                        self.coverage.edge(pc, a);
+                        if a == op.imm { continue; }
+                        self.regs.set(PC, a);
                         self.instret += 1;
                         return Ok(());
                     }
@@ -237,7 +256,7 @@ impl Emulator {
                         self.instret += 1;
                         return Ok(());
                     }
-                    Code::Exit => fail!(Emulator::stopped(Stop::from(op.imm), pc, b)),
+                    Code::Exit => fail!(self.stopped(Stop::from(op.imm), pc, b)),
                     _ => {
                         let mut mxcsr = self.regs.get(MXCSR);
                         values[i] = fp::with_env(&mut mxcsr, || fp::eval(op, a, b, c));

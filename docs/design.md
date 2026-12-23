@@ -4,6 +4,7 @@ NightCrawler translates the machine code of every guest into one intermediate la
 
 - [il.md](il.md) specifies the intermediate language and the graph tier.
 - [vector.md](vector.md) describes vectorized emulation.
+- [avx512.md](avx512.md) compares it with gamozolabs' AVX-512 emulator.
 - [harness.md](harness.md) explains how to choose the snapshot and place the input.
 - [targets.md](targets.md) shows how to build programs that run fast.
 - [roadmap.md](roadmap.md) tracks the performance steps and measurements.
@@ -103,8 +104,8 @@ QEMU shows that an ordinary JIT gains about ten times. Vectorization multiplies 
 All engines work on the same structure (`src/state.rs`, `src/mmu.rs`), using lane count `L = 1` for standalone runs and `L = 4` for vector groups.
 
 - **Registers (`src/state.rs`):** `Bank` lays out 128 guest slots and 128 host slots of 64 bits each, interleaved across lanes (`slot * L + lane`), followed by interleaved per-edge coverage counters and one list (`Touched`) of the hashed edges that any lane visited. With four lanes, one 256-bit load reads a guest register of the whole group.
-- **Memory (`src/mmu.rs`):** 8-byte words alternate across lanes at `(a / 8) * 8 * L + n * 8 + a % 8`. With one lane, this matches a flat byte array. Guests with 32-bit registers reserve a 4 GiB flat window per lane (removing bounds checks); 64-bit guests (and MIPS n32) pair a flat window with up to 256 MiB of far memory in 1 MiB pieces below `1 << 47`.
-- **Permissions (`src/mmu.rs`):** One byte per guest byte in the same interleaved layout, encoding `Execute`, `Write`, `Read`, `ReadAfterWrite`, `Tail`, `Freed`, `Shadowed`, and `Clean`.
+- **Memory (`src/mmu.rs`):** 8-byte words alternate across lanes at `(a / 8) * 8 * L + n * 8 + a % 8`. With one lane, this matches a flat byte array. Guests with 32-bit registers reserve a 4 GiB flat window per lane (removing bounds checks); 64-bit guests (and MIPS n32) pair a flat window with up to 256 MiB of far memory in 1 MiB pieces below `1 << 47`. Snapshots of other machines, and programs linked above 1 GiB, have no flat window. All of their memory lies in such pieces, and generated code finds them through a lookup table in front of the contents.
+- **Permissions (`src/mmu.rs`):** One byte per guest byte in the same interleaved layout, encoding `Execute`, `Write`, `Read`, `ReadAfterWrite`, `Tail`, `Freed`, `Shadowed`, and `Clean`. Pages inside of large new blocks get theirs at the first access (`Mmu::settle`), as [vector.md](vector.md#lanes-in-memory) explains.
 
 `src/jit/scalar.rs` and `src/jit/runtime.rs` parameterize code generation by `opts.lanes` (`1` or `4`). One shared scalar engine can therefore run a lone diverging lane directly inside a four-lane group's interleaved memory and register bank without copying state ([vector.md](vector.md#two-kinds-of-code)).
 
@@ -140,14 +141,18 @@ The IL covers instructions. A Linux program needs more, and each architecture de
 | `src/threads.rs` | Cooperative thread scheduler, futexes, signals, and deterministic virtual clocks/timers |
 | `src/files.rs` | Copy-on-write in-memory file system, descriptors, and pipes shadowing host files |
 | `src/harness.rs` | Options `--snapshot`, `--input` and `--until`: running up to the snapshot, and placing each input |
+| `src/snapshot.rs` | Reads the directory that a debugger's state comes in, and builds an emulator from it |
+| `src/machine.rs` | What belongs to such a machine: control registers, devices, replaced functions, exception tables, and the meaning of each exit |
+| `src/routines.rs` | Replacements for the memory and string functions of the C library |
 | `src/pace.rs` | Choice between single runs and groups for `--engine auto` |
 | `src/fuzz.rs`, `src/mutate.rs`, `src/coverage.rs` | Snapshot fuzzing loop, corpus management, comparison solver, mutator, and edge-coverage maps |
+| `src/differ.rs` | Register coverage: news in the registers in which the lanes of a group differ |
 | `src/profile.rs` | Per-thread TSC activity scopes, `SIGPROF` PC sampling, and profile reports |
 | `src/host.rs`, `src/hash.rs` | Direct `mmap`/`madvise` wrappers (`Pages`, `CodePages`) and fast non-cryptographic hash maps |
 | `src/softfloat.rs` | Integer-based IEEE 754 arithmetic for half, bfloat16, single, double, and quad precision |
-| `src/il/` | IL definitions and builder (`mod.rs`), SSE-backed FP ops (`fp.rs`), interpreter (`interp.rs`), block analysis (`opt.rs`), and undefined-bit propagation (`taint.rs`) |
+| `src/il/` | IL definitions and builder (`mod.rs`), SSE-backed FP ops (`fp.rs`), interpreter (`interp.rs`), block analysis (`opt.rs`), undefined-bit propagation (`taint.rs`), and loads whose undefined bits need no exit (`carried.rs`) |
 | `src/lift/` | Block lifter (`mod.rs`), five guest front ends (`riscv.rs`, `aarch64.rs`, `arm.rs`, `x86.rs` + `sse.rs`, `mips.rs`), and lazy flag trackers (`nzcv.rs`, `cpsr.rs`, `eflags.rs`) |
-| `src/jit/` | Code cache (`mod.rs`), x86-64/AVX2 assembler (`asm.rs`), shared thunks (`runtime.rs`), scalar JIT (`scalar.rs`), loop graphs (`graph.rs`), four-lane scheduler (`group.rs`), AVX2 JIT (`vector.rs`), and differential verifier (`verify.rs`) |
+| `src/jit/` | Code cache (`mod.rs`), x86-64/AVX2 assembler (`asm.rs`), shared thunks (`runtime.rs`), scalar JIT (`scalar.rs`), loop graphs (`graph.rs`), four-lane scheduler (`group.rs`), AVX2 JIT (`vector.rs`), chains of blocks for its hot loops (`chain.rs`), library and heap calls of a whole group (`serve.rs`), and differential verifier (`verify.rs`) |
 | `src/riscv/`, `src/arm/`, `src/x86/`, `src/mips/` | Architecture-specific helper functions for vectors, cryptography, floating-point corner cases, media ops, x87, and host SSE stubs |
 
 ## Invariants
@@ -159,15 +164,15 @@ Every engine preserves six properties, and tests check each one:
 3. **Instruction counts and coverage match across engines.** `--engine verify` (`src/jit/verify.rs`) compares exits, registers, undefined bits, and memory between the scalar JIT (including loop graphs) and the interpreter across short stretches. `--engine verify-vector` (`src/fuzz.rs`) repeats every lane of a four-lane group on a single emulator and compares exits, instruction counts, registers, memory, undefined bits, and coverage signatures. `tests/guest.rs` (`programs_run_on_every_architecture`, `loops_match_under_verify`, `far_memory_matches_under_verify`, `vector_fuzzer_matches_single_lane`) runs both verifiers.
 4. **A lane never observes another lane.** Each lane has its own interleaved register and memory slots (`src/state.rs`, `src/mmu.rs`). The reset of a group restores a block in all lanes as soon as one lane changed it, which leaves the others at the snapshot's contents (`a_group_resets_together`), and vector stores check permissions for all four lanes before modifying memory (`src/jit/vector.rs`). `--engine verify-vector`, `src/jit/group.rs` (`diverging_lanes_match_single_runs`), and `src/jit/vector.rs` (`stress_splits_and_stucks_match_single_runs`, which forces random scheduler splits) verify lane isolation.
 5. **Results do not depend on where blocks begin.** Groups end blocks at points where lanes can meet, and an interrupted block goes on in a new one, so a front end may carry nothing from one instruction to the next that a later block would miss. `src/emu.rs` (`prologues_forget_the_same_bytes_in_any_block`) runs an x86-64 prologue as one block and as single instructions and compares the bytes that lose their contents.
-6. **All engines reach the same results.** Case counts, corpus, edges and faults depend on the seed and not on the engine, so `--engine auto` may change between single runs and groups whenever it likes. `tests/guest.rs` (`groups_and_single_lanes_agree_at_every_case_limit`, `a_session_that_changes_between_engines_finds_the_same`) compares whole sessions.
+6. **All engines reach the same results.** Case counts, corpus, edges and faults depend on the seed and not on the engine, so `--engine auto` may change between single runs and groups whenever it likes. `--register-coverage` compares the lanes of a group, so a session with it runs mutated inputs in groups only. `tests/guest.rs` (`groups_and_single_lanes_agree_at_every_case_limit`, `a_session_that_changes_between_engines_finds_the_same`) compares whole sessions.
 
 ## Risks
 
 | Risk | Status and outcome |
 | --- | --- |
 | Front-end semantics contain errors | Open for as long as front ends change. `tests/isa_diff.py` (RISC-V), `tests/random_diff.py` (AArch64, ARM, Thumb, x86-64, i386, MIPS32/64 against QEMU or the host), and `tests/guest.rs` (`programs_run_on_every_architecture`) catch mismatches |
-| The vector engine gains too little on AVX2 | This happened on real programs. The goal was 1.5 times the speed of the scalar JIT. Groups reach up to 2.5 times on loops of arithmetic, but 0.87 to 1.12 times on a parser and an interpreter. The default engine `auto` measures both ways and uses the faster one, and [vector.md](vector.md#results) names the causes |
-| This processor lacks AVX-512 | No AVX-512 back end exists. `src/jit/vector.rs` targets AVX2 only, because the Ryzen 7 5800X development machine cannot run or test AVX-512 code |
+| The vector engine gains too little on AVX2 | This happened on real programs. The goal was 1.5 times the speed of the scalar JIT. Groups reach up to 4.3 times on loops of arithmetic, but 0.7 to 1.2 times on parsers. The default engine `auto` measures both ways and uses the faster one, and [vector.md](vector.md#results) names the causes |
+| This processor lacks AVX-512 | No AVX-512 back end exists. `src/jit/vector.rs` targets AVX2 only, because the Ryzen 7 5800X development machine cannot run or test AVX-512 code. [avx512.md](avx512.md) shows what that costs |
 | Floating-point flags differ between lanes | Solved. Vector code logs the operands, and Rust repeats the operations for each lane if a new flag appears, as [vector.md](vector.md#vector-code) explains. `floating_point_matches_interpreter` compares results and flags with the interpreter |
 | A change breaks one guest or engine unnoticed | Open. Every change must pass `cargo test`, `--engine verify`, `--engine verify-vector`, `tests/isa_diff.py`, and `tests/random_diff.py` |
 

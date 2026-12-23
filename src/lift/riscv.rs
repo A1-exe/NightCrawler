@@ -21,6 +21,8 @@ pub struct Riscv {
     // Single-precision values that this block put into a register, and which
     // therefore carry a valid NaN box
     boxed: [Option<Val>; 32],
+    // Bytes of the current instruction
+    size: usize,
 }
 
 fn run_execute(emu: &mut Emulator, [instr, ..]: [u64; 3]) -> Result<(), EmuExit> {
@@ -31,7 +33,7 @@ impl Riscv {
     pub fn new(arch: Arch, mode: u64) -> Self {
         let wide = arch == Arch::Riscv64;
         Self {
-            xlen: if wide { 64 } else { 32 }, expand: rvc::table(wide), soft_rounding: mode != 0, boxed: [None; 32],
+            xlen: if wide { 64 } else { 32 }, expand: rvc::table(wide), soft_rounding: mode != 0, boxed: [None; 32], size: 0,
         }
     }
 
@@ -377,6 +379,8 @@ impl Riscv {
 }
 
 impl FrontEnd for Riscv {
+    fn size(&self) -> usize { self.size }
+
     fn lift(&mut self, emu: &Emulator, b: &mut Builder, pc: u64) -> Result<u64, EmuExit> {
         let half = fetch(emu, pc, 2)? as u16;
         let (instr, length) = if half & 3 != 3 {
@@ -385,6 +389,7 @@ impl FrontEnd for Riscv {
             (fetch(emu, pc, 4)? as u32, 4)
         };
         b.begin(pc);
+        self.size = length as usize;
         let w = self.xlen;
         let next = pc.wrapping_add(length) & crate::il::mask(w);
         // Zero marks an illegal compressed instruction

@@ -9,7 +9,7 @@ use crate::files::{FileType, Files};
 use crate::heap::{heap_symbols, HeapCall};
 use crate::lift::mips::{NAN_2008, WIDE_FPU};
 use crate::state::MODE;
-use crate::mmu::{page_align, Perm, PermBit, VirtAddr, MAX_FAR_ADDR, PAGE_SIZE};
+use crate::mmu::{page_align, Perm, PermBit, VirtAddr, FAR_PIECE, MAX_SCATTERED, PAGE_SIZE};
 
 // Auxiliary vector keys, from the kernel's auxvec.h
 const AT_NULL: u64 = 0;
@@ -52,6 +52,14 @@ pub struct Program {
     pub arch: Arch,
     // End of the addresses that a program with fixed addresses occupies
     pub end: usize,
+    // The pieces of memory that it occupies, as `Mmu::scattered` expects them
+    pub pieces: Vec<usize>,
+}
+
+// Highest end of a range of memory. The last page of a 64-bit address space stays
+// empty, as it does on real systems.
+fn highest_end(arch: Arch) -> u64 {
+    if arch.word() == 8 { 0u64.wrapping_sub(PAGE_SIZE as u64) } else { 1 << 32 }
 }
 
 // Inspect a program before any memory exists
@@ -61,21 +69,28 @@ pub fn inspect(path: &str) -> Result<Program, EmuExit> {
         .map_err(|e| load_error(format!("{path}: not a valid ELF file: {e}")))?;
     let arch = Arch::of(&file.ehdr).ok_or_else(|| load_error(format!("{path}: unsupported architecture")))?;
     let mut end = 0;
+    let mut pieces = Vec::new();
     if file.ehdr.e_type == ET_EXEC {
-        for segment in file.segments().into_iter().flatten().filter(|s| s.p_type == PT_LOAD) {
-            end = end.max(segment.p_vaddr.saturating_add(segment.p_memsz));
+        for segment in file.segments().into_iter().flatten().filter(|s| s.p_type == PT_LOAD && s.p_memsz > 0) {
+            let last = segment.p_vaddr.saturating_add(segment.p_memsz);
+            // Keep link addresses within the guest address space
+            if last > highest_end(arch) || segment.p_memsz > MAX_SCATTERED as u64 {
+                return Err(load_error(format!("{path}: segments lie too high")));
+            }
+            end = end.max(last);
+            pieces.extend(segment.p_vaddr as usize / FAR_PIECE..=(last - 1) as usize / FAR_PIECE);
         }
-        // Keep link addresses within the guest address space
-        let limit = if arch.word() == 8 { MAX_FAR_ADDR as u64 } else { 1u64 << 32 };
-        if end > limit { return Err(load_error(format!("{path}: segments lie too high"))); }
+        pieces.sort_unstable();
+        pieces.dedup();
     }
-    Ok(Program { arch, end: page_align(end as usize) })
+    Ok(Program { arch, end: page_align(end as usize), pieces })
 }
 
 // Find the address of a symbol in the files that the guest has mapped so far, the
 // program first. The name of a file stands for its first byte, so that the places
 // which `Emulator::describe` prints work as well.
 pub fn find_symbol(emu: &Emulator, name: &str) -> Option<u64> {
+    if let Some(address) = emu.machine.as_ref().and_then(|machine| machine.symbol(name)) { return Some(address); }
     let defined = emu.images.iter().find_map(|(range, offset, path)| {
         let contents = std::fs::read(path).ok()?;
         let file = ElfBytes::<AnyEndian>::minimal_parse(&contents).ok()?;
@@ -187,9 +202,8 @@ impl Emulator {
         let loads = || segments.iter().filter(|s| s.p_type == PT_LOAD);
 
         let low = loads().map(|s| s.p_vaddr).min().ok_or_else(|| parse_error("no loadable segments"))? as usize;
-        let limit = if self.arch.word() == 8 { MAX_FAR_ADDR as u64 } else { 1u64 << 32 };
         let high = loads().try_fold(0, |end, s| Some(end.max(s.p_vaddr.checked_add(s.p_memsz)?)))
-            .filter(|&end| end <= limit)
+            .filter(|&end| end <= highest_end(self.arch))
             .ok_or_else(|| parse_error("segments do not fit in guest memory"))? as usize;
 
         let bias = match file.ehdr.e_type {
