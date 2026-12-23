@@ -11,9 +11,10 @@
 // cannot run costs little more than in a single run.
 
 use crate::coverage::{Coverage, Mode};
+use crate::differ::{Differ, Event, Site};
 use crate::emu::{EmuExit, EngineKind, Emulator};
 use crate::jit::runtime::{WAIT_PC, WAIT_SP};
-use crate::jit::vector::{Turn, VectorEngine};
+use crate::jit::vector::{general, Turn, VectorEngine};
 use crate::jit::Engine;
 use crate::il::fp::ALL_FLAGS;
 use crate::state::{MODE, MXCSR, PC};
@@ -30,7 +31,11 @@ const DOUBLINGS: u32 = 8;
 pub struct Group {
     pub lanes: Vec<Emulator>,
     engine: Box<Engine>,
-    vector: Box<VectorEngine>,
+    pub(super) vector: Box<VectorEngine>,
+    // Whether the code may lie in memory that the guest writes as well
+    finds_code: bool,
+    // Register coverage, if the user asked for it
+    pub differ: Option<Box<Differ>>,
     // How often `run` picked a lane or vector code
     #[cfg(test)]
     turns: usize,
@@ -45,12 +50,28 @@ impl Group {
         }
         let engine = Box::new(Engine::for_group(&lanes[0]));
         let vector = Box::new(VectorEngine::new(&lanes[0]));
-        Self { lanes, engine, vector, #[cfg(test)] turns: 0 }
+        let finds_code = base.machine.as_ref().is_some_and(|machine| !machine.open.is_empty());
+        let differ = base.register_coverage.map(|limit| Box::new(Differ::new(limit)));
+        Self { lanes, engine, vector, finds_code, differ, #[cfg(test)] turns: 0 }
+    }
+
+    // The register events of the last run, for each lane whose case counts
+    pub fn events(&mut self, counts: [bool; LANES]) -> [Vec<Event>; LANES] {
+        self.differ.as_mut().map_or_else(Default::default, |differ| differ.take(counts))
     }
 
     #[cfg(test)]
     pub fn set_stress(&mut self, stress: bool) {
         self.vector.opts.stress = stress;
+    }
+
+    // Count edges, and join blocks to chains as soon as possible
+    #[cfg(test)]
+    pub fn hurry_chains(&mut self) {
+        for lane in &mut self.lanes { lane.coverage.mode = Mode::Edges; }
+        // This may replace the engine
+        self.prepare();
+        self.vector.chains.hurry();
     }
 
     pub fn coverage(&self) -> [&Coverage; LANES] {
@@ -97,9 +118,14 @@ impl Group {
         let mut alone = 0..0;
         // Tries in a row without progress
         let mut fruitless = 0;
+        // Whether a lane ran alone since the last vector code
+        let mut apart = false;
         while live > 0 {
             #[cfg(test)]
             { self.turns += 1; }
+            // The lanes share their translations, so what one of them found out about
+            // the code must reach the others before they go on
+            if self.finds_code { self.lanes.iter_mut().for_each(Emulator::share_code); }
             let mut pause_at = u64::MAX;
             let (lane, wait) = if let Some(lane) = alone.next() {
                 if fruitless < 2 {
@@ -111,8 +137,13 @@ impl Group {
                 }
             } else {
                 if live == LANES && self.agree(&keys) {
+                    if let (true, Some(differ)) = (apart, &mut self.differ) {
+                        // SAFETY: the pointer leads to the registers of these lanes
+                        unsafe { differ.look_at(self.lanes[0].regs.base, keys[0].1, Site::Meet, general(&self.vector.opts)); }
+                    }
+                    apart = false;
                     let before = self.lanes[0].instret;
-                    let turn = self.vector.run(&mut self.lanes);
+                    let turn = self.vector.run(&mut self.lanes, self.differ.as_deref_mut());
                     if self.lanes[0].instret - before >= PROGRESS { fruitless = 0; }
                     match turn {
                         Turn::Stuck => {
@@ -123,8 +154,9 @@ impl Group {
                         Turn::Exits(batch) => {
                             for (i, exit) in batch.into_iter().enumerate() {
                                 let Some(exit) = exit else { continue };
-                                exits[i] = settle(i, &mut self.lanes[i], exit);
-                                self.lanes[i].plan_next_event();
+                                let emu = &mut self.lanes[i];
+                                exits[i] = emu.refine(exit).and_then(|exit| settle(i, emu, exit));
+                                emu.plan_next_event();
                                 live -= exits[i].is_some() as usize;
                             }
                         }
@@ -143,6 +175,7 @@ impl Group {
                 (lane, wait.unwrap_or((u64::MAX, u64::MAX)))
             };
             last = lane;
+            apart = true;
 
             let emu = &mut self.lanes[lane];
             emu.regs.set(WAIT_SP, wait.0);
@@ -166,7 +199,7 @@ mod tests {
     use super::*;
     use crate::arch::Arch;
     use crate::coverage::Mode;
-    use crate::mmu::{Perm, PermBit, UninitMode};
+    use crate::mmu::{Perm, PermBit, UninitMode, VirtAddr};
     use crate::riscv::Register;
     use crate::state::SLOTS;
 
@@ -215,6 +248,10 @@ mod tests {
             | 0x6f
     }
 
+    fn jalr(rd: u32, rs1: u32, imm: i32) -> u32 {
+        (((imm as u32) & 0xfff) << 20) | (rs1 << 15) | (rd << 7) | 0x67
+    }
+
     // Place a RISC-V program in executable memory, followed by an ECALL
     fn emulator(program: &[u32], uninit: UninitMode) -> Emulator {
         let mut emu = Emulator::new(Arch::Riscv64, 1024 * 1024, uninit);
@@ -224,6 +261,25 @@ mod tests {
         emu.memory.map(base, code.len(), &code, rx).unwrap();
         emu.set_pc(base.0 as u64);
         emu
+    }
+
+    // The lookup table for jumps must not take an entry without code for the block at
+    // the first or the last address
+    #[test]
+    fn jumps_reach_the_ends_of_the_address_space() {
+        for target in [0u64, 1, !0, !1, !3] {
+            let mut base = Emulator::new(Arch::X86_64, 1024 * 1024, UninitMode::Off);
+            let code = [0xFF, 0xE0]; // jmp rax
+            let at = base.memory.reserve(code.len(), 16).unwrap();
+            base.memory.map(at, code.len(), &code, Perm(PermBit::Read as u8 | PermBit::Execute as u8)).unwrap();
+            base.set_pc(at.0 as u64);
+            base.regs.set(0, target);
+            base.engine = EngineKind::Jit;
+            let expected = EmuExit::ExecFault(VirtAddr(target as usize));
+            let mut group = Group::new(&base);
+            assert_eq!(group.run(|_, _, exit| Some(exit)), std::array::from_fn(|_| expected.clone()), "{target:#x}");
+            assert_eq!(base.run(), expected, "{target:#x}");
+        }
     }
 
     #[test]
@@ -286,6 +342,140 @@ mod tests {
                     assert_eq!(lane.taint.get(slot), single.taint.get(slot), "lane {i} taint slot {slot}");
                 }
                 assert_eq!(lane.coverage.signature(), single.coverage.signature(), "lane {i} coverage");
+            }
+        }
+    }
+
+    // Straight-line blocks whose registers start equal in some lanes. The events must
+    // name each value that the interpreter finds at the end of a block, up to the
+    // limit, and new extremes after that.
+    #[test]
+    fn register_coverage_reports_the_values_of_the_interpreter() {
+        use crate::differ::Kind;
+        use std::collections::BTreeMap;
+        let mut rng = nightcrawler::Rng::new_with_seed(0xD1FF);
+        let mut draw = |n: usize| (rng.rng() as u64 >> 8) as usize % n;
+        // Holds the address of the program
+        const BASE: u32 = 29;
+        for round in 0..60 {
+            let mut program = Vec::new();
+            let mut ends = Vec::new();
+            for _ in 0..1 + draw(4) {
+                let mut written = 0u32;
+                for _ in 0..1 + draw(12) {
+                    let (rd, a, b) = (5 + draw(12) as u32, 5 + draw(12) as u32, 5 + draw(12) as u32);
+                    program.push(match draw(3) {
+                        0 => addi(rd, a, 1 + draw(100) as i32),
+                        1 => andi(rd, a, 7 + draw(1000) as i32),
+                        _ => add(rd, a, b),
+                    });
+                    written |= 1 << rd;
+                }
+                // Go on with a new block: at the target of a jump, or of a taken branch
+                let next = 4 * (program.len() as i32 + 1);
+                program.push(if draw(2) == 0 { jalr(0, BASE, next) } else { branch(1, BASE, 0, 4) });
+                ends.push((program.len(), written));
+            }
+            let limit = if round % 2 == 0 { 256 } else { 4 };
+            let mut base = emulator(&program, UninitMode::Off);
+            base.engine = EngineKind::Jit;
+            base.register_coverage = Some(limit);
+            let mut group = Group::new(&base);
+            let mut known: BTreeMap<(usize, u32), Vec<u64>> = BTreeMap::new();
+            for _ in 0..12 {
+                // Each register differs in none, one or all of the lanes
+                let inputs: [[u64; 32]; LANES] = {
+                    let mut rows = [[0; 32]; LANES];
+                    for reg in 5..17 {
+                        let (kind, value) = (draw(4), draw(1 << 40) as u64);
+                        for (lane, row) in rows.iter_mut().enumerate() {
+                            row[reg] = if kind == 0 || kind == 1 && lane == 2 { draw(1 << 40) as u64 } else { value };
+                        }
+                    }
+                    rows
+                };
+                let start = |emu: &mut Emulator, lane: usize| {
+                    for reg in 5..17 { emu.regs.set(reg, inputs[lane][reg]); }
+                    emu.regs.set(BASE as usize, emu.pc());
+                };
+                group.reset(&base);
+                for lane in 0..LANES { start(&mut group.lanes[lane], lane); }
+                assert_eq!(group.run(|_, _, exit| Some(exit)), std::array::from_fn(|_| EmuExit::Syscall));
+                let events = group.events([true; LANES]);
+
+                let mut expected = Vec::new();
+                for (block, &(end, written)) in ends.iter().enumerate() {
+                    let states: [Vec<u64>; LANES] = std::array::from_fn(|lane| {
+                        let mut emu = emulator(&program[..end], UninitMode::Off);
+                        emu.engine = EngineKind::Interpreter;
+                        start(&mut emu, lane);
+                        assert_eq!(emu.run(), EmuExit::Syscall);
+                        (0..32).map(|reg| emu.regs.get(reg)).collect()
+                    });
+                    for reg in (0..32).filter(|reg| written >> reg & 1 != 0) {
+                        let row: [u64; LANES] = std::array::from_fn(|lane| states[lane][reg as usize]);
+                        if row.iter().all(|&value| value == row[0]) { continue; }
+                        let known = known.entry((block, reg)).or_default();
+                        if known.len() < limit {
+                            for (lane, value) in row.into_iter().enumerate() {
+                                if known.len() == limit || known.contains(&value) { continue; }
+                                known.push(value);
+                                expected.push((lane, reg, Kind::Value, value));
+                            }
+                            continue;
+                        }
+                        let (low, high) = (*row.iter().min().unwrap(), *row.iter().max().unwrap());
+                        let first = |value| row.iter().position(|&other| other == value).unwrap();
+                        if high > *known.iter().max().unwrap() { expected.push((first(high), reg, Kind::High, high)); }
+                        if low < *known.iter().min().unwrap() { expected.push((first(low), reg, Kind::Low, low)); }
+                        known.extend([low, high]);
+                    }
+                    if end == program.len() {
+                        for (lane, state) in states.iter().enumerate() {
+                            for reg in 5..17 { assert_eq!(group.lanes[lane].regs.get(reg), state[reg], "lane {lane} x{reg}"); }
+                        }
+                    }
+                }
+                let mut found: Vec<_> = events.iter().enumerate()
+                    .flat_map(|(lane, events)| events.iter().map(move |event| (lane, event.slot as u32, event.kind, event.value)))
+                    .collect();
+                found.sort();
+                expected.sort();
+                assert_eq!(found, expected, "round {round}");
+            }
+        }
+    }
+
+    // Two calls of one function return the same values. They count for each caller,
+    // although `ret` has already taken the return address off the stack.
+    #[test]
+    fn register_coverage_tells_callers_apart() {
+        const RAX: usize = 0;
+        const RSP: usize = 4;
+        const RDI: usize = 7;
+        let code = [
+            0xE8, 7, 0, 0, 0, // call f
+            0xE8, 2, 0, 0, 0, // call f
+            0x0F, 0x05,       // syscall
+            0x8D, 0x47, 0x01, // f: lea eax, [rdi + 1]
+            0xC3,             // ret
+        ];
+        let mut base = Emulator::new(Arch::X86_64, 1024 * 1024, UninitMode::Off);
+        let at = base.memory.reserve(code.len(), 16).unwrap();
+        base.memory.map(at, code.len(), &code, Perm(PermBit::Read as u8 | PermBit::Execute as u8)).unwrap();
+        let stack = base.memory.alloc(256).unwrap().0 as u64 + 128;
+        base.regs.set(RSP, stack);
+        base.set_pc(at.0 as u64);
+        base.engine = EngineKind::Jit;
+        base.register_coverage = Some(16);
+        let mut group = Group::new(&base);
+        for round in 0..2 {
+            group.reset(&base);
+            for (lane, emu) in group.lanes.iter_mut().enumerate() { emu.regs.set(RDI, 10 + lane as u64); }
+            assert_eq!(group.run(|_, _, exit| Some(exit)), std::array::from_fn(|_| EmuExit::Syscall));
+            for (lane, events) in group.events([true; LANES]).into_iter().enumerate() {
+                assert!(events.iter().all(|event| (event.slot as usize, event.value) == (RAX, 11 + lane as u64)));
+                assert_eq!(events.len(), if round == 0 { 2 } else { 0 });
             }
         }
     }

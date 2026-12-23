@@ -10,12 +10,16 @@
 // of an instruction until nothing in it can fault anymore, so that a fault
 // always finds the registers as they were before the instruction.
 
+pub mod carried;
 pub mod fp;
 pub mod interp;
 pub mod opt;
 pub mod taint;
 
+use std::sync::OnceLock;
+
 use crate::emu::{EmuExit, Emulator};
+use crate::il::carried::Carried;
 use crate::state::SLOTS;
 
 pub type Val = u32;
@@ -108,6 +112,9 @@ pub enum Code {
     Leave,
     // Stop with `Stop` number `imm` if `a` is not zero. `b` is its operand.
     Trap,
+    // An indirect jump to address `a` inside a chain of blocks (see jit/chain.rs).
+    // The chain goes on if the address is `imm`, and ends otherwise.
+    Follow,
 
     // The last operation is one of these: continue at address `imm` in decoder
     // mode `c`, continue at address `a`, or stop with `Stop` number `imm`
@@ -127,7 +134,7 @@ impl Code {
     pub fn is_comparison(self) -> bool { self >= Code::Eq && self <= Code::LeS }
     // Whether this operation may leave the block before its end
     pub fn may_exit(self) -> bool {
-        matches!(self, Code::Load | Code::Store | Code::Helper | Code::Branch | Code::Leave | Code::Trap)
+        matches!(self, Code::Load | Code::Store | Code::Helper | Code::Branch | Code::Leave | Code::Trap | Code::Follow)
     }
 }
 
@@ -143,19 +150,27 @@ pub enum Stop {
     Divide,
     // The operand is the address
     Misaligned,
-    // An allocation function starts here
-    HeapCall,
+    // A function starts here that the emulator serves itself. The operand is its
+    // number.
+    Call,
     // The instruction cannot be read
     Fetch,
     // A place where the emulator wants to stop
     Mark,
+    // The instruction needs the rest of the machine behind a snapshot
+    Leave,
+    // The guest says that it found itself broken
+    Abort,
+    // The instruction needs a control register that the snapshot lacks. The operand
+    // is its number.
+    Lacks,
 }
 
 impl Stop {
     pub fn from(number: u64) -> Self {
         [
-            Stop::Syscall, Stop::Breakpoint, Stop::Illegal, Stop::Divide, Stop::Misaligned, Stop::HeapCall, Stop::Fetch,
-            Stop::Mark,
+            Stop::Syscall, Stop::Breakpoint, Stop::Illegal, Stop::Divide, Stop::Misaligned, Stop::Call, Stop::Fetch,
+            Stop::Mark, Stop::Leave, Stop::Abort, Stop::Lacks,
         ][number as usize]
     }
 }
@@ -191,7 +206,7 @@ impl Op {
         match self.code {
             Const | Get | Insn | Helper | Require | Jump => [none; 3],
             Clz | Ctz | Popcnt | Bswap | Zext | Sext | Load | FSqrt | FConvert | FFromInt | FToInt | PShl | PShr | PSar
-                | PMask | Set | Branch | Leave | JumpTo => [a, none, none],
+                | PMask | Set | Branch | Leave | Follow | JumpTo => [a, none, none],
             Exit => [none, b, none],
             Select | FMa | Call => [a, b, c],
             _ => [a, b, none],
@@ -232,9 +247,49 @@ fn split(ops: &[Op], val: Val) -> (Val, i64) {
 // Number of bytes that a `Forget` covers, if the block determines it
 pub fn forgotten(ops: &[Op], op: &Op) -> Option<i64> {
     let (new, old) = (split(ops, op.a), split(ops, op.b));
-    let kept = (op.imm & 0xFFFF_FFFF) + (op.imm >> 32);
-    (new.0 == old.0).then(|| old.1 - new.1 - kept as i64)
+    let (start, end) = trimmed(op.imm);
+    (new.0 == old.0).then(|| old.1 - new.1 - start - end)
 }
+
+// Bytes that a `Forget` leaves out at the start and at the end of its range. A
+// negative number adds bytes in front of the start.
+pub fn trimmed(imm: u64) -> (i64, i64) { (imm as i32 as i64, (imm >> 32) as i64) }
+
+// A function of an x86-64 guest starts with several instructions that each lower
+// the stack pointer. The first `Forget` then covers the memory of all of them. The
+// other bytes lie below the stack pointer and its red zone until the later
+// instructions run, so nothing can tell the difference.
+fn join_forgets(ops: &mut [Op]) {
+    for i in 0..ops.len() {
+        if ops[i].code != Code::Forget { continue; }
+        let (new, old) = (split(ops, ops[i].a), split(ops, ops[i].b));
+        if new.0 != old.0 || old.1 <= new.1 { continue; }
+        let mut low = new.1;
+        for j in i + 1..ops.len() {
+            let op = ops[j];
+            match op.code {
+                Code::Forget => {
+                    let (from, to) = (split(ops, op.a), split(ops, op.b));
+                    if from.0 != new.0 || to != (new.0, low) || from.1 >= to.1 { break; }
+                    low = from.1;
+                    ops[j] = NOTHING;
+                }
+                // The function saves registers above all of these bytes
+                Code::Store => {
+                    let (base, at) = split(ops, op.a);
+                    if base != new.0 || at < old.1 { break; }
+                }
+                Code::Helper => break,
+                code if code.may_exit() || code.ends_block() => break,
+                _ => {}
+            }
+        }
+        ops[i].imm = (low - new.1) as i32 as u32 as u64;
+    }
+}
+
+// Takes the place of a superfluous operation
+const NOTHING: Op = Op { code: Code::Const, w: 64, a: 0, b: 0, c: 0, imm: 0 };
 
 // A new stack frame mostly starts with stores of the registers that the
 // function saves. Words that the block overwrites before anything could read
@@ -242,10 +297,10 @@ pub fn forgotten(ops: &[Op], op: &Op) -> Option<i64> {
 // first operation that reads memory or may leave the block early, and it trusts
 // the stack pointer to be aligned to 8 bytes.
 fn trim_forgets(ops: &mut [Op]) {
-    // Takes the place of a superfluous operation
-    const NOTHING: Op = Op { code: Code::Const, w: 64, a: 0, b: 0, c: 0, imm: 0 };
     for i in 0..ops.len() {
         if ops[i].code != Code::Forget { continue; }
+        // Joined ranges have no room for stores
+        if ops[i].imm != 0 { continue; }
         let (new, old) = (split(ops, ops[i].a), split(ops, ops[i].b));
         let size = old.1 - new.1;
         if new.0 == old.0 && size <= 0 {
@@ -284,6 +339,7 @@ pub fn slots(list: &[usize]) -> u128 {
     list.iter().fold(0, |acc, &slot| acc | 1 << slot)
 }
 
+#[derive(Clone)]
 pub struct Block {
     pub pc: u64,
     pub mode: u64,
@@ -294,6 +350,13 @@ pub struct Block {
     // Slots that the operations read and write, helpers aside
     pub reads: u128,
     pub writes: u128,
+    // What `carried` found
+    carried: OnceLock<Vec<Carried>>,
+}
+
+// Slots that these operations write, helpers aside
+pub fn writes(ops: &[Op]) -> u128 {
+    ops.iter().filter(|op| op.code == Code::Set).fold(0, |slots, op| slots | 1 << op.imm)
 }
 
 pub const fn mask(w: u8) -> u64 {
@@ -310,6 +373,29 @@ fn each(a: u64, b: u64, w: u8, f: impl Fn(u64, u64) -> u64) -> u64 {
     (0..64).step_by(w as usize).fold(0, |acc, at| {
         acc | (f(a >> at & mask(w), b >> at & mask(w)) & mask(w)) << at
     })
+}
+
+// Number of low bits that may be set in a value. `word` is the width of the guest's
+// general registers.
+pub fn width(ops: &[Op], word: u8, val: Val) -> u8 {
+    let op = &ops[val as usize];
+    match op.code {
+        Code::Const => 64 - op.imm.leading_zeros() as u8,
+        Code::Get => if op.imm < 32 { word } else { 64 },
+        Code::Sext => op.imm as u8,
+        Code::Eq | Code::Ne | Code::LtU | Code::LeU | Code::LtS | Code::LeS => 1,
+        Code::FEq | Code::FLt | Code::FLe | Code::FUnordered => 1,
+        Code::And => width(ops, word, op.a).min(width(ops, word, op.b)),
+        Code::Or | Code::Xor => width(ops, word, op.a).max(width(ops, word, op.b)),
+        Code::Select => width(ops, word, op.b).max(width(ops, word, op.c)),
+        Code::Clz | Code::Ctz | Code::Popcnt => 7,
+        Code::PMask => 64 / op.w,
+        Code::FConvert => 96 - op.w,
+        Code::FFromInt | Code::FToInt => op.imm as u8,
+        Code::Call => 64,
+        code if code.is_packed() => 64,
+        _ => op.w,
+    }
 }
 
 // Compute an integer or packed integer operation
@@ -424,6 +510,8 @@ pub struct Builder {
     pending: Vec<(usize, Val)>,
     constants: [Val; CONST_CACHE],
     pub insns: u32,
+    // How many bytes of code each instruction takes
+    pub sizes: Vec<u8>,
     // Width of the general registers
     pub word: u8,
     // Address of the current instruction
@@ -441,7 +529,7 @@ impl Default for Builder {
     fn default() -> Self {
         Self {
             ops: Vec::new(), helpers: Vec::new(), known: [None; SLOTS], pending: Vec::new(),
-            constants: [NO_OPERAND; CONST_CACHE], insns: 0, word: 64, pc: 0, done: false, divide_faults: true,
+            constants: [NO_OPERAND; CONST_CACHE], insns: 0, sizes: Vec::new(), word: 64, pc: 0, done: false, divide_faults: true,
             value_profile: false,
         }
     }
@@ -459,6 +547,7 @@ impl Builder {
         self.pending.clear();
         self.constants.fill(NO_OPERAND);
         self.insns = 0;
+        self.sizes.clear();
         self.word = word;
         self.pc = 0;
         self.done = false;
@@ -469,6 +558,13 @@ impl Builder {
         self.pc = pc;
         self.insns += 1;
         self.push(Code::Insn, 64, 0, 0, 0, pc);
+    }
+
+    // Drop the current instruction as if it had never begun
+    pub fn withdraw(&mut self) {
+        self.cancel();
+        self.ops.pop();
+        self.insns -= 1;
     }
 
     // Drop everything that the current instruction did so far
@@ -524,7 +620,13 @@ impl Builder {
     pub fn build(&mut self, pc: u64, mode: u64) -> Block {
         self.flush();
         debug_assert!(self.ops.last().is_some_and(|op| op.code.ends_block()));
+        join_forgets(&mut self.ops);
         trim_forgets(&mut self.ops);
+        self.pack(pc, mode)
+    }
+
+    // A block of the operations as they stand
+    pub fn pack(&self, pc: u64, mode: u64) -> Block {
         let (mut reads, mut writes) = (0u128, 0u128);
         for op in &self.ops {
             match op.code {
@@ -542,6 +644,7 @@ impl Builder {
             insns: self.insns,
             reads,
             writes,
+            carried: OnceLock::new(),
         }
     }
 
@@ -619,7 +722,7 @@ impl Builder {
     }
 
     // Add an integer operation, or its result if that is known already
-    fn op(&mut self, code: Code, w: u8, mut a: Val, mut b: Val, mut c: Val, imm: u64) -> Val {
+    pub fn op(&mut self, code: Code, w: u8, mut a: Val, mut b: Val, mut c: Val, imm: u64) -> Val {
         // These operations ignore operand bits above `w` (for `Shl`, only in `a`)
         match code {
             Code::Add | Code::Sub | Code::Mul => {
@@ -694,27 +797,7 @@ impl Builder {
         self.push(code, w, a, b, c, imm)
     }
 
-    // Number of low bits that may be set in a value
-    fn width(&self, val: Val) -> u8 {
-        let op = &self.ops[val as usize];
-        match op.code {
-            Code::Const => 64 - op.imm.leading_zeros() as u8,
-            Code::Get => if op.imm < 32 { self.word } else { 64 },
-            Code::Sext => op.imm as u8,
-            Code::Eq | Code::Ne | Code::LtU | Code::LeU | Code::LtS | Code::LeS => 1,
-            Code::FEq | Code::FLt | Code::FLe | Code::FUnordered => 1,
-            Code::And => self.width(op.a).min(self.width(op.b)),
-            Code::Or | Code::Xor => self.width(op.a).max(self.width(op.b)),
-            Code::Select => self.width(op.b).max(self.width(op.c)),
-            Code::Clz | Code::Ctz | Code::Popcnt => 7,
-            Code::PMask => 64 / op.w,
-            Code::FConvert => 96 - op.w,
-            Code::FFromInt | Code::FToInt => op.imm as u8,
-            Code::Call => 64,
-            code if code.is_packed() => 64,
-            _ => op.w,
-        }
-    }
+    fn width(&self, val: Val) -> u8 { width(&self.ops, self.word, val) }
 
     pub fn add(&mut self, w: u8, a: Val, b: Val) -> Val { self.op(Code::Add, w, a, b, b, 0) }
     pub fn sub(&mut self, w: u8, a: Val, b: Val) -> Val { self.op(Code::Sub, w, a, b, b, 0) }
@@ -874,6 +957,12 @@ impl Builder {
         self.commit(target);
         self.push(Code::JumpTo, 64, target, 0, 0, 0);
         self.done = true;
+    }
+
+    // An indirect jump that a chain follows as long as it leads to `next`
+    pub fn follow(&mut self, target: Val, next: u64) {
+        self.commit(target);
+        self.push(Code::Follow, 64, target, 0, 0, next);
     }
 
     pub fn stop(&mut self, stop: Stop, operand: u64) {

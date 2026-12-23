@@ -72,11 +72,32 @@ fn operator(text: &str) -> Option<usize> {
     number(&text[at + 1..]).map(|_| at)
 }
 
+// Whose registers and calling convention an expression uses
+#[derive(Clone, Copy)]
+pub struct Convention { pub arch: Arch, pub windows: bool }
+
+impl From<Arch> for Convention {
+    fn from(arch: Arch) -> Self { Self { arch, windows: false } }
+}
+
+impl From<&Emulator> for Convention {
+    fn from(emu: &Emulator) -> Self { Self { arch: emu.arch, windows: emu.windows() } }
+}
+
+// The address that a place without registers stands for
+pub fn place_address(emu: &Emulator, text: &str) -> Result<u64, String> {
+    let place = Expression::parse(text, emu)?;
+    if !place.is_fixed() { return Err(format!("'{text}' is neither a symbol nor an address")); }
+    place.value(emu)
+}
+
 impl Expression {
-    fn parse(text: &str, arch: Arch) -> Result<Self, String> {
+    fn parse(text: &str, convention: impl Into<Convention>) -> Result<Self, String> {
+        let convention = convention.into();
+        let arch = convention.arch;
         let text = text.trim();
         if let Some(at) = operator(text) {
-            let mut sum = Self::parse(&text[..at], arch)?;
+            let mut sum = Self::parse(&text[..at], convention)?;
             let constant = number(&text[at + 1..]).unwrap();
             sum.offset = if text[at..].starts_with('-') { sum.offset.wrapping_sub(constant) } else { sum.offset.wrapping_add(constant) };
             return Ok(sum);
@@ -84,7 +105,7 @@ impl Expression {
         let single = |term| Ok(Self { term: Box::new(term), offset: 0 });
         if let Some(inner) = text.strip_prefix('[') {
             let inner = inner.strip_suffix(']').ok_or_else(|| format!("'{text}' lacks a closing bracket"))?;
-            return single(Term::Word(Self::parse(inner, arch)?));
+            return single(Term::Word(Self::parse(inner, convention)?));
         }
         if text.starts_with(|c: char| c.is_ascii_digit()) {
             return single(Term::Number(number(text).ok_or_else(|| format!("'{text}' is no number"))?));
@@ -93,7 +114,7 @@ impl Expression {
             return Err(format!("'{text}' names no place"));
         }
         if let Some(argument) = text.strip_prefix("arg").and_then(|n| n.parse().ok()) {
-            return Ok(match arch.argument(argument) {
+            return Ok(match arch.argument_of(argument, convention.windows) {
                 Argument::Register(slot) => Self { term: Box::new(Term::Register(slot)), offset: 0 },
                 Argument::Stack(offset) => {
                     let address = Self { term: Box::new(Term::Register(arch.abi().stack_pointer)), offset };
@@ -145,7 +166,7 @@ impl Expression {
 }
 
 impl Place {
-    fn parse(text: &str, arch: Arch) -> Result<Self, String> {
+    fn parse(text: &str, convention: Convention) -> Result<Self, String> {
         let (text, size) = match text.rsplit_once(':') {
             Some((text, size)) => match size {
                 "1" | "2" | "4" | "8" => (text, size.parse().unwrap()),
@@ -153,7 +174,7 @@ impl Place {
             },
             None => (text, 0),
         };
-        let place = Expression::parse(text, arch)?;
+        let place = Expression::parse(text, convention)?;
         match (*place.term, place.offset) {
             (Term::Register(slot), 0) if size == 0 => Ok(Place::Register(slot)),
             (Term::Word(address), 0) => Ok(Place::Memory(address, size)),
@@ -185,28 +206,36 @@ enum Input {
 #[derive(Clone, Debug, PartialEq)]
 enum End { Exit, Return, At(Expression) }
 
+#[derive(Clone, Debug, PartialEq)]
+enum Start {
+    // Right before the first use of the input
+    Input,
+    // In the state that a snapshot from outside holds
+    Here,
+    // At a place, and the visit that counts
+    Place(Expression, u64),
+}
+
 pub struct Harness {
-    // Place of the snapshot, and which visit counts. Without a place, the
-    // snapshot comes right before the first use of the input.
-    snapshot: Option<(Expression, u64)>,
+    start: Start,
     input: Input,
     until: Vec<End>,
 }
 
-fn parse_snapshot(text: &str, arch: Arch) -> Result<Option<(Expression, u64)>, String> {
-    if text == "input" { return Ok(None); }
+fn parse_snapshot(text: &str, convention: Convention) -> Result<Start, String> {
+    if text == "input" { return Ok(Start::Input); }
     // Versions of symbols follow the same character, but they are no numbers
     let (place, visit) = match text.rsplit_once('@').and_then(|(place, n)| Some((place, n.parse::<u64>().ok()?))) {
         Some((_, 0)) => return Err("--snapshot counts visits from 1".to_string()),
         Some(split) => split,
         None => (text, 1),
     };
-    let place = Expression::parse(place, arch)?;
+    let place = Expression::parse(place, convention)?;
     if !place.is_fixed() { return Err(format!("--snapshot needs a symbol or an address, got '{text}'")); }
-    Ok(Some((place, visit)))
+    Ok(Start::Place(place, visit))
 }
 
-fn parse_input(text: &str, arch: Arch) -> Result<Input, String> {
+fn parse_input(text: &str, convention: Convention) -> Result<Input, String> {
     if text == "stdin" { return Ok(Input::Stdin); }
     if let Some(path) = text.strip_prefix("file:") {
         if path.is_empty() { return Err("--input file: needs a path".to_string()); }
@@ -218,10 +247,10 @@ fn parse_input(text: &str, arch: Arch) -> Result<Input, String> {
         let part;
         (part, rest) = split(text, ',').map_or((text, None), |(part, rest)| (part, Some(rest)));
         match part.split_once('=') {
-            Some(("at", place)) if at.is_none() => at = Some(Expression::parse(place, arch)?),
-            Some(("pointer", place)) => pointers.push(Place::parse(place, arch)?),
-            Some(("end", place)) => ends.push(Place::parse(place, arch)?),
-            Some(("length", place)) => lengths.push(Place::parse(place, arch)?),
+            Some(("at", place)) if at.is_none() => at = Some(Expression::parse(place, convention)?),
+            Some(("pointer", place)) => pointers.push(Place::parse(place, convention)?),
+            Some(("end", place)) => ends.push(Place::parse(place, convention)?),
+            Some(("length", place)) => lengths.push(Place::parse(place, convention)?),
             None if part == "zero" => zero = true,
             _ => return Err(format!("--input needs stdin, file:<path>, or a list of at=, pointer=, end=, length= and zero, got '{part}'")),
         }
@@ -233,27 +262,42 @@ fn parse_input(text: &str, arch: Arch) -> Result<Input, String> {
 }
 
 impl Harness {
-    pub fn parse(arch: Arch, snapshot: Option<&str>, input: Option<&str>, until: Option<&str>) -> Result<Self, String> {
-        let snapshot = parse_snapshot(snapshot.unwrap_or("input"), arch)?;
-        let input = parse_input(input.unwrap_or("stdin"), arch)?;
+    // `waits` tells whether the guest runs up to its first use of the input unless
+    // the user names a place. Snapshots of kernels and firmware start as they are.
+    pub fn parse(
+        convention: impl Into<Convention>, waits: bool, snapshot: Option<&str>, input: Option<&str>, until: Option<&str>,
+    ) -> Result<Self, String> {
+        let convention = convention.into();
+        let input = parse_input(input.unwrap_or("stdin"), convention)?;
         let in_memory = matches!(input, Input::Memory { .. });
-        if in_memory && snapshot.is_none() {
+        let start = match snapshot {
+            Some(text) => parse_snapshot(text, convention)?,
+            None if waits => Start::Input,
+            None => Start::Here,
+        };
+        if in_memory && start == Start::Input {
             return Err("an input in memory needs --snapshot, because no system call asks for it".to_string());
         }
+        // Whether the snapshot may be the start of a function
+        let in_function = match &start {
+            Start::Input => false,
+            Start::Here => true,
+            Start::Place(place, _) => place.is_symbol(),
+        };
         let until = match until {
             Some(text) => text.split(',').map(|place| Ok(match place {
                 "exit" => End::Exit,
                 "return" => End::Return,
-                place => End::At(Expression::parse(place, arch)?),
+                place => End::At(Expression::parse(place, convention)?),
             })).collect::<Result<_, String>>()?,
             // The function that receives the input is the whole case
-            None if in_memory && snapshot.as_ref().is_some_and(|(place, _)| place.is_symbol()) => vec![End::Return],
+            None if in_memory && in_function => vec![End::Return],
             None => vec![End::Exit],
         };
-        if snapshot.is_none() && until.contains(&End::Return) {
+        if start == Start::Input && until.contains(&End::Return) {
             return Err("--until return needs a --snapshot at the start of a function".to_string());
         }
-        Ok(Self { snapshot, input, until })
+        Ok(Self { start, input, until })
     }
 
     // Run `emu` up to the snapshot, and prepare it for the cases. `on_uninit`
@@ -266,9 +310,9 @@ impl Harness {
         // Libraries appear while the guest runs
         let mut images = usize::MAX;
         let mut marked = false;
-        let mut visits = self.snapshot.as_ref().map_or(0, |&(_, visits)| visits);
-        loop {
-            if let Some((place, _)) = &self.snapshot {
+        let mut visits = if let Start::Place(_, visits) = self.start { visits } else { 0 };
+        while self.start != Start::Here {
+            if let Start::Place(place, _) = &self.start {
                 if !marked && emu.images.len() != images {
                     images = emu.images.len();
                     if let Some(address) = place.find(emu)? {
@@ -290,20 +334,20 @@ impl Harness {
                 exit => exit,
             };
             if exit == EmuExit::Syscall && uses_input(emu) {
-                let Some((place, _)) = &self.snapshot else { break };
+                let Start::Place(place, _) = &self.start else { break };
                 if !matches!(self.input, Input::Memory { .. }) {
                     let known = if marked { String::new() } else { format!(", and no file of the guest defines {}", place.name()) };
                     return Err(format!("the program uses its input at pc {}, before it reaches the snapshot{known}", emu.location()));
                 }
             }
             let Some(exit) = settle(emu, exit, |_| false, &mut on_uninit) else { continue };
-            let what = match &self.snapshot {
-                None => "stopped before it used its input".to_string(),
-                Some((place, _)) if !marked => return Err(format!("no file of the guest defines {}. The program ended with {exit:x?}", place.name())),
-                Some((_, 1)) => "stopped before it reached the snapshot".to_string(),
-                Some((_, wanted)) => format!("stopped after {} of the {wanted} visits that the snapshot waits for", wanted - visits),
+            let what = match &self.start {
+                Start::Input | Start::Here => "stopped before it used its input".to_string(),
+                Start::Place(place, _) if !marked => return Err(format!("no file of the guest defines {}. The program ended with {exit:x?}", place.name())),
+                Start::Place(_, 1) => "stopped before it reached the snapshot".to_string(),
+                Start::Place(_, wanted) => format!("stopped after {} of the {wanted} visits that the snapshot waits for", wanted - visits),
             };
-            return Err(format!("the program {what}: {} at pc {}", exit.describe(emu.arch), emu.location()));
+            return Err(format!("the program {what}: {} at pc {}", exit.describe(emu.arch), emu.location_of(&exit)));
         }
         emu.hook_routines();
         self.settle_places(emu)
@@ -334,7 +378,11 @@ impl Harness {
         for end in &self.until {
             marks.push(match end {
                 End::Exit => continue,
-                End::Return => emu.return_address().map_err(|exit| format!("the snapshot has no return address: {exit:x?}"))?,
+                End::Return => {
+                    let (target, stack) = emu.return_address().map_err(|exit| format!("the snapshot has no return address: {exit:x?}"))?;
+                    if self.start == Start::Here { emu.check_return(target)?; }
+                    (target, stack)
+                }
                 End::At(place) => (place.value(emu)?, 0),
             });
         }
@@ -444,12 +492,12 @@ mod tests {
 
     #[test]
     fn options_fill_in_what_the_user_left_out() {
-        let parse = |snapshot, input, until| Harness::parse(Arch::Riscv64, snapshot, input, until);
+        let parse = |snapshot, input, until| Harness::parse(Arch::Riscv64, true, snapshot, input, until);
         let plain = parse(None, None, None).unwrap();
-        assert_eq!((plain.snapshot, plain.input, plain.until), (None, Input::Stdin, vec![End::Exit]));
+        assert_eq!((plain.start, plain.input, plain.until), (Start::Input, Input::Stdin, vec![End::Exit]));
 
         let call = parse(Some("parse@3"), Some("pointer=arg0,length=arg1,length=[size]:4,end=[limit],zero"), None).unwrap();
-        assert_eq!(call.snapshot, Some((symbol("parse", 0), 3)));
+        assert_eq!(call.start, Start::Place(symbol("parse", 0), 3));
         assert_eq!(call.input, Input::Memory {
             at: None, zero: true, pointers: vec![Place::Register(10)],
             ends: vec![Place::Memory(symbol("limit", 0), 0)],
@@ -462,6 +510,12 @@ mod tests {
         assert_eq!(middle.until, [End::Exit]);
         let two = parse(Some("parse"), Some("file:/tmp/input"), Some("return,fail")).unwrap();
         assert_eq!((two.input, two.until), (Input::File("/tmp/input".to_string()), vec![End::Return, End::At(symbol("fail", 0))]));
+
+        // A state from outside is a place to start from
+        let here = Harness::parse(Convention { arch: Arch::X86_64, windows: true }, false, None, Some("pointer=arg0"), None).unwrap();
+        assert_eq!((here.start, here.until), (Start::Here, vec![End::Return]));
+        let Input::Memory { pointers, .. } = here.input else { panic!("the input goes into memory") };
+        assert_eq!(pointers, [Place::Register(1)]);
 
         for (snapshot, input, until) in [
             (None, Some("pointer=arg0"), None),

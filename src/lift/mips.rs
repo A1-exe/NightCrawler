@@ -11,6 +11,7 @@ use crate::emu::{EmuExit, Emulator};
 use crate::il::fp::{INT_ARM, INT_MIPS, INT_ROUND, NAN_ARM, NAN_MIPS};
 use crate::il::{mask, sext, slots, Builder, Code, Equality, Helper, Stop, Val};
 use crate::lift::{fetch, FrontEnd};
+use crate::machine::{self, mips_id, NOWHERE, STATUS};
 use crate::mips::{self, call_to_int};
 use crate::mmu::PARTIAL;
 use crate::state::{CC_A, FP, FPCR, FPSR, HI, LO, NEXT_PC, RESERVED, RESERVED_SIZE, TLS};
@@ -27,6 +28,10 @@ pub struct Mips {
     wide_addresses: bool,
     big: bool,
     mode: u64,
+    // Whether the code runs with the rights of a kernel
+    kernel: bool,
+    // Bytes of the current instruction, together with its delay slot
+    size: usize,
 }
 
 fn field(instr: u32, low: u32, count: u32) -> u32 { instr >> low & ((1 << count) - 1) }
@@ -46,9 +51,9 @@ struct Branch {
 enum Target { Fixed(u64), Register(Val) }
 
 impl Mips {
-    pub fn new(arch: Arch, mode: u64) -> Self {
-        let Arch::Mips { abi, big } = arch else { unreachable!("{arch:?} is not MIPS") };
-        Self { wide: abi != MipsAbi::O32, wide_addresses: abi == MipsAbi::N64, big, mode }
+    pub fn new(emu: &Emulator, mode: u64) -> Self {
+        let Arch::Mips { abi, big } = emu.arch else { unreachable!("{:?} is not MIPS", emu.arch) };
+        Self { kernel: emu.privileged(), wide: abi != MipsAbi::O32, wide_addresses: abi == MipsAbi::N64, big, mode, size: 0 }
     }
 
     fn bits(&self) -> u8 { if self.wide { 64 } else { 32 } }
@@ -365,6 +370,7 @@ impl Mips {
         let known = match instr >> 26 {
             0 => self.special(b, instr),
             1 => self.trap_immediate(b, instr),
+            16 if self.kernel => self.system(b, instr),
             8..=15 | 24 | 25 => self.immediate(b, instr),
             17 => self.float(b, instr),
             19 => self.float_indexed(b, instr),
@@ -374,6 +380,26 @@ impl Mips {
             _ => false,
         };
         if !known && !b.done { b.stop(Stop::Illegal, instr as u64); }
+    }
+
+    // Coprocessor 0, which belongs to the kernel
+    fn system(&self, b: &mut Builder, instr: u32) -> bool {
+        let (kind, rt, rd) = (field(instr, 21, 5), field(instr, 16, 5) as u64, field(instr, 11, 5));
+        let slot = if rt == 0 { 0 } else { 1u128 << rt };
+        let args = [mips_id(rd as u64, instr as u64 & 7), rt, (kind & 1) as u64];
+        match kind {
+            // MFC0, DMFC0, MTC0 and DMTC0
+            0 | 1 => machine::call(b, mips::read_system, args, 0, slot),
+            4 | 5 => machine::call(b, mips::write_system, args, slot, 0),
+            // DI and EI return the old state
+            11 if rd == 12 => {
+                let args = [STATUS, if rt == 0 { NOWHERE } else { rt }, 1 | (field(instr, 5, 1) as u64) << 63];
+                machine::call(b, machine::change_control, args, 0, slot);
+            }
+            // ERET, WAIT, and changes of the translation of addresses
+            _ => b.stop(Stop::Leave, 0),
+        }
+        true
     }
 
     fn immediate(&self, b: &mut Builder, instr: u32) -> bool {
@@ -949,14 +975,18 @@ impl Mips {
 }
 
 impl FrontEnd for Mips {
+    fn size(&self) -> usize { self.size }
+
     fn lift(&mut self, emu: &Emulator, b: &mut Builder, pc: u64) -> Result<u64, EmuExit> {
         let read = |at: u64| fetch(emu, at, 4).map(|instr| {
             if self.big { (instr as u32).swap_bytes() } else { instr as u32 }
         });
         let instr = read(pc)?;
         let next = pc.wrapping_add(4);
+        self.size = 4;
         if Self::is_branch(instr) {
             let slot = read(next)?;
+            self.size = 8;
             b.begin(pc);
             // Processors leave a branch in a delay slot undefined
             if Self::is_branch(slot) {
@@ -986,6 +1016,7 @@ impl FrontEnd for Mips {
                 }
                 // The second half finds its work done
                 b.begin(next);
+                self.size = 8;
                 return Ok(next.wrapping_add(4));
             }
         }

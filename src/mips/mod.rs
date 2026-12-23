@@ -22,6 +22,19 @@ pub fn read_counter(emu: &mut Emulator, [rt, ..]: [u64; 3]) -> Result<(), EmuExi
     Ok(())
 }
 
+// MFC0, DMFC0, MTC0 and DMTC0. The arguments are the number of the register, the
+// general register, and whether all 64 bits count.
+pub fn read_system(emu: &mut Emulator, [id, rt, wide]: [u64; 3]) -> Result<(), EmuExit> {
+    let val = emu.control(id)?;
+    if rt != 0 { emu.set_gpr(rt as usize, if wide != 0 { val } else { crate::il::sext(val, 32) }); }
+    Ok(())
+}
+
+pub fn write_system(emu: &mut Emulator, [id, rt, wide]: [u64; 3]) -> Result<(), EmuExit> {
+    let val = if rt == 0 { 0 } else { emu.regs.get(rt as usize) };
+    emu.set_control(id, if wide != 0 { val } else { crate::il::sext(val, 32) })
+}
+
 // Compose the control and status register
 fn status(emu: &Emulator) -> u64 {
     let host = emu.regs.get(MXCSR);
@@ -31,7 +44,7 @@ fn status(emu: &Emulator) -> u64 {
     emu.regs.get(FPCR) & KEPT | flags | nan | (codes & 1) << 23 | (codes >> 1) << 25
 }
 
-fn set_status(emu: &mut Emulator, val: u64) {
+pub fn set_status(emu: &mut Emulator, val: u64) {
     let flags: u64 = FLAGS.iter().filter(|(_, flag)| val & flag != 0).map(|(bit, _)| bit).sum();
     let rounding = [0, 3, 2, 1][(val & 3) as usize];
     let flush = if val & FLUSH != 0 { 1 << 15 } else { 0 };

@@ -1,5 +1,7 @@
 use nightcrawler::Prim;
+use std::arch::x86_64::*;
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
 
 use crate::hash::FastMap;
@@ -102,6 +104,35 @@ const UNINIT_WORD: usize = WORD;
 pub const DIRTY_BLOCK_SIZE: usize = 0x80;
 const _: () = assert!(DIRTY_BLOCK_SIZE % WORD == 0);
 
+// One bit for each byte of a block that holds learned code, and how often the guest
+// wrote to one of them
+#[derive(Clone, Copy, Default)]
+struct Learned {
+    bytes: u128,
+    writes: u8,
+}
+
+const _: () = assert!(DIRTY_BLOCK_SIZE == u128::BITS as usize);
+
+// How many writes to learned code of a block pass before the block counts as data
+const MAX_REWRITES: u8 = 8;
+
+// Resets in a row without a change before a reset stops to restore a block. The
+// next write to such a block takes a detour through Rust, which costs as much as
+// about ten restored blocks. A group restores a block in all of its lanes, so this
+// pays off for it after a single reset.
+const fn review(lanes: usize) -> u32 { if lanes == 1 { 3 } else { 1 } }
+
+// Least alignment of an allocation
+const ALIGN: usize = 16;
+
+// Smallest allocation whose pages get their permissions one at a time
+const LARGE: usize = 8 * PAGE_SIZE;
+
+// Marks a page whose permissions stand in `Storage::pending`. Such a page never has this
+// permission.
+const WAITS: u8 = PermBit::Clean as u8;
+
 // Lanes of a group that a reset restores together
 const GROUP: usize = 4;
 
@@ -114,7 +145,11 @@ pub const PAGE_SIZE: usize = 0x1000;
 // pieces. 32-bit guests reserve a full 4 GiB flat window instead.
 pub const FAR_SIZE: usize = 256 << 20;
 pub const FAR_PIECE: usize = 1 << 20;
+// End of the addresses that a Linux program may map
 pub const MAX_FAR_ADDR: usize = 1 << 47;
+// Most memory of an address space with a lookup table. Generated code compares
+// offsets with it, and an instruction holds 31 bits.
+pub const MAX_SCATTERED: usize = 1 << 31;
 pub const WINDOW_32: usize = 1usize << 32;
 const _: () = assert!(FAR_SIZE % FAR_PIECE == 0);
 const _: () = assert!(FAR_PIECE % DIRTY_BLOCK_SIZE == 0 && FAR_PIECE % PAGE_SIZE == 0);
@@ -136,13 +171,82 @@ pub enum MmuError {
 
 // Host memory behind a group of lanes: the contents, then the permissions. Both
 // interleave the lanes word by word and carry `size + far` bytes per lane.
+//
+// An address space with memory at scattered addresses also has a lookup table in
+// front of its contents, one for each lane, interleaved in the same way. The entry
+// of a piece (see `Table`) holds the distance from a guest address to its place in
+// the storage. No tag is necessary: an entry that belongs to other addresses, or to
+// none, leads behind the end of the storage, so the usual check of the bounds
+// rejects it (see `Mmu::vacant`).
 struct Storage {
     pages: Pages,
     size: usize,
     far: usize,
     lanes: usize,
-    // Distance from the contents to the permissions
+    table: Table,
+    // Start of the contents, and the distance from there to the permissions
+    contents: *mut u8,
     distance: usize,
+    // A byte for each page of the window and each lane. While the bytes of the page have no
+    // permissions yet, it holds `WAITS` and what they should be, or else 0 (see
+    // `Mmu::settle`).
+    pending: Pages,
+    // Whether some page may be pending
+    lazy: AtomicBool,
+}
+
+// SAFETY: the pointer leads into `pages`, which may move between threads itself
+unsafe impl Send for Storage {}
+unsafe impl Sync for Storage {}
+
+// Shape of the lookup table of a lane.
+//
+// The low bits of a piece's number choose its entry. Kernels start their regions at
+// round addresses, so all of them would compete for the first entries. `fold` then
+// mixes higher bits into the choice.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Table {
+    // A power of two, or 0 without a table
+    pub entries: usize,
+    // How far to shift the bits that the choice also takes, or 0
+    pub fold: u32,
+}
+
+impl Table {
+    #[inline(always)]
+    fn index(self, piece: usize) -> usize {
+        let mixed = if self.fold == 0 { piece } else { piece ^ piece >> self.fold };
+        mixed & (self.entries - 1)
+    }
+
+    // The table for these pieces of guest memory, next to a flat window of `window`
+    // pieces, with `span` pieces of storage. A piece without an entry of its own is
+    // slow, so take the smallest table with the fewest of them, and leave out the bits
+    // that it does not need.
+    fn choose(window: usize, span: usize, pieces: &[usize]) -> Self {
+        let least = (span + 1).next_power_of_two().max(4096);
+        let slow = |table: Table| {
+            let mut used: Vec<usize> = pieces.iter().copied().chain(0..window).map(|piece| table.index(piece)).collect();
+            used.sort_unstable();
+            used.windows(2).filter(|pair| pair[0] == pair[1]).count() + pieces.iter().filter(|&&piece| !table.is_safe(piece, span)).count()
+        };
+        (0..3).flat_map(|i| {
+            let entries = least << i;
+            std::iter::once(0).chain(entries.ilog2() + 1..=32).map(move |fold| Table { entries, fold })
+        }).min_by_key(|&table| (slow(table), table.fold != 0, table.entries)).unwrap()
+    }
+
+    // Whether the entry of this piece leads all others that share it behind the end of
+    // a storage of `span` pieces. Without a fold, they lie a whole table apart. With
+    // one, this holds inside of each block of `1 << fold` pieces only, so look at the
+    // nearest one in both neighbours of the block.
+    fn is_safe(self, piece: usize, span: usize) -> bool {
+        if self.fold == 0 { return true; }
+        let (block, mask, own) = (piece >> self.fold, self.entries - 1, self.index(piece));
+        let below = (block << self.fold).wrapping_sub(self.entries) + (own ^ block.wrapping_sub(1) & mask);
+        let above = (block + 1 << self.fold) + (own ^ (block + 1) & mask);
+        piece.wrapping_sub(below) > span + 1 && above - piece > span + 1
+    }
 }
 
 // Each access touches a word and its permissions. If both addresses agree in
@@ -154,18 +258,24 @@ const SPREAD: usize = 1 << 28;
 impl Storage {
     fn total(&self) -> usize { self.size + self.far }
 
-    fn try_new(size: usize, far: usize, lanes: usize) -> Option<Self> {
+    fn try_new(size: usize, far: usize, table: Table, lanes: usize) -> Option<Self> {
         assert!(lanes.is_power_of_two());
-        let total = size + far;
+        let (total, entries) = (size + far, table.entries);
+        // The table fills whole pages, and covers more than the storage holds
+        assert!(entries == 0 || entries.is_power_of_two() && entries * WORD >= PAGE_SIZE && total <= MAX_SCATTERED
+            && size % FAR_PIECE == 0 && total + FAR_PIECE <= entries * FAR_PIECE);
         // Contents come before permissions, followed by a zeroed spare page. On
         // a 32-bit 4 GiB window, an access at 0xFFFFFFFF reads permissions
         // first and hits zeros in the spare page, so its check always fails.
         let distance = total * lanes + (PAGE_SIZE.wrapping_sub(total * lanes) & (SPREAD - 1));
-        Pages::try_new(distance + total * lanes + PAGE_SIZE).map(|pages| Self { pages, size, far, lanes, distance })
+        let pages = Pages::try_new(entries * WORD * lanes + distance + total * lanes + PAGE_SIZE)?;
+        let pending = Pages::try_new((size.div_ceil(PAGE_SIZE) * lanes).max(1))?;
+        let contents = unsafe { pages.base.add(entries * WORD * lanes) };
+        Some(Self { pages, size, far, lanes, table, contents, distance, pending, lazy: AtomicBool::new(false) })
     }
 
-    fn new(size: usize, far: usize, lanes: usize) -> Self {
-        Self::try_new(size, far, lanes).unwrap_or_else(|| {
+    fn new(size: usize, far: usize, table: Table, lanes: usize) -> Self {
+        Self::try_new(size, far, table, lanes).unwrap_or_else(|| {
             panic!("Cannot map guest memory: {}", std::io::Error::last_os_error())
         })
     }
@@ -218,19 +328,44 @@ impl Iterator for Words {
         self.at = word + WORD;
         Some((word, mask))
     }
+
+    // `for_each` and `fold` on an adapter end here as well. The constant mask of the
+    // inner words lets the compiler drop the masking from the loop over a long range.
+    #[inline(always)]
+    fn fold<B, F: FnMut(B, (usize, u64)) -> B>(mut self, init: B, mut f: F) -> B {
+        let Some(first) = self.next() else { return init };
+        let mut acc = f(init, first);
+        while self.at + WORD <= self.end {
+            acc = f(acc, (self.at, !0));
+            self.at += WORD;
+        }
+        match self.next() {
+            Some(last) => f(acc, last),
+            None => acc,
+        }
+    }
 }
 
 // A word whose bytes all hold `bits`
-const fn every(bits: u8) -> u64 { u64::from_ne_bytes([bits; WORD]) }
+pub const fn every(bits: u8) -> u64 { u64::from_ne_bytes([bits; WORD]) }
+
+// The permissions of a word that go into a copy. In a clean block, the writable
+// bytes note the next write.
+#[inline(always)]
+const fn restored(perms: u64, clean: bool) -> u64 {
+    let perms = perms & every(!(PermBit::Clean as u8));
+    if clean { perms | (perms & every(PermBit::Write as u8)) << CLEAN_SHIFT } else { perms }
+}
 
 // The address space of one lane
 pub struct Mmu {
     store: Arc<Storage>,
     pub lane: usize,
 
-    // Blocks that this lane changed since the fork or the last cleaning reset,
-    // and one bit for each block that tells whether the list holds it
+    // Blocks that a reset restores, the resets in a row that found each of them
+    // unchanged, and one bit for each block that tells whether the list holds it
     dirty: Vec<u32>,
+    idle: Vec<u8>,
     dirty_map: Vec<u64>,
     // Resets since the fork
     resets: u32,
@@ -242,17 +377,32 @@ pub struct Mmu {
     // End of the addresses that `reserve` may hand out
     pub alloc_end: usize,
 
-    // Active allocations
+    // Active allocations outside of the arena
     allocations: FastMap<VirtAddr, usize>,
+    // The same for those that start in the arena: one more than the size of the
+    // allocation at each multiple of ALIGN, or 0 without one
+    sizes: Vec<u32>,
+    // Address that the first entry of `sizes` stands for
+    sizes_start: usize,
 
     // Address and size of regions that the guest unmapped
     unmapped: Vec<(usize, usize)>,
 
-    // Changes to `allocations` since the fork: base and previous size
+    // Changes since the fork to the allocations below `floor` and outside of the
+    // arena: base and previous size
     allocation_log: Vec<(VirtAddr, Option<usize>)>,
 
     // Region that the heap allocates from first
     arena: Range<usize>,
+    // Start of the arena at the fork. The heap handed out all memory from here to
+    // `arena.start` since then, and a reset turns it into zeros as a whole. No
+    // list notes those blocks. A memory without a fork keeps `usize::MAX` here.
+    floor: usize,
+    // The same for the memory that `reserve` hands out: `alloc_base` at the fork, up to
+    // the end of its block. This is `usize::MAX` as well if something lay behind it.
+    reserve_floor: usize,
+    // End of the memory from there on that got any permissions since the fork
+    reserve_used: usize,
     // Least number of unused bytes between two allocations
     heap_gap: usize,
 
@@ -275,6 +425,11 @@ pub struct Mmu {
     // contents. Two lanes with equal numbers run the same code.
     code: Vec<Range<usize>>,
     pub code_version: u64,
+    // Code that turned up in memory where data lies as well (see `learn_code`), by
+    // block
+    learned: FastMap<u32, Learned>,
+    // Changes whenever `learned` loses a block
+    forgotten: u64,
 
     // Page table for guest addresses beyond the flat window: piece number to
     // storage offset behind the window, and the reverse table for errors.
@@ -282,6 +437,11 @@ pub struct Mmu {
     far_pieces: Vec<usize>,
     far_changed: bool,
 }
+
+// Stands in `far_pieces` for storage that belongs to no guest address. With a
+// lookup table, such a gap follows each piece whose neighbour in the guest does
+// not come next, so that no access runs from one piece into a stranger.
+const GAP: usize = usize::MAX;
 
 // SAFETY (for every raw access below): the pointers lead into `store`, and each
 // lane touches only its own words.
@@ -312,28 +472,63 @@ impl Mmu {
         // `reset` copies whole blocks, so the last block must be complete
         let alloc_end = size.next_multiple_of(DIRTY_BLOCK_SIZE);
         let (store, alloc_end) = if register_bits == 32 {
-            match Storage::try_new(WINDOW_32, 0, 1) {
+            match Storage::try_new(WINDOW_32, 0, Table::default(), 1) {
                 Some(store) => (store, alloc_end.min(WINDOW_32)),
-                None => (Storage::new(alloc_end, 0, 1), alloc_end),
+                None => (Storage::new(alloc_end, 0, Table::default(), 1), alloc_end),
             }
         } else {
-            (Storage::new(alloc_end, FAR_SIZE, 1), alloc_end)
+            (Storage::new(alloc_end, FAR_SIZE, Table::default(), 1), alloc_end)
         };
+        Self::over(store, alloc_end, uninit)
+    }
+
+    // Create the address space of a 64-bit guest whose memory lies at these
+    // pieces, which are numbers of FAR_PIECE bytes in ascending order. A window
+    // of `size` bytes from address 0 on comes on top. Generated code finds every
+    // piece through a lookup table, so none of them is slow.
+    pub fn scattered(size: usize, pieces: &[usize], uninit: UninitMode) -> Result<Self, MmuError> {
+        // Room for later mappings at fixed addresses
+        const SPARE: usize = 16;
+        let size = size.next_multiple_of(FAR_PIECE);
+        let window = size / FAR_PIECE;
+        let pieces: Vec<usize> = pieces.iter().copied().filter(|&piece| piece >= window).collect();
+        let runs = pieces.windows(2).filter(|pair| pair[0] + 1 != pair[1]).count() + 1;
+        let far = (pieces.len() + runs + 2 * SPARE) * FAR_PIECE;
+        if size + far > MAX_SCATTERED {
+            return Err(MmuError::OutOfMemory(format!("{} MiB of memory exceed the limit of {} MiB", (size + far) >> 20, MAX_SCATTERED >> 20)));
+        }
+        let table = Table::choose(window, (size + far) / FAR_PIECE, &pieces);
+        let mut mmu = Self::over(Storage::new(size, far, table, 1), size, uninit);
+        // The window lies below the first bits that `fold` brings in
+        for index in 0..table.entries { mmu.set_entry(index, if index < window { 0 } else { mmu.vacant(index) }); }
+        for piece in pieces { mmu.reach(VirtAddr(piece * FAR_PIECE), 1)?; }
+        mmu.far_changed = false;
+        Ok(mmu)
+    }
+
+    // An empty address space on top of new storage
+    fn over(store: Storage, alloc_end: usize, uninit: UninitMode) -> Self {
         let total = store.total();
         Self {
             uninit,
             store:       Arc::new(store),
             lane:        0,
             dirty:       Vec::new(),
+            idle:        Vec::new(),
             dirty_map:   vec![0; Self::map_len(total)],
             resets:      0,
             inherited:   Arc::new(Vec::new()),
             alloc_base:  VirtAddr(0x10000),
             alloc_end,
             allocations: FastMap::default(),
+            sizes:       Vec::new(),
+            sizes_start: 0,
             unmapped:    Vec::new(),
             allocation_log: Vec::new(),
             arena:       0..0,
+            floor:       usize::MAX,
+            reserve_floor: usize::MAX,
+            reserve_used: 0,
             heap_gap:    0x10,
             quarantine:  Vec::new(),
             reused:      false,
@@ -341,6 +536,8 @@ impl Mmu {
             shadows_changed: false,
             code:        Vec::new(),
             code_version: 0,
+            learned: FastMap::default(),
+            forgotten:   0,
             far:         FastMap::default(),
             far_pieces:  Vec::new(),
             far_changed: false,
@@ -358,35 +555,49 @@ impl Mmu {
 
     // Create a group of `count` lanes that all start as copies of this MMU
     pub fn fork_lanes(&self, count: usize) -> Vec<Self> {
-        let mut blocks: Vec<u32> = self.inherited.iter().chain(&self.dirty).copied().collect();
+        self.settle(&(0..usize::MAX));
+        let mut blocks: Vec<u32> = self.inherited.iter().copied().chain(self.changed()).collect();
         blocks.sort_unstable();
         blocks.dedup();
-        let store = match Storage::try_new(self.store.size, self.store.far, count) {
+        let store = match Storage::try_new(self.store.size, self.store.far, self.store.table, count) {
             Some(store) => store,
             None if self.store.size == WINDOW_32 && self.alloc_end < WINDOW_32
                 && blocks.iter().all(|&b| (b as usize + 1) * DIRTY_BLOCK_SIZE <= self.alloc_end) =>
             {
-                Storage::new(self.alloc_end, 0, count)
+                Storage::new(self.alloc_end, 0, Table::default(), count)
             }
-            None => Storage::new(self.store.size, self.store.far, count),
+            None => Storage::new(self.store.size, self.store.far, self.store.table, count),
         };
         let total = store.total();
         let store = Arc::new(store);
         let blocks = Arc::new(blocks);
+        let behind = self.alloc_base.0.next_multiple_of(DIRTY_BLOCK_SIZE);
+        let taken = blocks.iter().any(|&block| (behind..self.alloc_end).contains(&(block as usize * DIRTY_BLOCK_SIZE)));
+        let reserve_floor = if taken || behind > self.len() { usize::MAX } else { behind };
+        // Only the entries of memory that the heap handed out are in use
+        let used = (self.arena.start.saturating_sub(self.sizes_start) / ALIGN).min(self.sizes.len());
         (0..count).map(|lane| {
+            let mut sizes = vec![0; self.sizes.len()];
+            sizes[..used].copy_from_slice(&self.sizes[..used]);
             let mut fork = Mmu {
                 store: store.clone(),
                 lane,
                 dirty: Vec::new(),
+                idle: Vec::new(),
                 dirty_map: vec![0; Self::map_len(total)],
                 resets: 0,
                 inherited: blocks.clone(),
                 alloc_base: self.alloc_base,
                 alloc_end: self.alloc_end,
                 allocations: self.allocations.clone(),
+                sizes,
+                sizes_start: self.sizes_start,
                 unmapped: self.unmapped.clone(),
                 allocation_log: Vec::new(),
                 arena: self.arena.clone(),
+                floor: self.arena.start,
+                reserve_floor,
+                reserve_used: 0,
                 heap_gap: self.heap_gap,
                 quarantine: self.quarantine.clone(),
                 reused: false,
@@ -395,132 +606,188 @@ impl Mmu {
                 uninit: self.uninit,
                 code: self.code.clone(),
                 code_version: self.code_version,
+                learned: self.learned.clone(),
+                forgotten: self.forgotten,
                 far: self.far.clone(),
                 far_pieces: self.far_pieces.clone(),
                 far_changed: false,
             };
+            for index in 0..self.store.table.entries { fork.set_entry(index, self.entry(index)); }
             // Untouched blocks hold zeros on both sides
             for &block in blocks.iter() { fork.copy_block(self, block as usize, true); }
             fork
         }).collect()
     }
 
-    // Copy one block of a single lane into all lanes of a group, which the
-    // compiler turns into one load and one store for each row of words
-    #[target_feature(enable = "avx2")]
-    unsafe fn spread_block(into: Layout, from: Layout, block: usize, clean: bool) {
-        let start = block * DIRTY_BLOCK_SIZE;
-        let (writable, keep) = (every(PermBit::Write as u8), every(!(PermBit::Clean as u8)));
-        type Row = [u64; GROUP];
-        for i in 0..DIRTY_BLOCK_SIZE / WORD {
-            // SAFETY: the caller passes a block inside both address spaces
-            unsafe {
-                *(into.contents.add(start * GROUP) as *mut Row).add(i) = [*(from.contents.add(start) as *const u64).add(i); GROUP];
-                let perms = *(from.permissions.add(start) as *const u64).add(i) & keep;
-                let perms = if clean { perms | (perms & writable) << CLEAN_SHIFT } else { perms };
-                *(into.permissions.add(start * GROUP) as *mut Row).add(i) = [perms; GROUP];
-            }
-        }
+    // Blocks that may differ from the fork: the listed ones, and the memory that
+    // no list notes
+    fn changed(&self) -> impl Iterator<Item = u32> + '_ {
+        let new = self.new_memory().into_iter().flat_map(|part| if part.is_empty() { 0..0 } else { part.start / DIRTY_BLOCK_SIZE..part.end.div_ceil(DIRTY_BLOCK_SIZE) });
+        self.dirty.iter().copied().chain(new.map(|block| block as u32))
     }
+
+    // Memory that the heap and `reserve` handed out since the fork. It held zeros and
+    // had no permissions, so a reset makes it so again. A part may be empty.
+    fn new_memory(&self) -> [Range<usize>; 2] { [self.floor..self.arena.start, self.reserve_floor..self.alloc_base.0] }
 
     // Copy the contents and permissions of one block from another address space.
     // A clean block notes the next write to it.
-    #[inline(always)]
     fn copy_block(&mut self, other: &Mmu, block: usize, clean: bool) {
         let start = block * DIRTY_BLOCK_SIZE;
         let (into, from) = (self.layout(), other.layout());
         let word = |base: *mut u8, lanes: usize, i: usize| unsafe { (base.add(start * lanes) as *mut u64).add(i * lanes) };
-        let (writable, keep) = (every(PermBit::Write as u8), every(!(PermBit::Clean as u8)));
-        if into.lanes == 1 && from.lanes == 1 {
-            // Whole blocks, which the compiler turns into vector moves
-            type Block = [u64; DIRTY_BLOCK_SIZE / WORD];
-            unsafe {
-                *(into.contents.add(start) as *mut Block) = *(from.contents.add(start) as *const Block);
-                let perms = &*(from.permissions.add(start) as *const Block);
-                let out = &mut *(into.permissions.add(start) as *mut Block);
-                for (out, &perms) in out.iter_mut().zip(perms) {
-                    let perms = perms & keep;
-                    *out = if clean { perms | (perms & writable) << CLEAN_SHIFT } else { perms };
-                }
-            }
-            return;
-        }
         for i in 0..DIRTY_BLOCK_SIZE / WORD {
             unsafe {
                 *word(into.contents, into.lanes, i) = *word(from.contents, from.lanes, i);
-                let perms = *word(from.permissions, from.lanes, i) & keep;
-                *word(into.permissions, into.lanes, i) = if clean { perms | (perms & writable) << CLEAN_SHIFT } else { perms };
+                *word(into.permissions, into.lanes, i) = restored(*word(from.permissions, from.lanes, i), clean);
             }
         }
     }
 
-    // Reset the address space to the state of another address space.
+    // Restore one block in all `LANES` lanes that share `into`, from a memory with
+    // a single lane, and tell whether it differed in any of them. The compiler
+    // turns the loop into vector moves.
+    #[target_feature(enable = "avx2")]
+    unsafe fn restore_block<const LANES: usize>(into: Layout, from: Layout, block: usize) -> bool {
+        let start = block * DIRTY_BLOCK_SIZE;
+        let mut changes = 0;
+        for i in 0..DIRTY_BLOCK_SIZE / WORD {
+            // SAFETY: the caller passes a block inside both address spaces
+            unsafe {
+                let val = *(from.contents.add(start) as *const u64).add(i);
+                let perms = restored(*(from.permissions.add(start) as *const u64).add(i), false);
+                let row = &mut *(into.contents.add(start * LANES) as *mut [u64; LANES]).add(i);
+                for word in row { changes |= std::mem::replace(word, val) ^ val; }
+                let row = &mut *(into.permissions.add(start * LANES) as *mut [u64; LANES]).add(i);
+                for word in row { changes |= std::mem::replace(word, perms) ^ perms; }
+            }
+        }
+        changes != 0
+    }
+
+    // Restore the listed blocks in all `LANES` lanes of a group, and count for each
+    // how long no case changed it. Every `review` resets, this drops the blocks
+    // that stayed idle for so long, and returns whether it did. They become clean,
+    // so that the next write to one lists it again.
+    fn restore_listed<const LANES: usize>(&mut self, other: &Mmu) -> bool {
+        assert!(self.store.lanes == LANES && other.store.lanes == 1);
+        let (into, from) = (self.layout(), other.layout());
+        for (&block, idle) in self.dirty.iter().zip(&mut self.idle) {
+            // SAFETY: `main` checks the processor for AVX2, and lists hold blocks of the address space
+            let changed = unsafe { Self::restore_block::<LANES>(into, from, block as usize) };
+            *idle = if changed { 0 } else { idle.saturating_add(1) };
+        }
+        self.resets = self.resets.wrapping_add(1);
+        if self.resets % review(LANES) != 0 { return false; }
+        let before = self.dirty.len();
+        let mut at = 0;
+        while at < self.dirty.len() {
+            if (self.idle[at] as u32) < review(LANES) {
+                at += 1;
+                continue;
+            }
+            self.idle.swap_remove(at);
+            let block = self.dirty.swap_remove(at) as usize;
+            self.dirty_map[block / 64] &= !(1 << (block % 64));
+            for i in 0..DIRTY_BLOCK_SIZE / WORD * LANES {
+                // SAFETY: the same
+                unsafe {
+                    let perms = (into.permissions.add(block * DIRTY_BLOCK_SIZE * LANES) as *mut u64).add(i);
+                    *perms = restored(*perms, true);
+                }
+            }
+        }
+        self.dirty.len() != before
+    }
+
+    // Turn new memory back into zeros without any permissions
+    fn wipe(&mut self, new: Range<usize>) {
+        if new.is_empty() { return; }
+        let lanes = self.store.lanes;
+        assert!(new.start % WORD == 0 && new.end <= self.store.total());
+        self.each_touched(new, None, |part| for base in [self.contents(), self.permissions()] {
+            // SAFETY: the assertion keeps this lane's words inside of memory
+            unsafe {
+                if lanes == 1 {
+                    base.add(part.start).write_bytes(0, part.len());
+                } else {
+                    for at in part.clone().step_by(WORD) { *(base.add(at * lanes) as *mut u64) = 0; }
+                }
+            }
+        });
+    }
+
+    // Reset the address space to the state of another address space, which this
+    // one is a fork of.
     //
-    // Most cases write the same blocks: stack frames, the heap's first
-    // allocations, the globals of the parser. A reset therefore keeps the blocks
-    // in the list and dirty, so that the next case writes them without a detour
-    // through Rust. Every RELEARN resets, all blocks become clean again, which
-    // drops the ones that cases no longer write.
+    // Most cases write the same blocks: stack frames and the globals of the
+    // parser. A reset therefore keeps the blocks in the list and dirty, so that the
+    // next case writes them without a detour through Rust.
     pub fn reset(&mut self, other: &Mmu) {
-        let clean = self.relearns();
-        let dirty = std::mem::take(&mut self.dirty);
-        for &block in &dirty { self.copy_block(other, block as usize, clean); }
-        self.dirty = dirty;
-        if clean { self.forget_dirty(); }
+        if self.store.lanes == 1 && other.store.lanes == 1 {
+            self.restore_listed::<1>(other);
+        } else {
+            for at in 0..self.dirty.len() { self.copy_block(other, self.dirty[at] as usize, false); }
+        }
+        let new = self.new_memory();
+        for part in new.clone() { self.wipe(part); }
+        Self::forget_worn(&mut [&mut *self]);
         self.reset_tables(other);
+        self.drop_pending(new);
     }
 
     // The same for a whole group. A block that one lane changed then counts as
     // changed by all lanes, so that one store restores a word of all of them.
     pub fn reset_group(mut lanes: [&mut Mmu; GROUP], other: &Mmu) {
-        assert!(other.store.lanes == 1);
         assert!(lanes.iter().enumerate().all(|(i, lane)| lane.store.lanes == GROUP && lane.lane == i));
         let [first, rest @ ..] = &mut lanes;
-        let clean = first.relearns();
         for lane in rest.iter() {
             for &block in &lane.dirty { first.list_block(block); }
         }
-        let (into, from) = (first.layout(), other.layout());
-        for &block in &first.dirty {
-            // SAFETY: `main` checks the processor for AVX2, and lists hold blocks of the address space
-            unsafe { Self::spread_block(into, from, block as usize, clean); }
-        }
-        for lane in rest {
+        let dropped = first.restore_listed::<GROUP>(other);
+        for lane in rest.iter_mut() {
             // Every list is a part of the first one, so equal lengths mean equal lists
-            if !clean && lane.dirty.len() != first.dirty.len() {
-                for &block in &first.dirty { lane.list_block(block); }
-            }
+            if !dropped && lane.dirty.len() == first.dirty.len() { continue; }
+            for &block in &lane.dirty { lane.dirty_map[block as usize / 64] = 0; }
+            lane.dirty.clone_from(&first.dirty);
+            lane.idle.clone_from(&first.idle);
+            for &block in &lane.dirty { lane.dirty_map[block as usize / 64] |= 1 << (block % 64); }
         }
-        for lane in lanes {
-            if clean { lane.forget_dirty(); }
-            lane.reset_tables(other);
+        let mut new = first.new_memory();
+        let mut ends = [[0; GROUP]; 2];
+        for (at, part) in new.iter_mut().enumerate() {
+            ends[at] = std::array::from_fn(|lane| if lane == 0 { part.end } else { rest[lane - 1].new_memory()[at].end });
+            part.end = ends[at].into_iter().max().unwrap();
         }
-    }
-
-    // Whether this reset must make all blocks clean
-    fn relearns(&mut self) -> bool {
-        const RELEARN: u32 = 64;
-        self.resets = self.resets.wrapping_add(1);
-        self.resets % RELEARN == 0
-    }
-
-    fn forget_dirty(&mut self) {
-        for &block in &self.dirty { self.dirty_map[block as usize / 64] = 0; }
-        self.dirty.clear();
+        for (part, ends) in new.clone().into_iter().zip(&ends).filter(|(part, _)| !part.is_empty()) {
+            assert!(part.start % WORD == 0 && part.end <= first.store.total());
+            first.each_touched(part, Some(ends), |part| for base in [first.contents(), first.permissions()] {
+                // SAFETY: the assertion keeps the rows of all lanes inside of memory
+                unsafe { base.add(part.start * GROUP).write_bytes(0, part.len().next_multiple_of(WORD) * GROUP); }
+            });
+        }
+        Self::forget_worn(&mut lanes);
+        for lane in lanes.iter_mut() { lane.reset_tables(other); }
+        for lane in lanes.iter_mut() { lane.drop_pending(new.clone()); }
+        lanes[0].store.lazy.store(false, Relaxed);
     }
 
     // Undo the changes to everything beside the contents and permissions
     fn reset_tables(&mut self, other: &Mmu) {
+        debug_assert!(self.floor == other.arena.start, "a reset leads back to the fork");
+        self.restore_learned(other);
         // Restore allocation base
         self.alloc_base = other.alloc_base;
+        self.reserve_used = 0;
 
         // Undo the changes to the allocations, latest first
-        for (base, previous) in self.allocation_log.drain(..).rev() {
-            match previous {
-                Some(size) => self.allocations.insert(base, size),
-                None => self.allocations.remove(&base),
-            };
-        }
+        while let Some((base, previous)) = self.allocation_log.pop() { self.set_size(base, previous); }
+        let (first, count) = (self.sizes_start, self.sizes.len());
+        let size_at = |at: usize| ((at - first) / ALIGN).min(count);
+        // No allocation starts in a page that nobody touched
+        let mut sizes = std::mem::take(&mut self.sizes);
+        self.each_touched(self.floor..self.arena.start, None, |part| sizes[size_at(part.start)..size_at(part.end)].fill(0));
+        self.sizes = sizes;
         self.unmapped.clone_from(&other.unmapped);
         self.arena = other.arena.clone();
         if self.reused {
@@ -533,11 +800,13 @@ impl Mmu {
             self.shadows.clone_from(&other.shadows);
             self.shadows_changed = false;
         }
-        if self.code_version != other.code_version {
+        let version = if self.forgotten == other.forgotten { other.code_version } else { mix(other.code_version, self.forgotten) };
+        if self.code_version != version {
             self.code.clone_from(&other.code);
-            self.code_version = other.code_version;
+            self.code_version = version;
         }
         if self.far_changed {
+            for at in other.far_pieces.len()..self.far_pieces.len() { self.withdraw(self.far_pieces[at]); }
             self.far.clone_from(&other.far);
             self.far_pieces.clone_from(&other.far_pieces);
             self.far_changed = false;
@@ -547,10 +816,14 @@ impl Mmu {
     // First address where the contents or permissions of two address spaces
     // differ, among the blocks that either one changed
     pub fn first_difference(&self, other: &Mmu) -> Option<usize> {
+        for mmu in [self, other] { mmu.settle(&(0..usize::MAX)); }
         let word = |base: *mut u8, lanes: usize, at: usize| unsafe { *(base.add(at * lanes) as *const u64) };
         let (one, two) = (self.layout(), other.layout());
-        let keep = u64::from_ne_bytes([!(PermBit::Clean as u8); 8]);
-        self.dirty.iter().chain(&other.dirty).find_map(|&block| {
+        // Two memories may have learned about different code
+        let plain = self.learned.is_empty() && other.learned.is_empty();
+        let learned = if plain { 0 } else { PermBit::Execute as u8 };
+        let keep = u64::from_ne_bytes([!(PermBit::Clean as u8 | learned); 8]);
+        self.changed().chain(other.changed()).find_map(|block| {
             let start = block as usize * DIRTY_BLOCK_SIZE;
             (start..start + DIRTY_BLOCK_SIZE).step_by(WORD).find(|&at| {
                 word(one.contents, one.lanes, at) != word(two.contents, two.lanes, at)
@@ -559,13 +832,86 @@ impl Mmu {
         }).map(|at| self.try_guest_addr(at).or_else(|| other.try_guest_addr(at)).map_or(at, |a| a.0))
     }
 
+    // Whether a range holds the same in two address spaces, whatever their lists of
+    // changed blocks say
+    #[cfg(test)]
+    pub fn matches(&self, other: &Mmu, at: VirtAddr, size: usize) -> bool {
+        let places = |mmu: &Mmu| mmu.range(at, size, Perm(0)).unwrap();
+        places(self).zip(places(other)).all(|(a, b)| self.bytes(a..a + 1) == other.bytes(b..b + 1) && self.perm(a) == other.perm(b))
+    }
+
     pub fn layout(&self) -> Layout {
         let (size, lanes) = (self.store.size, self.store.lanes);
         Layout { contents: self.contents(), permissions: self.permissions(), size, lanes }
     }
 
     fn contents(&self) -> *mut u8 {
-        unsafe { self.store.pages.base.add(self.lane * WORD) }
+        unsafe { self.store.contents.add(self.lane * WORD) }
+    }
+
+    pub fn table(&self) -> Table { self.store.table }
+
+    // Bytes of storage for each lane. With a lookup table, this limits offsets
+    // the way that `len` limits addresses otherwise.
+    pub fn span(&self) -> usize { self.store.total() }
+
+    #[inline(always)]
+    fn entry_at(&self, index: usize) -> *mut u64 {
+        debug_assert!(index < self.store.table.entries);
+        // SAFETY: the table lies in front of the contents
+        unsafe { (self.store.pages.base as *mut u64).add(index * self.store.lanes + self.lane) }
+    }
+
+    #[inline(always)]
+    fn entry(&self, index: usize) -> u64 { unsafe { *self.entry_at(index) } }
+
+    fn set_entry(&mut self, index: usize, distance: u64) { unsafe { *self.entry_at(index) = distance; } }
+
+    // The entry for no piece at all. It leads one piece of its index to the end of the
+    // storage, namely the second one from address 0 on. The others then lead further, or
+    // back by at least the table's reach, which gives huge numbers.
+    fn vacant(&self, index: usize) -> u64 {
+        let piece = self.store.table.entries + index;
+        (self.store.total().next_multiple_of(FAR_PIECE) as u64).wrapping_sub((piece * FAR_PIECE) as u64)
+    }
+
+    // Enter a piece at an offset of the storage into the table, unless another
+    // piece has its entry.
+    //
+    // The lanes of a group enter nothing, so their tables stay equal, and vector code
+    // looks up one entry for all of them. It also marks an address that the lanes
+    // disagree about with a base near 2^63, which must not lead anywhere.
+    fn publish(&mut self, piece: usize, offset: usize) {
+        const MARK: usize = 1 << 63;
+        let marks = piece * FAR_PIECE >= MARK - (1 << 32) && piece * FAR_PIECE < MARK + (1 << 32);
+        let table = self.store.table;
+        if table.entries == 0 || self.store.lanes > 1 || marks { return; }
+        let index = table.index(piece);
+        if self.entry(index) == self.vacant(index) && table.is_safe(piece, self.store.total().div_ceil(FAR_PIECE)) {
+            self.set_entry(index, (offset as u64).wrapping_sub((piece * FAR_PIECE) as u64));
+        }
+    }
+
+    fn withdraw(&mut self, piece: usize) {
+        let Some(&offset) = self.far.get(&piece) else { return };
+        if self.store.table.entries == 0 { return; }
+        let index = self.store.table.index(piece);
+        if self.entry(index) == (offset as u64).wrapping_sub((piece * FAR_PIECE) as u64) { self.set_entry(index, self.vacant(index)); }
+    }
+
+    // Where `size` bytes lie in the storage, if the lookup table knows it and they
+    // stay in one piece
+    #[inline(always)]
+    fn translate(&self, addr: usize, size: usize) -> Option<usize> {
+        if self.store.table.entries == 0 { return None; }
+        let at = addr.wrapping_add(self.entry(self.store.table.index(addr / FAR_PIECE)) as usize);
+        (at < self.store.total() && at % FAR_PIECE + size <= FAR_PIECE).then_some(at)
+    }
+
+    // The same for a few words from this address on, also without a table
+    #[inline(always)]
+    fn translate_words(&self, addr: usize, words: usize) -> Option<usize> {
+        if addr < self.store.size - words * WORD { Some(addr) } else { self.translate(addr, words * WORD) }
     }
 
     fn permissions(&self) -> *mut u8 {
@@ -660,16 +1006,151 @@ impl Mmu {
         all.to_ne_bytes().into_iter().fold(0, |acc, perms| acc | perms)
     }
 
-    // Give every byte of a range the same permissions
+    // Large blocks of the heap
+    //
+    // An image parser asks for megabytes, fills a few rows of them, and gives them back.
+    // So the heap only notes the permissions of the whole pages inside of a large block,
+    // and their bytes keep none. Generated code then leaves the first access to Rust,
+    // which gives the page its permissions. A reset skips the pages that nobody touched.
+    //
+    // Whoever reads or changes permissions here must settle the range first, unless
+    // missing permissions only make it leave the work to others. `range` does that for
+    // its callers. Only a fork has such pages, and only its own thread uses it.
+    #[inline(always)]
+    fn settle(&self, range: &Range<usize>) {
+        if self.store.lazy.load(Relaxed) { self.settle_pages(range); }
+    }
+
+    #[cold]
+    fn settle_pages(&self, range: &Range<usize>) {
+        for new in self.new_memory() {
+            let (start, end) = (range.start.max(new.start), range.end.min(new.end));
+            if start >= end { continue; }
+            for page in start / PAGE_SIZE..end.div_ceil(PAGE_SIZE) {
+                // SAFETY: new memory lies in the window
+                if unsafe { *self.pending(page) } != 0 { self.open_page(page); }
+            }
+        }
+    }
+
+    // The entry of this lane for a page of the window
+    #[inline(always)]
+    fn pending(&self, page: usize) -> *mut u8 {
+        debug_assert!(page < self.store.size.div_ceil(PAGE_SIZE));
+        unsafe { self.store.pending.base.add(page * self.store.lanes + self.lane) }
+    }
+
+    // Give the bytes of a pending page their permissions. The other lanes of a group
+    // mostly need the page next, and a row costs no more than one of its words.
+    fn open_page(&self, page: usize) {
+        let (lanes, start) = (self.store.lanes, page * PAGE_SIZE);
+        // SAFETY: the page lies in the window, and the lanes of a group share a thread
+        unsafe {
+            let entry = *self.pending(page);
+            let (perm, row) = (entry & !WAITS, self.pending(page).sub(self.lane));
+            if (0..lanes).all(|lane| *row.add(lane) == entry) {
+                self.permissions().sub(self.lane * WORD).add(start * lanes).write_bytes(perm, PAGE_SIZE * lanes);
+                row.write_bytes(0, lanes);
+            } else {
+                for at in (start..start + PAGE_SIZE).step_by(WORD) { *(self.permissions().add(at * lanes) as *mut u64) = every(perm); }
+                *self.pending(page) = 0;
+            }
+        }
+    }
+
+    // The pages of a block of new memory that may stay pending: those inside of a large
+    // one, if nothing changed them since the fork. The page where the block starts is not among
+    // them, so `reset_tables` finds the entry of `sizes`.
+    #[cold]
+    fn idle_pages(&self, block: &Range<usize>) -> Option<Range<usize>> {
+        if block.len() < LARGE { return None; }
+        let (start, end) = ((block.start / PAGE_SIZE + 1) * PAGE_SIZE, block.end / PAGE_SIZE * PAGE_SIZE);
+        let floor = if self.arena.contains(&block.start) { self.floor } else { self.reserve_floor.max(self.reserve_used) };
+        if start < floor { return None; }
+        let clean = |at: usize| self.dirty_map[at / DIRTY_BLOCK_SIZE / 64] >> (at / DIRTY_BLOCK_SIZE % 64) as u32 == 0;
+        let before = self.inherited.partition_point(|&block| (block as usize) < start / DIRTY_BLOCK_SIZE);
+        let inherited = self.inherited.get(before).is_some_and(|&block| (block as usize) < end / DIRTY_BLOCK_SIZE);
+        (!inherited && (start..end).step_by(PAGE_SIZE).all(clean)).then_some(start..end)
+    }
+
+    // Call `visit` for the parts of new memory that this lane may have touched, or any
+    // lane of a group, whose new memory ends at `ends`. This leaves out the pages that
+    // are still pending. Behind its end, a lane writes only to blocks of its list.
+    fn each_touched(&self, new: Range<usize>, ends: Option<&[usize; GROUP]>, mut visit: impl FnMut(Range<usize>)) {
+        let (mut start, end) = (new.start, new.end);
+        if start < end && self.store.lazy.load(Relaxed) {
+            for page in start / PAGE_SIZE..end.div_ceil(PAGE_SIZE) {
+                // SAFETY: new memory lies in the window
+                let waits = |lane: usize| unsafe { *self.pending(page).sub(self.lane).add(lane) != 0 };
+                let idle = match ends {
+                    Some(ends) => (0..GROUP).all(|lane| ends[lane] <= page * PAGE_SIZE || waits(lane)),
+                    None => waits(self.lane),
+                };
+                if !idle { continue; }
+                if start < page * PAGE_SIZE { visit(start..page * PAGE_SIZE); }
+                start = (page + 1) * PAGE_SIZE;
+            }
+        }
+        if start < end { visit(start..end); }
+    }
+
+    // Forget the pending pages of this lane. Their bytes hold zeros.
+    fn drop_pending(&mut self, new: [Range<usize>; 2]) {
+        if !self.store.lazy.load(Relaxed) { return; }
+        for part in new.into_iter().filter(|part| !part.is_empty()) {
+            // SAFETY: new memory lies in the window
+            for page in part.start / PAGE_SIZE..part.end.div_ceil(PAGE_SIZE) { unsafe { *self.pending(page) = 0; } }
+        }
+        if self.store.lanes == 1 { self.store.lazy.store(false, Relaxed); }
+    }
+
+    // Remember how far the memory behind `reserve_floor` is in use
+    #[inline(always)]
+    fn note_use(&mut self, range: &Range<usize>) {
+        if range.end > self.reserve_floor && range.start < self.alloc_end { self.reserve_used = self.reserve_used.max(range.end); }
+    }
+
+    // Let the pages of a range that `idle_pages` found wait for their first access
+    fn postpone(&mut self, pages: Range<usize>, perm: u8) {
+        if pages.is_empty() { return; }
+        self.note_use(&pages);
+        // SAFETY: new memory lies in the window
+        for page in pages.start / PAGE_SIZE..pages.end / PAGE_SIZE { unsafe { *self.pending(page) = WAITS | perm; } }
+        self.store.lazy.store(true, Relaxed);
+    }
+
+    // Give every byte of a range the same permissions. Pending pages stay pending.
+    #[inline(always)]
     fn fill_perms(&mut self, range: Range<usize>, perm: Perm) {
+        if self.store.lazy.load(Relaxed) { self.fill_pages(range, perm) } else { self.write_perms(range, perm) }
+    }
+
+    #[cold]
+    fn fill_pages(&mut self, range: Range<usize>, perm: Perm) {
+        for part in by_page(range) {
+            let page = part.start / PAGE_SIZE;
+            // SAFETY: the test keeps the page in the window
+            if part.start < self.store.size && unsafe { *self.pending(page) } != 0 {
+                if part.len() == PAGE_SIZE {
+                    unsafe { *self.pending(page) = WAITS | perm.0; }
+                    continue;
+                }
+                self.open_page(page);
+            }
+            self.write_perms(part, perm);
+        }
+    }
+
+    fn write_perms(&mut self, range: Range<usize>, perm: Perm) {
+        self.note_use(&range);
         if self.store.lanes == 1 {
             self.perms_mut(range).fill(perm);
             return;
         }
-        for (at, mask) in (Words { at: range.start, end: range.end }) {
+        Words { at: range.start, end: range.end }.for_each(|(at, mask)| {
             let word = self.perms_word(at);
             *word = *word & !mask | every(perm.0) & mask;
-        }
+        });
     }
 
     // Change every permission in a range
@@ -680,6 +1161,9 @@ impl Mmu {
     // Remember that a range changed, so that a reset restores it
     #[inline(always)]
     pub fn mark(&mut self, range: Range<usize>) {
+        if range.is_empty() || range.start >= self.floor && range.end <= self.arena.start { return; }
+        let new = range.end > self.reserve_floor && range.end <= self.alloc_base.0;
+        let range = if new { range.start..self.reserve_floor } else { range };
         if range.is_empty() { return; }
         for block in range.start / DIRTY_BLOCK_SIZE..=(range.end - 1) / DIRTY_BLOCK_SIZE {
             if self.dirty_map[block / 64] >> (block % 64) & 1 == 0 { self.mark_block(block); }
@@ -693,6 +1177,7 @@ impl Mmu {
         if *word & bit == 0 {
             *word |= bit;
             self.dirty.push(block);
+            self.idle.push(0);
         }
     }
 
@@ -706,12 +1191,119 @@ impl Mmu {
         }
     }
 
+    // Let the guest run bytes that it may also write, because it turned out that they
+    // hold code. The caller has made sure that they are what every case starts with.
+    // Returns whether that is new. A stack or a heap next to them costs nothing.
+    //
+    // This outlives a reset. A write takes the right to run the bytes away until then.
+    // It also changes the version of the code, and so does this function if it gives
+    // the right back. All memories with equal versions therefore run the same code,
+    // as long as they agree on what they learned.
+    pub fn learn_code(&mut self, addr: VirtAddr, size: usize) -> bool {
+        const EXECUTE: u8 = PermBit::Execute as u8;
+        let (mut new, mut regained) = (false, false);
+        for at in addr.0..addr.0.saturating_add(size) {
+            let Ok(range) = self.range(VirtAddr(at), 1, Perm(0)) else { continue };
+            let known = self.note_learned(range.start);
+            self.update_perms(range, |perm| {
+                new |= perm.0 & EXECUTE == 0;
+                regained |= perm.0 & EXECUTE == 0 && known;
+                perm.0 |= EXECUTE;
+            });
+        }
+        if regained { self.code_version = mix(self.code_version, addr.0 as u64); }
+        new
+    }
+
+    // The same bytes hold code in another lane of the group, but this one changed them
+    pub fn refuse_code(&mut self, addr: VirtAddr, size: usize) {
+        let mut new = false;
+        for at in addr.0..addr.0.saturating_add(size) {
+            if let Ok(range) = self.range(VirtAddr(at), 1, Perm(0)) { new |= !self.note_learned(range.start); }
+        }
+        if new { self.code_version = mix(self.code_version, !addr.0 as u64); }
+    }
+
+    // Add a byte to the learned code. Returns whether it was there before.
+    fn note_learned(&mut self, at: usize) -> bool {
+        let bytes = &mut self.learned.entry((at / DIRTY_BLOCK_SIZE) as u32).or_default().bytes;
+        let bit = 1 << (at % DIRTY_BLOCK_SIZE);
+        let known = *bytes & bit != 0;
+        *bytes |= bit;
+        known
+    }
+
+    // The guest wrote to a range, so it may no longer run what the range held.
+    // Returns whether that was learned code.
+    fn overwrite_learned(&mut self, range: &Range<usize>) -> bool {
+        let mut any = false;
+        for block in range.start / DIRTY_BLOCK_SIZE..range.end.div_ceil(DIRTY_BLOCK_SIZE) {
+            let Some(learned) = self.learned.get_mut(&(block as u32)) else { continue };
+            let start = block * DIRTY_BLOCK_SIZE;
+            let part = range.start.max(start)..range.end.min(start + DIRTY_BLOCK_SIZE);
+            let bytes = !0u128 >> (DIRTY_BLOCK_SIZE - part.len()) << (part.start - start);
+            if learned.bytes & bytes == 0 { continue; }
+            any = true;
+            learned.writes = learned.writes.saturating_add(1);
+            self.update_perms(part, |perm| perm.0 &= !(PermBit::Execute as u8));
+        }
+        any
+    }
+
+    // A corrupt pointer can lead into a buffer, whose bytes then count as code
+    // although every case writes them. After some writes, all lanes forget the code of
+    // such a block. Translations that cover it end with a new version of all code.
+    fn forget_worn(lanes: &mut [&mut Mmu]) {
+        let mut worn: Vec<u32> = Vec::new();
+        for lane in lanes.iter().filter(|lane| !lane.learned.is_empty()) {
+            worn.extend(lane.learned.iter().filter(|(_, learned)| learned.writes >= MAX_REWRITES).map(|(&block, _)| block));
+        }
+        worn.sort_unstable();
+        worn.dedup();
+        for lane in lanes {
+            for &block in &worn {
+                lane.learned.remove(&block);
+                lane.forgotten = mix(lane.forgotten, block as u64);
+                let start = block as usize * DIRTY_BLOCK_SIZE;
+                lane.update_perms(start..start + DIRTY_BLOCK_SIZE, |perm| perm.0 &= !(PermBit::Execute as u8));
+            }
+        }
+    }
+
+    // A reset copied the permissions of the changed blocks from a memory that may have
+    // learned about other code
+    fn restore_learned(&mut self, other: &Mmu) {
+        if self.learned.is_empty() && other.learned.is_empty() { return; }
+        for i in 0..self.dirty.len() {
+            let block = self.dirty[i];
+            let bytes = match self.learned.get(&block) {
+                Some(learned) => learned.bytes,
+                None if other.learned.contains_key(&block) => 0,
+                None => continue,
+            };
+            let start = block as usize * DIRTY_BLOCK_SIZE;
+            let mut at = 0;
+            self.update_perms(start..start + DIRTY_BLOCK_SIZE, |perm| {
+                perm.0 &= !(PermBit::Execute as u8);
+                if bytes >> at & 1 != 0 { perm.0 |= PermBit::Execute as u8; }
+                at += 1;
+            });
+        }
+    }
+
     // Give the code a new version if the range overlaps it. `state` stands for
     // the new contents.
     fn note_code(&mut self, range: &Range<usize>, state: u64) {
-        if self.code.iter().any(|code| code.start < range.end && range.start < code.end) {
+        let learned = !self.learned.is_empty() && self.overwrite_learned(range);
+        if learned || self.code.iter().any(|code| code.start < range.end && range.start < code.end) {
             self.code_version = [range.start as u64, range.len() as u64, state].into_iter().fold(self.code_version, mix);
         }
+    }
+
+    // Whether new permissions for this range may give the code a new version
+    fn holds_code(&self, range: &Range<usize>) -> bool {
+        let learned = || (range.start / DIRTY_BLOCK_SIZE..range.end.div_ceil(DIRTY_BLOCK_SIZE)).any(|block| self.learned.contains_key(&(block as u32)));
+        self.code.iter().any(|code| code.start < range.end && range.start < code.end) || !self.learned.is_empty() && learned()
     }
 
     fn note_perms(&mut self, range: &Range<usize>, perm: Perm) {
@@ -732,7 +1324,27 @@ impl Mmu {
 
     // Get the size of an allocation
     pub fn get_alloc_size(&self, base: VirtAddr) -> Option<usize> {
-        self.allocations.get(&base).copied()
+        match self.size_index(base) {
+            Some(at) => (self.sizes[at] as usize).checked_sub(1),
+            None if self.allocations.is_empty() => None,
+            None => self.allocations.get(&base).copied(),
+        }
+    }
+
+    // Entry of `sizes` for an address, if it has one
+    fn size_index(&self, base: VirtAddr) -> Option<usize> {
+        let at = base.0.wrapping_sub(self.sizes_start);
+        (at % ALIGN == 0 && at / ALIGN < self.sizes.len()).then_some(at / ALIGN)
+    }
+
+    // Note the size of the allocation at `base`, or that none is there. Returns
+    // the size before.
+    fn set_size(&mut self, base: VirtAddr, size: Option<usize>) -> Option<usize> {
+        match (self.size_index(base), size) {
+            (Some(at), _) => (std::mem::replace(&mut self.sizes[at], size.map_or(0, |size| size as u32 + 1)) as usize).checked_sub(1),
+            (None, Some(size)) => self.allocations.insert(base, size),
+            (None, None) => self.allocations.remove(&base),
+        }
     }
 
     // Take `size` bytes of address space from the bump allocator. This never
@@ -785,6 +1397,11 @@ impl Mmu {
 
     // Give the heap a region of its own
     pub fn set_arena(&mut self, arena: Range<usize>, gap: usize) {
+        assert!(self.floor == usize::MAX && self.arena.is_empty(), "only a new address space may choose its arena");
+        // Every size in the arena must fit into an entry of `sizes`
+        let arena = arena.start.next_multiple_of(ALIGN)..arena.end.min(arena.start.saturating_add(u32::MAX as usize - 1));
+        self.sizes = vec![0; arena.len().div_ceil(ALIGN)];
+        self.sizes_start = arena.start;
         self.arena = arena;
         self.heap_gap = gap;
     }
@@ -810,9 +1427,11 @@ impl Mmu {
             perm |= PermBit::Read as u8;
         }
         self.set_perms(base, size, Perm(perm))?;
+        // No allocation starts in a pending page (see `idle_pages`)
+        self.settle(&(base.0..base.0 + 1));
         // Aligned word loads may read past the end of the allocation
         let tail = size.next_multiple_of(UNINIT_WORD) - size;
-        self.set_perms(VirtAddr(base.0 + size), tail, Perm(PermBit::Tail as u8))?;
+        if tail > 0 { self.set_perms(VirtAddr(base.0 + size), tail, Perm(PermBit::Tail as u8))?; }
 
         // Track the allocation
         self.log_allocation(base, Some(size));
@@ -820,12 +1439,96 @@ impl Mmu {
         Ok(base)
     }
 
+    // Fresh memory for the next allocation, where `take_memory` finds it as well. None if
+    // it has to reuse freed memory, or if the guest ran code there before, because a
+    // change of permissions then changes the version of the code as well.
+    fn fresh_place(&self, size: usize) -> Option<Range<usize>> {
+        let capacity = size.checked_add(self.heap_gap + ALIGN - 1)? & !(ALIGN - 1);
+        let after = |start: usize| start.next_multiple_of(ALIGN)..start.next_multiple_of(ALIGN).saturating_add(capacity);
+        let mut place = after(self.arena.start);
+        if place.end > self.arena.end {
+            place = after(self.alloc_base.0);
+            if place.end > self.alloc_end || self.reserve_floor == usize::MAX || self.quarantine.iter().any(|&(_, len)| len >= capacity) { return None; }
+        }
+        (place.end <= self.len() && !self.holds_code(&place)).then_some(place)
+    }
+
+    // Take the memory that `fresh_place` found
+    fn take_place(&mut self, place: &Range<usize>) {
+        if place.end <= self.arena.end && place.start >= self.arena.start { self.arena.start = place.end; } else { self.alloc_base = VirtAddr(place.end); }
+    }
+
+    // The permissions of a new allocation. `zeroed` stands for calloc, whose bytes
+    // all hold a value.
+    fn fresh_perms(&self, zeroed: bool) -> u8 {
+        let readable = PermBit::Read as u8 | PermBit::Write as u8;
+        match self.uninit {
+            _ if zeroed => readable,
+            UninitMode::Off => readable | PermBit::ReadAfterWrite as u8,
+            _ => PermBit::ReadAfterWrite as u8 | PermBit::Write as u8,
+        }
+    }
+
+    // `alloc` for the usual case: fresh memory from the arena. Returns None, and
+    // changes nothing, if the arena has no room, or if `zeroed` asks for zeros and
+    // the memory holds something else.
+    pub fn alloc_fresh(&mut self, size: usize, zeroed: bool) -> Option<VirtAddr> {
+        let place = self.fresh_place(size)?;
+        let (base, filled) = (place.start, place.start + size);
+        if size >= LARGE {
+            if let Some(idle) = self.idle_pages(&(base..filled)) { return self.alloc_large(place, size, idle, zeroed); }
+        }
+        if zeroed && !self.holds_zeros(base..filled) { return None; }
+        self.take_place(&place);
+        for (range, perm) in [
+            (base..filled, self.fresh_perms(zeroed)),
+            (filled..filled.next_multiple_of(UNINIT_WORD), PermBit::Tail as u8),
+        ] {
+            if range.is_empty() { continue; }
+            self.write_perms(range.clone(), Perm(perm));
+            self.mark(range);
+        }
+        self.log_allocation(VirtAddr(base), Some(size));
+        Some(VirtAddr(base))
+    }
+
+    // `alloc_fresh` for a block with pages that wait for their first access
+    #[cold]
+    fn alloc_large(&mut self, place: Range<usize>, size: usize, idle: Range<usize>, zeroed: bool) -> Option<VirtAddr> {
+        let (base, filled) = (place.start, place.start + size);
+        let outside = [base..idle.start, idle.end..filled];
+        if zeroed && !outside.iter().all(|part| self.holds_zeros(part.clone())) { return None; }
+        self.take_place(&place);
+        let perm = self.fresh_perms(zeroed);
+        for part in outside { self.write_perms(part, Perm(perm)); }
+        self.write_perms(filled..filled.next_multiple_of(UNINIT_WORD), Perm(PermBit::Tail as u8));
+        self.mark(base..filled.next_multiple_of(UNINIT_WORD));
+        self.postpone(idle, perm);
+        self.log_allocation(VirtAddr(base), Some(size));
+        Some(VirtAddr(base))
+    }
+
+    fn holds_zeros(&self, range: Range<usize>) -> bool {
+        let (contents, lanes) = (self.contents(), self.store.lanes);
+        // SAFETY: the callers pass ranges of the window
+        let word = |at: usize| unsafe { *(contents.add(at * lanes) as *const u64) };
+        range.step_by(WORD).fold(0, |any, at| any | word(at)) == 0
+    }
+
+    // realloc for the usual case: move an allocation to fresh memory. Returns None,
+    // and changes nothing, if that is not possible.
+    pub fn move_fresh(&mut self, from: VirtAddr, size: usize) -> Option<VirtAddr> {
+        let old = self.get_alloc_size(from)?;
+        if from.0.checked_add(old)? > self.len() || self.holds_code(&(from.0..from.0 + old)) { return None; }
+        let to = self.alloc_fresh(size, false)?;
+        self.copy_allocation(from, to, old.min(size)).expect("both allocations lie in the window");
+        self.free(from);
+        Some(to)
+    }
+
     fn log_allocation(&mut self, base: VirtAddr, size: Option<usize>) {
-        let previous = match size {
-            Some(size) => self.allocations.insert(base, size),
-            None => self.allocations.remove(&base),
-        };
-        self.allocation_log.push((base, previous));
+        let previous = self.set_size(base, size);
+        if !(self.floor..self.arena.start).contains(&base.0) { self.allocation_log.push((base, previous)); }
     }
 
     // Find room for an allocation: fresh memory from the arena, then freed
@@ -855,56 +1558,118 @@ impl Mmu {
         true
     }
 
-    // Give a range the same permissions in all lanes of a group
-    fn fill_group(lanes: &mut [&mut Mmu; GROUP], range: &Range<usize>, perm: Perm) {
-        assert!(range.end <= lanes[0].store.total());
-        let base = lanes[0].permissions();
-        // Whole words of all lanes follow each other
-        let (first, last) = (range.start.next_multiple_of(WORD), range.end & !(WORD - 1));
-        // SAFETY: the storage of a group holds `GROUP` words for each word of the range
-        unsafe {
-            if first < last { base.add(first * GROUP).write_bytes(perm.0, (last - first) * GROUP); }
-            for at in (range.start..first.min(range.end)).chain(last.max(first)..range.end) {
-                for lane in 0..GROUP { *base.add(lanes[0].offset(at) + lane * WORD) = perm.0; }
-            }
-        }
-        for lane in lanes {
-            lane.note_perms(range, perm);
-            lane.mark(range.clone());
-        }
+    // `free` for memory where the guest never ran code. Otherwise this changes
+    // nothing and returns false, as `free` does without an allocation.
+    pub fn quick_free(&mut self, base: VirtAddr) -> bool {
+        self.get_alloc_size(base).is_some_and(|size| !self.holds_code(&(base.0..base.0.saturating_add(size)))) && self.free(base)
     }
 
-    // `alloc` for all lanes of a group at once. Returns None, and changes nothing,
-    // unless every lane has fresh memory at the same place.
-    pub fn alloc_group(mut lanes: [&mut Mmu; GROUP], size: usize) -> Option<VirtAddr> {
+    // Size of the allocation that starts at this address in every lane, if the
+    // permissions of its bytes concern nobody else
+    fn group_size(lanes: &[&mut Mmu; GROUP], base: VirtAddr) -> Option<usize> {
+        let size = lanes[0].get_alloc_size(base)?;
+        let end = base.0.checked_add(size)?;
+        // Equal versions of the code mean equal places of it
+        (end <= lanes[0].len() && lanes[1..].iter().all(|lane| lane.get_alloc_size(base) == Some(size))
+            && !lanes[0].holds_code(&(base.0..end))).then_some(size)
+    }
+
+    // `alloc_fresh` for all lanes of a group at once. Returns None, and changes
+    // nothing, unless every lane has fresh memory at the same place.
+    pub fn alloc_group(lanes: &mut [&mut Mmu; GROUP], size: usize, zeroed: bool) -> Option<VirtAddr> {
         let first = &*lanes[0];
-        let capacity = size.checked_add(first.heap_gap + 0xF)? & !0xF;
-        let base = first.arena.start.next_multiple_of(0x10);
-        let end = base.checked_add(capacity)?;
-        if lanes.iter().any(|lane| lane.arena != first.arena) || end > first.arena.end || end > first.len() { return None; }
-        let open = if first.uninit == UninitMode::Off { PermBit::Read as u8 } else { 0 };
-        let perm = Perm(PermBit::ReadAfterWrite as u8 | PermBit::Write as u8 | open);
-        Self::fill_group(&mut lanes, &(base..base + size), perm);
-        Self::fill_group(&mut lanes, &(base + size..base + size.next_multiple_of(UNINIT_WORD)), Perm(PermBit::Tail as u8));
+        let place = first.fresh_place(size)?;
+        let agree = if first.arena.contains(&place.start) {
+            lanes.iter().all(|lane| lane.arena == first.arena && lane.floor <= place.start)
+        } else {
+            lanes.iter().all(|lane| lane.arena.end == first.arena.end && lane.fresh_place(size).as_ref() == Some(&place))
+        };
+        if !agree { return None; }
+        let (base, filled, last) = (place.start, place.start + size, size % WORD);
+        let perms = every(first.fresh_perms(zeroed));
+        let idle = |lane: &Mmu| if size < LARGE { None } else { lane.idle_pages(&(base..filled)) };
+        let idle = idle(first).filter(|_| lanes[1..].iter().all(|lane| idle(lane).is_some())).unwrap_or(filled..filled);
+        // SAFETY: the arena lies in the storage, whose rows hold a word of each lane
+        unsafe {
+            let row = |base: *mut u8, at: usize| base.add(at * GROUP) as *mut [u64; GROUP];
+            for part in [base..idle.start, idle.end..filled] {
+                if zeroed && !Self::all_zero(row(first.contents(), part.start), part.len().div_ceil(WORD)) { return None; }
+            }
+            for part in [base..idle.start, idle.end..filled] {
+                row(first.permissions(), part.start).write_bytes(perms as u8, part.len() / WORD);
+            }
+            if !idle.is_empty() {
+                first.pending(idle.start / PAGE_SIZE).write_bytes(WAITS | perms as u8, idle.len() / PAGE_SIZE * GROUP);
+                first.store.lazy.store(true, Relaxed);
+            }
+            if last > 0 {
+                // The rest of the last word is out of bounds
+                let word = perms & mask_below(last) | every(PermBit::Tail as u8) & !mask_below(last);
+                *row(first.permissions(), filled - last) = [word; GROUP];
+            }
+        }
+        // A reset wipes all new memory, so mostly no list has to note it
         for lane in lanes {
-            lane.arena.start = end;
+            lane.take_place(&place);
+            lane.note_use(&place);
+            lane.mark(base..filled.next_multiple_of(WORD));
             lane.log_allocation(VirtAddr(base), Some(size));
         }
         Some(VirtAddr(base))
     }
 
+    #[target_feature(enable = "avx2")]
+    unsafe fn all_zero(rows: *const [u64; GROUP], count: usize) -> bool {
+        let mut any = _mm256_setzero_si256();
+        for i in 0..count { any = _mm256_or_si256(any, unsafe { _mm256_load_si256(rows.add(i) as *const __m256i) }); }
+        _mm256_testz_si256(any, any) != 0
+    }
+
     // `free` for all lanes of a group at once. Returns false, and changes nothing,
     // unless every lane has an allocation of the same size there.
-    pub fn free_group(mut lanes: [&mut Mmu; GROUP], base: VirtAddr) -> bool {
-        let Some(size) = lanes[0].get_alloc_size(base) else { return false };
-        let end = base.0 + size;
-        if end > lanes[0].len() || lanes[1..].iter().any(|lane| lane.get_alloc_size(base) != Some(size)) { return false; }
-        Self::fill_group(&mut lanes, &(base.0..end), Perm(PermBit::Freed as u8));
+    pub fn free_group(lanes: &mut [&mut Mmu; GROUP], base: VirtAddr) -> bool {
+        let Some(size) = Self::group_size(lanes, base) else { return false };
+        let freed = PermBit::Freed as u8;
+        let lazy = lanes[0].store.lazy.load(Relaxed);
+        let (whole, pages) = if lazy { (0, size) } else { (size, 0) };
+        // SAFETY: `group_size` checked the range
+        let fill = |lanes: &[&mut Mmu; GROUP], at: usize, len: usize| unsafe { Self::fill_rows(lanes[0].permissions(), at, [every(freed); GROUP], len) };
+        fill(lanes, base.0, whole);
+        for part in by_page(base.0..base.0 + pages) {
+            // SAFETY: the block lies in the window
+            if lanes.iter().all(|lane| unsafe { *lane.pending(part.start / PAGE_SIZE) } == 0) {
+                fill(lanes, part.start, part.len());
+            } else {
+                for lane in lanes.iter_mut() { lane.fill_perms(part.clone(), Perm(freed)); }
+            }
+        }
         for lane in lanes {
+            lane.mark(base.0..base.0 + size);
             lane.log_allocation(base, None);
             lane.quarantine.push((base.0, (size + lane.heap_gap + 0xF) & !0xF));
         }
         true
+    }
+
+    // `move_fresh` for all lanes of a group at once
+    pub fn move_group(lanes: &mut [&mut Mmu; GROUP], from: VirtAddr, size: usize) -> Option<VirtAddr> {
+        let kept = Self::group_size(lanes, from)?.min(size);
+        // SAFETY: `group_size` checked the old place, and `alloc_group` the new one
+        unsafe {
+            // Each lane keeps a table of its own for undefined bits from registers
+            if Self::survey_group(lanes, from.0, kept).0 & PermBit::Shadowed as u8 != 0 { return None; }
+            let to = Self::alloc_group(lanes, size, false)?;
+            for lane in lanes.iter() { lane.settle(&(to.0..to.0 + kept)); }
+            Self::copy_rows(lanes[0].contents(), to.0, from.0, kept, !0);
+            Self::copy_rows(lanes[0].permissions(), to.0, from.0, kept, every(!(PermBit::Clean as u8)));
+            Self::free_group(lanes, from);
+            Some(to)
+        }
+    }
+
+    // Whether the guest never wrote the byte at this address
+    pub fn is_undefined(&self, addr: VirtAddr) -> bool {
+        self.range(addr, 1, Perm(0)).is_ok_and(|r| self.perm(r.start).0 & PermBit::ReadAfterWrite as u8 != 0)
     }
 
     // Whether this address lies in a freed allocation
@@ -924,12 +1689,17 @@ impl Mmu {
             let sr = s.start + soff..s.start + soff + chunk;
             let tr = t.start + toff..t.start + toff + chunk;
             // Both addresses are multiples of 16, so whole words correspond
-            for piece in self.pieces(sr.clone()) {
-                let into = piece.start - sr.start + tr.start..piece.end - sr.start + tr.start;
-                let bytes = self.bytes(piece.clone()).to_vec();
-                let perms: Vec<Perm> = piece.map(|at| self.perm(at)).collect();
-                self.bytes_mut(into.clone()).copy_from_slice(&bytes);
-                self.perms_mut(into).copy_from_slice(&perms);
+            let (contents, permissions, lanes) = (self.contents(), self.permissions(), self.store.lanes);
+            const KEPT: u64 = every(!(PermBit::Clean as u8));
+            for (at, mask) in (Words { at: tr.start, end: tr.end }) {
+                for (base, kept) in [(contents, !0), (permissions, KEPT)] {
+                    // SAFETY: both ranges lie in the storage
+                    unsafe {
+                        let from = *(base.add((at - tr.start + sr.start) * lanes) as *const u64) & kept;
+                        let into = base.add(at * lanes) as *mut u64;
+                        *into = *into & !mask | from & mask;
+                    }
+                }
             }
             self.mark(tr.clone());
             if !self.shadows.is_empty() {
@@ -953,7 +1723,7 @@ impl Mmu {
     fn try_guest_addr(&self, offset: usize) -> Option<VirtAddr> {
         if offset < self.store.size { return Some(VirtAddr(offset)); }
         let rel = offset - self.store.size;
-        let piece = *self.far_pieces.get(rel / FAR_PIECE)?;
+        let piece = *self.far_pieces.get(rel / FAR_PIECE).filter(|&&piece| piece != GAP)?;
         Some(VirtAddr(piece * FAR_PIECE + rel % FAR_PIECE))
     }
 
@@ -967,22 +1737,23 @@ impl Mmu {
         if size == 0 { return Ok(()); }
         let end = addr.0.checked_add(size).ok_or(MmuError::AddressOverflow(addr, size))?;
         if end <= self.len() { return Ok(()); }
-        if end > MAX_FAR_ADDR {
-            return Err(MmuError::OutOfMemory(format!("Address {:#x} exceeds far memory limit", addr.0)));
-        }
         let start = addr.0.max(self.len());
         let (first, last) = (start / FAR_PIECE, (end - 1) / FAR_PIECE);
-        let missing = (first..=last).filter(|p| !self.far.contains_key(p)).count();
-        if (self.far_pieces.len() + missing) * FAR_PIECE > self.store.far {
+        let missing = |piece: &usize| !self.far.contains_key(piece);
+        let mut needed = (first..=last).filter(missing).count();
+        if self.store.table.entries > 0 { needed += (first..=last).filter(|p| missing(p) && (*p == first || !missing(&(p - 1)))).count(); }
+        if (self.far_pieces.len() + needed) * FAR_PIECE > self.store.far {
             return Err(MmuError::OutOfMemory(format!("Far memory exhausted for {size:#x} bytes at {:#x}", addr.0)));
         }
         for piece in first..=last {
-            if !self.far.contains_key(&piece) {
-                let offset = self.store.size + self.far_pieces.len() * FAR_PIECE;
-                self.far.insert(piece, offset);
-                self.far_pieces.push(piece);
-                self.far_changed = true;
-            }
+            if self.far.contains_key(&piece) { continue; }
+            let before = self.far_pieces.last().copied().unwrap_or((self.store.size / FAR_PIECE).wrapping_sub(1));
+            if self.store.table.entries > 0 && before.wrapping_add(1) != piece { self.far_pieces.push(GAP); }
+            let offset = self.store.size + self.far_pieces.len() * FAR_PIECE;
+            self.far.insert(piece, offset);
+            self.far_pieces.push(piece);
+            self.far_changed = true;
+            self.publish(piece, offset);
         }
         Ok(())
     }
@@ -993,8 +1764,17 @@ impl Mmu {
     // `try_store`) reject seams; bulk range methods split across them.
     #[inline(always)]
     fn range(&self, addr: VirtAddr, size: usize, expected: Perm) -> Result<Range<usize>, MmuError> {
+        let range = self.place(addr, size, expected)?;
+        self.settle(&range);
+        Ok(range)
+    }
+
+    // The same without a look at pending pages
+    #[inline(always)]
+    fn place(&self, addr: VirtAddr, size: usize, expected: Perm) -> Result<Range<usize>, MmuError> {
         let end = addr.0.checked_add(size).ok_or(MmuError::AddressOverflow(addr, size))?;
         if end <= self.len() { return Ok(addr.0..end); }
+        if let Some(at) = self.translate(addr.0, size) { return Ok(at..at + size); }
         self.far_range(addr, size, end, expected)
     }
 
@@ -1036,6 +1816,7 @@ impl Mmu {
         let mut at = addr.0;
         if at < self.len() {
             let stop = end.min(self.len());
+            self.settle(&(at..stop));
             out.push(at..stop);
             at = stop;
         }
@@ -1077,7 +1858,7 @@ impl Mmu {
 
     // Set permissions for a region of memory
     pub fn set_perms(&mut self, addr: VirtAddr, size: usize, perm: Perm) -> Result<(), MmuError> {
-        if let Ok(range) = self.range(addr, size, perm) {
+        if let Ok(range) = self.place(addr, size, perm) {
             self.fill_perms(range.clone(), perm);
             self.note_perms(&range, perm);
             // A reset must restore the permissions as well as the contents
@@ -1099,6 +1880,7 @@ impl Mmu {
         const WRITE: u8 = PermBit::Write as u8;
         const FRESH: u8 = PermBit::ReadAfterWrite as u8;
         const GONE: u8 = PermBit::Read as u8 | PermBit::Shadowed as u8;
+        self.settle(&range);
         let (start, end) = (range.start, range.end);
         let mut at = end;
         let mut stopped = false;
@@ -1139,6 +1921,9 @@ impl Mmu {
         }
     }
 
+    // The same for bytes that generated code found in the storage
+    pub fn forget_places(&mut self, range: Range<usize>) { self.forget_storage(range); }
+
     // Change permissions the way mprotect does. Bytes that no write has touched
     // stay uninitialized instead of becoming readable.
     pub fn protect(&mut self, addr: VirtAddr, size: usize, perm: Perm) -> Result<(), MmuError> {
@@ -1168,12 +1953,21 @@ impl Mmu {
     // permissions. The loader and mmap use this.
     pub fn map(&mut self, addr: VirtAddr, size: usize, data: &[u8], perm: Perm) -> Result<(), MmuError> {
         let data = &data[..data.len().min(size)];
-        if let Ok(range) = self.range(addr, size, perm) {
+        if let Ok(range) = self.place(addr, size, perm) {
             let filled = range.start + data.len();
+            let code = perm.0 & PermBit::Execute as u8 != 0;
+            // Pages behind the data hold zeros already if nobody used them before
+            let fresh = !code && range.start >= self.reserve_used && range.end <= self.alloc_base.0;
+            let idle = if fresh { self.idle_pages(&(filled..range.end)) } else { None }.unwrap_or(range.end..range.end);
+            self.settle(&range);
             self.copy_in(range.start..filled, data);
-            for piece in self.pieces(filled..range.end) { self.bytes_mut(piece).fill(0); }
-            if perm.0 & PermBit::Execute as u8 != 0 { self.code_version = mix(self.code_version, hash_bytes(data)); }
-            self.fill_perms(range.clone(), perm);
+            for part in [filled..idle.start, idle.end..range.end] {
+                for piece in self.pieces(part) { self.bytes_mut(piece).fill(0); }
+            }
+            if code { self.code_version = mix(self.code_version, hash_bytes(data)); }
+            self.write_perms(range.start..idle.start, perm);
+            self.write_perms(idle.end..range.end, perm);
+            self.postpone(idle, perm.0);
             self.note_perms(&range, perm);
             self.mark(range);
             return Ok(());
@@ -1358,11 +2152,11 @@ impl Mmu {
             self.initialize_shadowed(written, around);
         } else if union & raw != 0 {
             const DOWN: u32 = (PermBit::ReadAfterWrite as u8 / PermBit::Read as u8).trailing_zeros();
-            for (at, mask) in (Words { at: around.start, end: around.end }) {
+            Words { at: around.start, end: around.end }.for_each(|(at, mask)| {
                 let word = self.perms_word(at);
                 let untouched = *word & every(raw) & mask;
                 *word = (*word | untouched >> DOWN) & !untouched;
-            }
+            });
         }
     }
 
@@ -1402,6 +2196,13 @@ impl Mmu {
         let Ok(range) = self.range(addr, size, Perm(PermBit::Read as u8)) else { return Err(cause) };
         let mut data = [0u8; 16];
         self.copy_out(range.clone(), &mut data[..size]);
+        // Mostly nobody ever wrote to any of the bytes
+        let state = PermBit::Read as u8 | PermBit::ReadAfterWrite as u8 | PermBit::Shadowed as u8;
+        if self.uninit.tracks_copies() && range.start % UNINIT_WORD + size <= UNINIT_WORD
+            && self.perms(range.clone()).iter().all(|perm| perm.0 & state == PermBit::ReadAfterWrite as u8)
+        {
+            return Ok((u128::from_le_bytes(data), Undefined { bits: (1 << (size * 8)) - 1, origin: addr.0 }));
+        }
         let mut bits = [0u8; 16];
         let mut origin = None;
         let readable = PermBit::Read as u8 | PermBit::ReadAfterWrite as u8;
@@ -1548,6 +2349,717 @@ impl Mmu {
     }
 }
 
+// Bytes of a word, as bits 7 of each byte, that are zero. The lowest one is exact,
+// and those above it may be wrong.
+#[inline(always)]
+pub const fn zeros(word: u64) -> u64 { word.wrapping_sub(every(1)) & !word & every(0x80) }
+
+// Bytes of a word that are not zero, in the same form. All of them are exact.
+#[inline(always)]
+pub const fn filled(word: u64) -> u64 { ((word & every(0x7F)) + every(0x7F) | word) & every(0x80) }
+
+// Bytes that the guest may read and that hold defined values, by the permissions
+// of a word, in the same form
+#[inline(always)]
+pub const fn lacking(perms: u64) -> u64 {
+    const UP: u32 = 0x80u8.trailing_zeros() - (PermBit::Read as u8).trailing_zeros();
+    (!perms & every(PermBit::Read as u8)) << UP
+}
+
+// Memory that functions of the C library work on. `quick` functions do what most
+// calls need, or change nothing and return false.
+impl Mmu {
+    // Eight bytes from any address on, with their permissions. Bytes without
+    // memory have no permissions.
+    #[inline(always)]
+    pub fn eight(&self, addr: usize) -> (u64, u64) {
+        match self.translate_words(addr, 2) {
+            Some(at) => {
+                self.settle(&(at..at + 2 * WORD));
+                // SAFETY: both words lie in the storage
+                unsafe { self.eight_at(at) }
+            }
+            None => self.eight_split(addr),
+        }
+    }
+
+    // SAFETY: the storage holds both words that the bytes touch
+    #[inline(always)]
+    unsafe fn eight_at(&self, at: usize) -> (u64, u64) {
+        let (contents, permissions, lanes) = (self.contents(), self.permissions(), self.store.lanes);
+        let read = |base: *mut u8| unsafe {
+            if lanes == 1 { return (base.add(at) as *const u64).read_unaligned(); }
+            let (row, shift) = ((at & !(WORD - 1)) * lanes, at % WORD * 8);
+            let low = *(base.add(row) as *const u64);
+            if shift == 0 { return low; }
+            low >> shift | *(base.add(row + WORD * lanes) as *const u64) << (64 - shift)
+        };
+        (read(contents), read(permissions))
+    }
+
+    #[inline(never)]
+    fn eight_split(&self, addr: usize) -> (u64, u64) {
+        if let Ok(range) = self.range(VirtAddr(addr), 2 * WORD, Perm(0)) { return unsafe { self.eight_at(range.start) }; }
+        let (mut value, mut perms) = ([0; WORD], [0; WORD]);
+        for i in 0..WORD {
+            let Ok(range) = self.range(VirtAddr(addr.wrapping_add(i)), 1, Perm(0)) else { continue };
+            perms[i] = self.perm(range.start).0;
+            self.copy_out(range, &mut value[i..i + 1]);
+        }
+        (u64::from_ne_bytes(value), u64::from_ne_bytes(perms))
+    }
+
+    // The permissions that some byte of a range has, and those that all of them
+    // have. This stops at the first page without a common permission, because a
+    // guest may ask for gigabytes, most of which do not exist.
+    #[inline(always)]
+    fn survey(&self, range: &Range<usize>) -> (u8, u8) {
+        let (mut any, mut all) = (0, 0xFF);
+        let mut at = range.start;
+        while at < range.end && all != 0 {
+            let next = range.end.min((at & !(PAGE_SIZE - 1)) + PAGE_SIZE);
+            let (some, every) = if self.store.lanes == 1 {
+                // SAFETY: the engine needs AVX2 anyway, and the range lies in the storage
+                unsafe { common(self.permissions().add(at), next - at) }
+            } else {
+                let (some, all) = self.perm_words(&(at..next))
+                    .fold((0, !0), |(some, all), (perms, mask)| (some | perms, all & (perms | !mask)));
+                (fold_bytes(some, |a, b| a | b), fold_bytes(all, |a, b| a & b))
+            };
+            (any, all) = (any | some, all & every);
+            at = next;
+        }
+        (any, all)
+    }
+
+    // Where `size` writable bytes lie in the storage, if an ordinary store could
+    // change all of them. The second value tells whether some are uninitialized.
+    #[inline(always)]
+    fn quick_target(&mut self, to: usize, size: usize) -> Option<(Range<usize>, bool)> {
+        const WRITE: u8 = PermBit::Write as u8;
+        const PLAIN: u8 = WRITE | PermBit::Read as u8 | PermBit::ReadAfterWrite as u8 | PermBit::Clean as u8;
+        let range = self.range(VirtAddr(to), size, Perm(0)).ok()?;
+        let (any, all) = self.survey(&range);
+        if all & WRITE == 0 || any & !PLAIN != 0 { return None; }
+        if any & PermBit::Clean as u8 != 0 { self.mark(range.clone()); }
+        Some((range, any & PermBit::ReadAfterWrite as u8 != 0))
+    }
+
+    // Make written bytes readable, and what else a store would open around them
+    #[inline(always)]
+    fn open_target(&mut self, range: Range<usize>, fresh: bool) {
+        if !fresh { return; }
+        let granule = if self.uninit == UninitMode::Word { UNINIT_WORD } else { 1 };
+        self.initialize(range.clone(), range.start & !(granule - 1)..range.end.next_multiple_of(granule));
+    }
+
+    // Copy memory as memmove does
+    #[inline(always)]
+    pub fn quick_copy(&mut self, to: usize, from: usize, size: usize) -> bool {
+        if size == 0 { return true; }
+        if size <= 2 * WORD {
+            if let (Some(from), Some(to)) = (self.translate_words(from, 3), self.translate_words(to, 3)) {
+                // Two words that may overlap cover all of it
+                let (last, mask) = (size.saturating_sub(WORD), mask_below(size));
+                // SAFETY: three words from both places on lie in the storage
+                unsafe {
+                    let ((low, a), (high, b)) = (self.eight_at(from), self.eight_at(from + last));
+                    if lacking(a & b) & mask == 0 && self.put_small(to, last, mask, [low, high]) { return true; }
+                }
+            }
+        } else if size <= MEDIUM && self.store.lanes == 1 {
+            const WORDS: usize = MEDIUM / WORD;
+            if let (Some(from), Some(to)) = (self.translate_words(from, WORDS), self.translate_words(to, WORDS)) {
+                // SAFETY: the storage holds `MEDIUM` bytes from both places on
+                unsafe {
+                    let (contents, permissions) = (self.contents().add(from), self.permissions().add(from));
+                    let places = quarters(size);
+                    let perms = places.map(|at| _mm_loadu_si128(permissions.add(at) as *const __m128i));
+                    let all = _mm_and_si128(_mm_and_si128(perms[0], perms[1]), _mm_and_si128(perms[2], perms[3]));
+                    let read = _mm_set1_epi8(PermBit::Read as i8);
+                    let readable = _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_and_si128(all, read), read)) == 0xFFFF;
+                    let values = places.map(|at| _mm_loadu_si128(contents.add(at) as *const __m128i));
+                    if readable && self.put_medium(to, places, values) { return true; }
+                }
+            }
+        }
+        self.quick_copy_long(to, from, size)
+    }
+
+    // `put_small` for the pieces that `quarters` names. The caller has read all of
+    // them, so they may overlap their source.
+    #[inline(always)]
+    unsafe fn put_medium(&mut self, to: usize, places: [usize; 4], values: [__m128i; 4]) -> bool {
+        unsafe {
+            let (contents, permissions) = (self.contents().add(to), self.permissions().add(to));
+            let open = _mm_set1_epi8((PermBit::Read as u8 | PermBit::Write as u8) as i8);
+            let same = places.map(|at| _mm_cmpeq_epi8(_mm_loadu_si128(permissions.add(at) as *const __m128i), open));
+            let same = _mm_and_si128(_mm_and_si128(same[0], same[1]), _mm_and_si128(same[2], same[3]));
+            if _mm_movemask_epi8(same) != 0xFFFF { return false; }
+            for (at, value) in places.into_iter().zip(values) { _mm_storeu_si128(contents.add(at) as *mut __m128i, value); }
+        }
+        true
+    }
+
+    // Store the words of `values` at `to` and `last` bytes behind it, as far as
+    // `mask` goes, into memory that a store has opened before
+    #[inline(always)]
+    unsafe fn put_small(&mut self, to: usize, last: usize, mask: u64, values: [u64; 2]) -> bool {
+        if self.store.lanes != 1 { return false; }
+        const OPEN: u64 = every(PermBit::Read as u8 | PermBit::Write as u8);
+        unsafe {
+            let ((low, a), (high, b)) = (self.eight_at(to), self.eight_at(to + last));
+            if ((a ^ OPEN) | (b ^ OPEN)) & mask != 0 { return false; }
+            let base = self.contents().add(to);
+            (base as *mut u64).write_unaligned(low & !mask | values[0] & mask);
+            if last > 0 { (base.add(last) as *mut u64).write_unaligned(high & !mask | values[1] & mask); }
+        }
+        true
+    }
+
+    fn quick_copy_long(&mut self, to: usize, from: usize, size: usize) -> bool {
+        let Ok(source) = self.range(VirtAddr(from), size, Perm(0)) else { return false };
+        if self.survey(&source).1 & PermBit::Read as u8 == 0 { return false; }
+        let one = self.store.lanes == 1;
+        // The last bytes of a copy between lanes may read up to two words more
+        if !one && source.end + 2 * WORD > self.store.total() { return false; }
+        let Some((target, fresh)) = self.quick_target(to, size) else { return false };
+        if one {
+            unsafe {
+                let (from, to) = (self.contents().add(source.start), self.contents().add(target.start));
+                std::ptr::copy(from, to, size);
+            }
+        } else {
+            copy_words(&target, source.start, |at, mask, skip, from| {
+                // SAFETY: `quick_target` and the test above checked both places
+                unsafe {
+                    let bytes = self.eight_at(from).0 << (skip * 8);
+                    let word = self.contents().add(at * self.store.lanes) as *mut u64;
+                    *word = *word & !mask | bytes & mask;
+                }
+            });
+        }
+        self.open_target(target, fresh);
+        true
+    }
+
+    // Fill memory as memset does
+    #[inline(always)]
+    pub fn quick_fill(&mut self, to: usize, byte: u8, size: usize) -> bool {
+        if size == 0 { return true; }
+        if size <= 2 * WORD {
+            if let Some(to) = self.translate_words(to, 3) {
+                // SAFETY: three words from there on lie in the storage
+                if unsafe { self.put_small(to, size.saturating_sub(WORD), mask_below(size), [every(byte); 2]) } { return true; }
+            }
+        } else if size <= MEDIUM && self.store.lanes == 1 {
+            if let Some(to) = self.translate_words(to, MEDIUM / WORD) {
+                // SAFETY: the storage holds `MEDIUM` bytes from there on
+                if unsafe { self.put_medium(to, quarters(size), [_mm_set1_epi8(byte as i8); 4]) } { return true; }
+            }
+        }
+        self.quick_fill_long(to, byte, size)
+    }
+
+    fn quick_fill_long(&mut self, to: usize, byte: u8, size: usize) -> bool {
+        let Some((target, fresh)) = self.quick_target(to, size) else { return false };
+        if self.store.lanes == 1 {
+            self.bytes_mut(target.clone()).fill(byte);
+        } else {
+            let (contents, lanes) = (self.contents(), self.store.lanes);
+            Words { at: target.start, end: target.end }.for_each(|(at, mask)| unsafe {
+                let word = contents.add(at * lanes) as *mut u64;
+                *word = *word & !mask | every(byte) & mask;
+            });
+        }
+        self.open_target(target, fresh);
+        true
+    }
+
+    // Whether an operation on `size` bytes may read their rows, the one in front of them
+    // and up to two behind them, in the window of a group
+    #[inline(always)]
+    fn rows_fit(&self, at: usize, size: usize) -> bool {
+        at >= WORD && at.checked_add(size).and_then(|end| end.checked_add(2 * WORD)).is_some_and(|end| end <= self.store.size)
+    }
+
+    // The usual case of `copy_group`: a small copy between whole words that every lane
+    // may read, and whole words that stores have opened before. This never has to change
+    // a permission or to note a block, so it needs a single lane to find the memory.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    pub unsafe fn copy_small_group(&self, to: usize, from: usize, size: usize) -> bool {
+        // As `rows_fit`, for the greatest size
+        let fits = |at: usize| at.wrapping_sub(WORD) < self.store.size.saturating_sub(MEDIUM + 3 * WORD);
+        if size.wrapping_sub(1) >= MEDIUM || !fits(to) || !fits(from) { return false; }
+        // SAFETY: the test above keeps the rows inside of the window
+        unsafe {
+            if !Self::words_open(self.permissions(), to, from, size) { return false; }
+            Self::copy_rows(self.contents(), to, from, size, !0);
+        }
+        true
+    }
+
+    // A value that lies in one word of the storage, if the guest may read it
+    #[inline(always)]
+    pub fn quick_read(&self, addr: usize, size: usize) -> Option<u64> {
+        let at = self.translate_words(addr, 2)?;
+        if at % WORD + size > WORD { return None; }
+        // SAFETY: the storage holds two words from there on
+        let (value, perms) = unsafe { self.eight_at(at) };
+        let mask = mask_below(size);
+        (!perms & mask & every(PermBit::Read as u8) == 0).then_some(value & mask)
+    }
+
+    // `quick_copy` for all lanes of a group at once
+    pub fn copy_group(lanes: &mut [&mut Mmu; GROUP], to: usize, from: usize, size: usize) -> bool {
+        if size == 0 { return true; }
+        if !lanes[0].rows_fit(to, size) || !lanes[0].rows_fit(from, size) { return false; }
+        // SAFETY: the tests above keep the rows inside of the window, and the engine
+        // needs AVX2 anyway
+        unsafe {
+            if Self::survey_group(lanes, from, size).1 & PermBit::Read as u8 == 0 { return false; }
+            let Some(fresh) = Self::group_target(lanes, to, size) else { return false };
+            Self::copy_rows(lanes[0].contents(), to, from, size, !0);
+            if fresh { Self::open_rows(lanes, to, size); }
+        }
+        true
+    }
+
+    // `quick_fill` for all lanes of a group at once, with a byte for each
+    pub fn fill_group_bytes(lanes: &mut [&mut Mmu; GROUP], to: usize, bytes: [u8; GROUP], size: usize) -> bool {
+        if size == 0 { return true; }
+        if !lanes[0].rows_fit(to, size) { return false; }
+        // SAFETY: as in `copy_group`
+        unsafe {
+            let Some(fresh) = Self::group_target(lanes, to, size) else { return false };
+            Self::fill_rows(lanes[0].contents(), to, bytes.map(every), size);
+            if fresh { Self::open_rows(lanes, to, size); }
+        }
+        true
+    }
+
+    // `open_target` for a group
+    #[target_feature(enable = "avx2")]
+    unsafe fn open_rows(lanes: &mut [&mut Mmu; GROUP], to: usize, size: usize) {
+        const DOWN: i32 = (PermBit::ReadAfterWrite as u8 / PermBit::Read as u8).trailing_zeros() as i32;
+        let granule = if lanes[0].uninit == UninitMode::Word { UNINIT_WORD } else { 1 };
+        let (start, end) = (to & !(granule - 1), (to + size).next_multiple_of(granule));
+        let base = lanes[0].permissions();
+        // SAFETY: the caller has checked the range, and rounding keeps its words
+        let row = |at: usize| unsafe { base.add((at & !(WORD - 1)) * GROUP) as *mut __m256i };
+        // Bytes beside the written ones may hold undefined bits from a register. Those
+        // stand in a table of each lane.
+        let ends = unsafe { _mm256_or_si256(_mm256_load_si256(row(start)), _mm256_load_si256(row(end - 1))) };
+        if _mm256_testz_si256(ends, _mm256_set1_epi8(PermBit::Shadowed as i8)) == 0 {
+            for lane in lanes { lane.open_target(to..to + size, true); }
+            return;
+        }
+        for (at, mask) in (Words { at: start, end }) {
+            let raw = _mm256_set1_epi64x((mask & every(PermBit::ReadAfterWrite as u8)) as i64);
+            unsafe {
+                let perms = _mm256_load_si256(row(at));
+                let untouched = _mm256_and_si256(perms, raw);
+                let opened = _mm256_or_si256(_mm256_andnot_si256(untouched, perms), _mm256_srli_epi64(untouched, DOWN));
+                _mm256_store_si256(row(at), opened);
+            }
+        }
+    }
+
+    // Eight bytes of every lane from any address on. The rows of both words that
+    // they touch must exist.
+    #[target_feature(enable = "avx2")]
+    unsafe fn eight_group(base: *const u8, at: usize) -> __m256i {
+        let row = |at: usize| unsafe { _mm256_load_si256(base.add(at * GROUP) as *const __m256i) };
+        let (word, shift) = (at & !(WORD - 1), (at % WORD * 8) as i64);
+        if shift == 0 { return row(word); }
+        let (low, high) = (_mm_cvtsi64_si128(shift), _mm_cvtsi64_si128(64 - shift));
+        _mm256_or_si256(_mm256_srl_epi64(row(word), low), _mm256_sll_epi64(row(word + WORD), high))
+    }
+
+    // An aligned value of up to eight bytes from the memory of every lane, if all of
+    // them may read it
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub fn read_group(&self, at: usize, size: usize) -> Option<__m256i> {
+        debug_assert!(size <= WORD && self.store.lanes == GROUP);
+        if at & (size - 1) != 0 || !self.rows_fit(at, size) { return None; }
+        let (word, shift) = (at & !(WORD - 1), _mm_cvtsi64_si128((at % WORD * 8) as i64));
+        // SAFETY: the storage holds this row
+        let row = |base: *mut u8| unsafe { _mm256_srl_epi64(_mm256_load_si256(base.add(word * GROUP) as *const __m256i), shift) };
+        let mask = _mm256_set1_epi64x(mask_below(size) as i64);
+        let read = _mm256_and_si256(mask, _mm256_set1_epi8(PermBit::Read as i8));
+        (_mm256_testc_si256(row(self.permissions()), read) != 0).then(|| _mm256_and_si256(row(self.contents()), mask))
+    }
+
+    // The same for any address, so the value may lie in two words
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub fn read_across(&self, at: usize, size: usize) -> Option<__m256i> {
+        debug_assert!(size <= WORD && self.store.lanes == GROUP);
+        if !self.rows_fit(at, size) { return None; }
+        let mask = _mm256_set1_epi64x(mask_below(size) as i64);
+        let read = _mm256_and_si256(mask, _mm256_set1_epi8(PermBit::Read as i8));
+        // SAFETY: the storage holds the rows of both words
+        let (perms, value) = unsafe { (Self::eight_group(self.permissions(), at), Self::eight_group(self.contents(), at)) };
+        (_mm256_testc_si256(perms, read) != 0).then(|| _mm256_and_si256(value, mask))
+    }
+
+    // Distance from `start` to the first byte in each lane that equals its byte of
+    // `bytes`, or also to the first zero, among the first `limit` bytes. Returns None
+    // if some lane may not read the bytes up to there.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn seek_group(&self, start: usize, limit: u64, bytes: [u8; GROUP], or_zero: bool) -> Option<[Option<u64>; GROUP]> {
+        let (contents, permissions) = (self.contents(), self.permissions());
+        let (zero, read) = (_mm256_setzero_si256(), _mm256_set1_epi8(PermBit::Read as i8));
+        // SAFETY: both have 32 bytes
+        let wanted = unsafe { std::mem::transmute::<[u64; GROUP], __m256i>(bytes.map(every)) };
+        let mut found = [None; GROUP];
+        // One bit for each byte of a row that still matters
+        let mut open = 0x0101_0101u32 * (0xFF << (start % WORD) & 0xFF);
+        let mut searching = !0u32;
+        let mut at = start & !(WORD - 1);
+        while ((at.max(start) - start) as u64) < limit {
+            if !self.rows_fit(at, WORD) { return None; }
+            // SAFETY: the test above
+            let row = |base: *mut u8| unsafe { _mm256_load_si256(base.add(at * GROUP) as *const __m256i) };
+            let value = row(contents);
+            let mut hit = _mm256_cmpeq_epi8(value, wanted);
+            if or_zero { hit = _mm256_or_si256(hit, _mm256_cmpeq_epi8(value, zero)); }
+            let missing = _mm256_cmpeq_epi8(_mm256_and_si256(row(permissions), read), zero);
+            let missing = _mm256_movemask_epi8(missing) as u32;
+            let stop = (_mm256_movemask_epi8(hit) as u32 | missing) & open & searching;
+            if stop != 0 {
+                for (lane, found) in found.iter_mut().enumerate() {
+                    let own = 0xFFu32 << (lane * WORD);
+                    if stop & own == 0 { continue; }
+                    let bit = (stop & own).trailing_zeros();
+                    searching &= !own;
+                    let distance = (at + bit as usize % WORD - start) as u64;
+                    if distance >= limit { continue; }
+                    if missing >> bit & 1 != 0 { return None; }
+                    *found = Some(distance);
+                }
+                if searching == 0 { break; }
+            }
+            open = !0;
+            at += WORD;
+        }
+        Some(found)
+    }
+
+    // `compare` of routines.rs for the same two places in every lane. Returns None if
+    // some lane may not read the bytes that decide.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn compare_group(&self, a: usize, b: usize, limit: u64, string: bool, fold: bool) -> Option<[i64; GROUP]> {
+        let (contents, permissions) = (self.contents(), self.permissions());
+        let (zero, read) = (_mm256_setzero_si256(), _mm256_set1_epi8(PermBit::Read as i8));
+        let lower = |x: __m256i| {
+            let capital = _mm256_and_si256(_mm256_cmpgt_epi8(x, _mm256_set1_epi8(b'A' as i8 - 1)), _mm256_cmpgt_epi8(_mm256_set1_epi8(b'Z' as i8 + 1), x));
+            _mm256_or_si256(x, _mm256_and_si256(capital, _mm256_set1_epi8(0x20)))
+        };
+        let mut result = [0; GROUP];
+        let mut searching = !0u32;
+        let mut done = 0;
+        while (done as u64) < limit {
+            if !self.rows_fit(a.checked_add(done)?, WORD) || !self.rows_fit(b.checked_add(done)?, WORD) { return None; }
+            // SAFETY: the test above
+            let (mut x, mut y, perms) = unsafe {
+                (Self::eight_group(contents, a + done), Self::eight_group(contents, b + done),
+                    _mm256_and_si256(Self::eight_group(permissions, a + done), Self::eight_group(permissions, b + done)))
+            };
+            if fold { (x, y) = (lower(x), lower(y)); }
+            let missing = _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_and_si256(perms, read), zero)) as u32;
+            let mut stop = !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(x, y)) as u32) | missing;
+            if string { stop |= _mm256_movemask_epi8(_mm256_cmpeq_epi8(x, zero)) as u32; }
+            stop &= searching;
+            if stop != 0 {
+                // SAFETY: both have 32 bytes
+                let [x, y] = unsafe { std::mem::transmute::<[__m256i; 2], [[u8; 32]; 2]>([x, y]) };
+                for (lane, result) in result.iter_mut().enumerate() {
+                    let own = 0xFFu32 << (lane * WORD);
+                    if stop & own == 0 { continue; }
+                    let bit = (stop & own).trailing_zeros();
+                    searching &= !own;
+                    if (done + bit as usize % WORD) as u64 >= limit { continue; }
+                    if missing >> bit & 1 != 0 { return None; }
+                    *result = x[bit as usize] as i64 - y[bit as usize] as i64;
+                }
+                if searching == 0 { break; }
+            }
+            done += WORD;
+        }
+        Some(result)
+    }
+
+    // `quick_target` for a group
+    unsafe fn group_target(lanes: &mut [&mut Mmu; GROUP], to: usize, size: usize) -> Option<bool> {
+        const WRITE: u8 = PermBit::Write as u8;
+        const PLAIN: u8 = WRITE | PermBit::Read as u8 | PermBit::ReadAfterWrite as u8 | PermBit::Clean as u8;
+        let (any, all) = unsafe { Self::survey_group(lanes, to, size) };
+        if all & WRITE == 0 || any & !PLAIN != 0 { return None; }
+        if any & PermBit::Clean as u8 != 0 { for lane in lanes { lane.mark(to..to + size); } }
+        Some(any & PermBit::ReadAfterWrite as u8 != 0)
+    }
+
+    // Whether a copy finds whole words that it may read, and whole words that a store
+    // has opened before. Most small copies do, and then no other test is necessary.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn words_open(permissions: *const u8, to: usize, from: usize, size: usize) -> bool {
+        let row = |at: usize| unsafe { _mm256_load_si256(permissions.add(at * GROUP) as *const __m256i) };
+        let read = _mm256_set1_epi8(PermBit::Read as i8);
+        let open = _mm256_set1_epi8((PermBit::Read as u8 | PermBit::Write as u8) as i8);
+        let mut all = open;
+        let mut at = from & !(WORD - 1);
+        while at < from + size {
+            all = _mm256_and_si256(all, row(at));
+            at += WORD;
+        }
+        let mut wrong = _mm256_andnot_si256(all, read);
+        at = to & !(WORD - 1);
+        while at < to + size {
+            wrong = _mm256_or_si256(wrong, _mm256_xor_si256(row(at), open));
+            at += WORD;
+        }
+        _mm256_testz_si256(wrong, wrong) != 0
+    }
+
+    // The first and the last word of a range, and which of their bytes belong to it
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn edges(start: usize, size: usize) -> [(usize, __m256i); 2] {
+        let (first, end) = (start & !(WORD - 1), start + size);
+        let last = end - 1 & !(WORD - 1);
+        let ones = _mm256_set1_epi8(-1);
+        let head = _mm256_sll_epi64(ones, _mm_cvtsi64_si128((start - first) as i64 * 8));
+        let tail = _mm256_srl_epi64(ones, _mm_cvtsi64_si128((last + WORD - end) as i64 * 8));
+        if first == last { [(first, _mm256_and_si256(head, tail)); 2] } else { [(first, head), (last, tail)] }
+    }
+
+    // `survey` for a group, with the bits of all lanes together
+    #[target_feature(enable = "avx2")]
+    unsafe fn survey_group(lanes: &[&mut Mmu; GROUP], start: usize, size: usize) -> (u8, u8) {
+        if size == 0 { return (0, 0xFF); }
+        for lane in lanes { lane.settle(&(start..start + size)); }
+        let base = lanes[0].permissions();
+        let row = |at: usize| unsafe { _mm256_load_si256(base.add(at * GROUP) as *const __m256i) };
+        let [(first, head), (last, tail)] = Self::edges(start, size);
+        let ones = _mm256_set1_epi8(-1);
+        let mut any = _mm256_and_si256(row(first), head);
+        let mut all = _mm256_or_si256(row(first), _mm256_andnot_si256(head, ones));
+        for at in (first + WORD..last).step_by(WORD) {
+            // The next page may not exist
+            if at % PAGE_SIZE == 0 && _mm256_testz_si256(all, all) != 0 { break; }
+            any = _mm256_or_si256(any, row(at));
+            all = _mm256_and_si256(all, row(at));
+        }
+        if _mm256_testz_si256(all, all) == 0 {
+            any = _mm256_or_si256(any, _mm256_and_si256(row(last), tail));
+            all = _mm256_and_si256(all, _mm256_or_si256(row(last), _mm256_andnot_si256(tail, ones)));
+        }
+        // Fold the row down to a byte
+        let any = _mm_or_si128(_mm256_castsi256_si128(any), _mm256_extracti128_si256(any, 1));
+        let all = _mm_and_si128(_mm256_castsi256_si128(all), _mm256_extracti128_si256(all, 1));
+        let any = _mm_cvtsi128_si64(_mm_or_si128(any, _mm_unpackhi_epi64(any, any))) as u64;
+        let all = _mm_cvtsi128_si64(_mm_and_si128(all, _mm_unpackhi_epi64(all, all))) as u64;
+        let (any, all) = (any | any >> 32, all & all >> 32);
+        let (any, all) = (any | any >> 16, all & all >> 16);
+        ((any | any >> 8) as u8, (all & all >> 8) as u8)
+    }
+
+    // Copy the bytes of all lanes as memmove does, as far as they have the bits of
+    // `kept`. The row in front of the source and the two behind it must exist.
+    //
+    // Every word of the target takes its bytes from the same two neighbours at a fixed
+    // distance, so the shifts stay the same, and only the ends need a mask.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn copy_rows(base: *mut u8, to: usize, from: usize, size: usize, kept: u64) {
+        if size == 0 { return; }
+        let kept = _mm256_set1_epi64x(kept as i64);
+        let distance = from.wrapping_sub(to);
+        let (near, shift) = (distance & !(WORD - 1), (distance % WORD * 8) as i64);
+        let (down, up) = (_mm256_set1_epi64x(shift), _mm256_set1_epi64x(64 - shift));
+        let row = |at: usize| unsafe { base.add(at * GROUP) as *mut __m256i };
+        let bytes = |at: usize| unsafe {
+            let at = at.wrapping_add(near);
+            let (low, high) = (_mm256_load_si256(row(at)), _mm256_load_si256(row(at + WORD)));
+            _mm256_and_si256(_mm256_or_si256(_mm256_srlv_epi64(low, down), _mm256_sllv_epi64(high, up)), kept)
+        };
+        let blend = |(at, mask): (usize, __m256i)| unsafe {
+            _mm256_store_si256(row(at), _mm256_blendv_epi8(_mm256_load_si256(row(at)), bytes(at), mask));
+        };
+        let [head, tail] = Self::edges(to, size);
+        let (first, last) = (head.0, tail.0);
+        if to > from && to - from < size {
+            // An overlap, so begin at the end
+            if last > first { blend(tail); }
+            let mut at = last;
+            while at > first + WORD {
+                at -= WORD;
+                unsafe { _mm256_store_si256(row(at), bytes(at)); }
+            }
+            blend(head);
+        } else {
+            blend(head);
+            let mut at = first + WORD;
+            while at < last {
+                unsafe { _mm256_store_si256(row(at), bytes(at)); }
+                at += WORD;
+            }
+            if last > first { blend(tail); }
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    unsafe fn fill_rows(base: *mut u8, to: usize, words: [u64; GROUP], size: usize) {
+        if size == 0 { return; }
+        // SAFETY: both have 32 bytes
+        let bytes = unsafe { std::mem::transmute::<[u64; GROUP], __m256i>(words) };
+        let row = |at: usize| unsafe { base.add(at * GROUP) as *mut __m256i };
+        let [(first, head), (last, tail)] = Self::edges(to, size);
+        unsafe {
+            _mm256_store_si256(row(first), _mm256_blendv_epi8(_mm256_load_si256(row(first)), bytes, head));
+            for at in (first + WORD..last).step_by(WORD) { _mm256_store_si256(row(at), bytes); }
+            if last > first { _mm256_store_si256(row(last), _mm256_blendv_epi8(_mm256_load_si256(row(last)), bytes, tail)); }
+        }
+    }
+
+    // Copy memory of any state. Undefined bits move along where the policy lets
+    // them, and a byte that the guest may not touch fails before anything changes.
+    pub fn copy(&mut self, to: usize, from: usize, size: usize) -> Result<(), MmuError> {
+        let (read, write) = (Perm(PermBit::Read as u8), Perm(PermBit::Write as u8));
+        for at in (0..size).step_by(WORD) {
+            let mask = mask_below(size - at);
+            let perms = self.eight(from.wrapping_add(at)).1;
+            let undefined = if self.uninit.tracks_copies() { (perms & every(PermBit::ReadAfterWrite as u8)) >> 1 } else { 0 };
+            if lacking(perms | undefined) & mask != 0 {
+                let i = (lacking(perms | undefined) & mask).trailing_zeros() as usize / 8;
+                self.check(VirtAddr(from.wrapping_add(at + i)), 1, read)?;
+            }
+            let perms = self.eight(to.wrapping_add(at)).1;
+            let missing = !perms & every(write.0) & mask;
+            if missing != 0 { self.check(VirtAddr(to.wrapping_add(at + missing.trailing_zeros() as usize / 8)), 1, write)?; }
+        }
+        // Pieces end where words of the target do. An overlap decides which end
+        // comes first.
+        let first = (WORD - to % WORD).min(size);
+        let pieces = std::iter::once((0, first)).chain((first..size).step_by(WORD).map(|at| (at, WORD.min(size - at))));
+        if to > from && to - from < size {
+            for (at, count) in pieces.collect::<Vec<_>>().into_iter().rev() { self.copy_piece(to + at, from + at, count)?; }
+        } else {
+            for (at, count) in pieces { self.copy_piece(to + at, from + at, count)?; }
+        }
+        Ok(())
+    }
+
+    // Copy up to eight bytes like a load and a store
+    fn copy_piece(&mut self, to: usize, from: usize, size: usize) -> Result<(), MmuError> {
+        let (value, perms) = self.eight(from);
+        if lacking(perms) & mask_below(size) == 0 { return self.store_from(VirtAddr(to), &value.to_ne_bytes()[..size]); }
+        let mut undefined = Undefined::default();
+        for i in 0..size {
+            let Ok(range) = self.range(VirtAddr(from + i), 1, Perm(0)) else { continue };
+            let perm = self.perm(range.start).0;
+            if perm & PermBit::Read as u8 != 0 { continue; }
+            let (bits, origin) = match self.shadows.get(&(range.start / UNINIT_WORD)) {
+                Some(shadow) if perm & PermBit::Shadowed as u8 != 0 => (shadow.bits[range.start % UNINIT_WORD], shadow.origin),
+                _ => (0xFF, from + i),
+            };
+            if undefined.bits == 0 { undefined.origin = origin; }
+            undefined.bits |= (bits as u128) << (8 * i);
+        }
+        self.write_undefined(VirtAddr(to), &value.to_ne_bytes()[..size], undefined)
+    }
+
+    // Fill memory of any state
+    pub fn fill(&mut self, to: usize, byte: u8, size: usize) -> Result<(), MmuError> {
+        let write = Perm(PermBit::Write as u8);
+        for at in (0..size).step_by(WORD) {
+            let missing = !self.eight(to.wrapping_add(at)).1 & every(write.0) & mask_below(size - at);
+            if missing != 0 { self.check(VirtAddr(to.wrapping_add(at + missing.trailing_zeros() as usize / 8)), 1, write)?; }
+        }
+        for at in (0..size).step_by(PAGE_SIZE) {
+            self.store_from(VirtAddr(to + at), &[byte; PAGE_SIZE][..PAGE_SIZE.min(size - at)])?;
+        }
+        Ok(())
+    }
+}
+
+// Largest copy that a few overlapping moves of 16 bytes cover
+const MEDIUM: usize = 64;
+
+// Where 16 bytes start that together cover a range of 17 to `MEDIUM` bytes
+#[inline(always)]
+fn quarters(size: usize) -> [usize; 4] {
+    let last = size - 16;
+    [0, last.min(16), last.saturating_sub(16), last]
+}
+
+// Call `copy` for each word of a target, in the order that memmove needs. It gets the
+// word, the mask of the bytes that belong to the target, how many bytes of the word
+// lie in front of it, and where the first byte that belongs comes from.
+//
+// The first word may start in front of the source, but not in front of the storage,
+// unless the source starts there. So count from the target.
+#[inline(always)]
+fn copy_words(target: &Range<usize>, from: usize, mut copy: impl FnMut(usize, u64, usize, usize)) {
+    let first = target.start & !(WORD - 1);
+    let count = (target.end - first).div_ceil(WORD);
+    let mut word = |i: usize| {
+        let at = first + i * WORD;
+        let skip = target.start.saturating_sub(at);
+        copy(at, !0 << (skip * 8) & mask_below(target.end - at), skip, from + (at + skip - target.start));
+    };
+    if target.start > from && target.start - from < target.len() {
+        for i in (0..count).rev() { word(i); }
+    } else {
+        for i in 0..count { word(i); }
+    }
+}
+
+// Split a range where pages end
+fn by_page(range: Range<usize>) -> impl Iterator<Item = Range<usize>> {
+    let end = range.end;
+    let next = move |at: usize| (at < end).then(|| at..end.min((at / PAGE_SIZE + 1) * PAGE_SIZE));
+    std::iter::successors(next(range.start), move |part| next(part.end))
+}
+
+fn fold_bytes(word: u64, combine: impl Fn(u8, u8) -> u8) -> u8 {
+    word.to_ne_bytes().into_iter().reduce(combine).unwrap()
+}
+
+// The bits that some of `len` bytes have, and those that all of them have
+#[target_feature(enable = "avx2")]
+unsafe fn common(bytes: *const u8, len: usize) -> (u8, u8) {
+    // SAFETY: the caller passes readable bytes, and no load leaves them
+    unsafe {
+        if len < 32 {
+            if len < 8 { return (0..len).map(|i| *bytes.add(i)).fold((0, 0xFF), |(any, all), b| (any | b, all & b)); }
+            let word = |at: usize| (bytes.add(at) as *const u64).read_unaligned();
+            let words = [word(0), word(8.min(len - 8)), word(len.saturating_sub(16)), word(len - 8)];
+            let any = words.iter().fold(0, |acc, word| acc | word);
+            let all = words.iter().fold(!0, |acc, word| acc & word);
+            return (fold_bytes(any, |a, b| a | b), fold_bytes(all, |a, b| a & b));
+        }
+        let load = |at: usize| _mm256_loadu_si256(bytes.add(at) as *const __m256i);
+        let (mut any, mut all) = (load(len - 32), load(len - 32));
+        for at in (0..len - 32).step_by(32) {
+            any = _mm256_or_si256(any, load(at));
+            all = _mm256_and_si256(all, load(at));
+        }
+        let words = |v: __m256i| std::mem::transmute::<__m256i, [u64; 4]>(v);
+        let any = words(any).into_iter().fold(0, |acc, word| acc | word);
+        let all = words(all).into_iter().fold(!0, |acc, word| acc & word);
+        (fold_bytes(any, |a, b| a | b), fold_bytes(all, |a, b| a & b))
+    }
+}
+
+// The first `count` bytes of a word
+#[inline(always)]
+pub const fn mask_below(count: usize) -> u64 { if count >= WORD { !0 } else { (1 << (8 * count)) - 1 } }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1569,6 +3081,51 @@ mod tests {
         let base = mmu.alloc(16).unwrap().0;
         mmu.write(VirtAddr(base + offset), 1u8).unwrap();
         (0..16).filter(|i| read_error(&mmu, base + i).is_some()).collect()
+    }
+
+    // `for_each` meets the same words with the same masks as a loop
+    #[test]
+    fn words_agree_with_their_fold() {
+        for (at, len) in (0..2 * WORD).flat_map(|at| (0..5 * WORD).map(move |len| (at, len))) {
+            let words = || Words { at, end: at + len };
+            let (mut looped, mut folded) = (Vec::new(), Vec::new());
+            for word in words() { looped.push(word); }
+            words().for_each(|word| folded.push(word));
+            assert_eq!(looped, folded, "{len} bytes at {at}");
+            assert_eq!(looped.iter().map(|(_, mask)| mask.count_ones() as usize / 8).sum::<usize>(), len);
+        }
+    }
+
+    // The lookup table leads each address to its own piece or to none, also when the
+    // regions of a kernel all start at round addresses
+    #[test]
+    fn the_lookup_table_knows_its_pieces() {
+        // Regions of Linux on x86-64, AArch64 and RISC-V
+        let x86 = [0xFFFF_8880_0000_0000usize, 0xFFFF_C900_0000_0000, 0xFFFF_EA00_0000_0000, 0xFFFF_FFFF_8100_0000, 0xFFFF_FFFF_FFF0_0000];
+        let arm = [0xFFFF_0000_0000_0000, 0xFFFF_8000_0000_0000, 0xFFFF_8000_8000_0000, 0xFFFF_FDFF_C000_0000];
+        let riscv = [0xFF1C_0000_0000_0000, 0xFF20_0000_0000_0000, 0xFF60_0000_0000_0000, 0xFFFF_FFFF_8000_0000];
+        let program = [0x5555_5555_0000, 0x7F12_3450_0000, 0x7FFF_F000_0000];
+        for (starts, folds) in [(&x86[..], true), (&arm[..], true), (&riscv[..], true), (&program[..], false)] {
+            let mut pieces: Vec<usize> = starts.iter().flat_map(|start| (0..40).map(move |i| start / FAR_PIECE + i)).filter(|&p| p <= usize::MAX / FAR_PIECE).collect();
+            pieces.sort_unstable();
+            let mmu = Mmu::scattered(64 * FAR_PIECE, &pieces, UninitMode::Word).unwrap();
+            let table = mmu.table();
+            assert_eq!(table.fold != 0, folds);
+            // All of them have an entry. The last piece of all shares one with address 0.
+            let last = usize::MAX / FAR_PIECE;
+            for &piece in pieces.iter().filter(|&&piece| piece != last) { assert_eq!(mmu.translate(piece * FAR_PIECE, 8), Some(mmu.far[&piece]), "{piece:#x}"); }
+            let check = |piece: usize| {
+                let addr = (piece & last) * FAR_PIECE + 0x123;
+                let expected = if addr < mmu.len() { Some(addr) } else { mmu.far.get(&(addr / FAR_PIECE)).map(|at| at + 0x123) };
+                let found = mmu.translate(addr, 1);
+                assert!(found == expected || found.is_none() && piece & last == last, "{addr:#x} {found:?} {expected:?} {table:?}");
+            };
+            for &piece in pieces.iter().chain([&0, &63, &(1 << 43)]) {
+                for n in 0..6000 { [piece.wrapping_add(n), piece.wrapping_sub(n)].into_iter().for_each(check); }
+                for n in 1..200 { [piece.wrapping_add(n * table.entries), piece.wrapping_sub(n * table.entries)].into_iter().for_each(check); }
+                for one in 0..44 { for two in 0..44 { check(piece ^ 1 << one ^ 1 << two); } }
+            }
+        }
     }
 
     #[test]
@@ -1755,23 +3312,25 @@ mod tests {
             let mut places = Vec::new();
             for size in [0, 1, 7, 8, 13, 24, 100, 5, 31, 640] {
                 let place = single.alloc(size).unwrap();
-                assert_eq!(Mmu::alloc_group(group(&mut lanes), size), Some(place), "{size}");
+                assert_eq!(Mmu::alloc_group(&mut group(&mut lanes), size, false), Some(place), "{size}");
                 places.push(place);
             }
             for place in [places[3], places[6], places[0]] {
-                assert!(single.free(place) && Mmu::free_group(group(&mut lanes), place));
-                assert!(!Mmu::free_group(group(&mut lanes), place));
+                assert!(single.free(place) && Mmu::free_group(&mut group(&mut lanes), place));
+                assert!(!Mmu::free_group(&mut group(&mut lanes), place));
             }
+            // A block that does not fit into the arena goes behind it
+            assert_eq!(Mmu::alloc_group(&mut group(&mut lanes), 1 << 12, false), Some(single.alloc(1 << 12).unwrap()));
             for lane in &lanes {
                 assert_eq!(lane.first_difference(&single), None);
-                assert_eq!((&lane.arena, &lane.quarantine), (&single.arena, &single.quarantine));
+                assert_eq!((&lane.arena, &lane.quarantine, lane.alloc_base), (&single.arena, &single.quarantine, single.alloc_base));
             }
             // Neither call may change anything if it cannot serve all lanes
-            assert_eq!(Mmu::alloc_group(group(&mut lanes), 1 << 12), None);
+            assert_eq!(Mmu::alloc_group(&mut group(&mut lanes), 1 << 20, false), None);
             lanes[2].alloc(8).unwrap();
-            assert_eq!(Mmu::alloc_group(group(&mut lanes), 8), None);
+            assert_eq!(Mmu::alloc_group(&mut group(&mut lanes), 8, false), None);
             lanes[1].free(places[4]);
-            assert!(!Mmu::free_group(group(&mut lanes), places[4]));
+            assert!(!Mmu::free_group(&mut group(&mut lanes), places[4]));
             assert_eq!(lanes[0].first_difference(&single), None);
             // A reset undoes all of it
             Mmu::reset_group(group(&mut lanes), &base);
@@ -1806,7 +3365,7 @@ mod tests {
         };
         assert!(state(&fork) == state(&base));
         assert_eq!(fork.alloc_base, base.alloc_base);
-        assert_eq!(fork.allocations, base.allocations);
+        assert!(fork.allocations == base.allocations && fork.sizes == base.sizes);
         // The blocks stay listed for the next case
         let listed = fork.dirty.len();
         assert!(listed > 0);
@@ -1817,15 +3376,210 @@ mod tests {
         fork.reset(&base);
         assert!(state(&fork) == state(&base));
 
-        // A cleaning reset empties the list, and the first write counts again
-        while fork.resets % 64 != 63 { fork.reset(&base); }
-        fork.reset(&base);
-        assert!(fork.dirty.is_empty());
-        assert!(fork.dirty_map.iter().all(|&word| word == 0));
-        fork.write(kept, 7u8).unwrap();
-        assert_eq!(fork.dirty.len(), 1);
-        fork.reset(&base);
-        assert!(state(&fork) == state(&base));
+    }
+
+    // Blocks that cases no longer write leave the list, and the first write after
+    // that counts again. One that every case writes stays.
+    #[test]
+    fn idle_blocks_leave_the_list() {
+        for lanes in [1, GROUP] {
+            let mut base = Mmu::new(SIZE, UninitMode::Word);
+            let kept = base.alloc(0x1000).unwrap();
+            base.write_from(kept, &[1; 0x1000]).unwrap();
+            let mut group = base.fork_lanes(lanes);
+            let reset = |group: &mut Vec<Mmu>| match &mut group[..] {
+                [lane] => lane.reset(&base),
+                [a, b, c, d] => Mmu::reset_group([a, b, c, d], &base),
+                _ => unreachable!(),
+            };
+            for at in (0..0x1000).step_by(DIRTY_BLOCK_SIZE) { group[lanes / 2].write(VirtAddr(kept.0 + at), 7u8).unwrap(); }
+            reset(&mut group);
+            assert!(group.iter().all(|lane| lane.dirty.len() == 0x1000 / DIRTY_BLOCK_SIZE));
+            for _ in 0..2 * review(lanes) {
+                group[0].write(VirtAddr(kept.0 + 0x500), 9u8).unwrap();
+                reset(&mut group);
+            }
+            let block = ((kept.0 + 0x500) / DIRTY_BLOCK_SIZE) as u32;
+            for lane in &group {
+                assert_eq!((&lane.dirty, lane.idle.len()), (&vec![block], 1));
+                assert_eq!(lane.dirty_map.iter().map(|word| word.count_ones()).sum::<u32>(), 1);
+            }
+            let last = group.last_mut().unwrap();
+            last.write(kept, 7u8).unwrap();
+            assert_eq!(last.dirty.len(), 2);
+            reset(&mut group);
+            for lane in &group { assert_eq!((lane.first_difference(&base), lane.read::<u8>(kept).unwrap()), (None, 1)); }
+        }
+    }
+
+    // A reset turns fresh heap memory back into zeros without a list of its blocks
+    #[test]
+    fn fresh_heap_memory_goes_back_to_zeros() {
+        for lanes in [1, GROUP] {
+            let mut base = Mmu::new(1 << 20, UninitMode::Word);
+            let start = base.reserve(1 << 16, PAGE_SIZE).unwrap().0;
+            base.set_arena(start..start + (1 << 16), 0x10);
+            let (old, gone) = (base.alloc(24).unwrap(), base.alloc(40).unwrap());
+            base.write_from(old, &[5; 24]).unwrap();
+            assert!(base.free(gone));
+            let mut group = base.fork_lanes(lanes);
+            for round in 0..20 {
+                for (i, lane) in group.iter_mut().enumerate() {
+                    let new = lane.alloc(100 * i + round).unwrap();
+                    assert_eq!(new.0, base.arena.start);
+                    lane.write_from(new, &vec![0xEE; 100 * i + round]).unwrap();
+                    // Such a store and such an allocation need no entry in a list
+                    assert!(lane.dirty.is_empty() && lane.allocation_log.is_empty() || round > 0);
+                    assert_eq!(lane.get_alloc_size(new), Some(100 * i + round));
+                    if round % 3 == 0 { assert!(lane.free(new) && lane.get_alloc_size(new).is_none()); }
+                    // Older allocations share the first block with the new ones
+                    lane.write(old, 9u8).unwrap();
+                    assert!(lane.free(old));
+                    assert_ne!(lane.first_difference(&base), None);
+                }
+                match &mut group[..] {
+                    [lane] => lane.reset(&base),
+                    [a, b, c, d] => Mmu::reset_group([a, b, c, d], &base),
+                    _ => unreachable!(),
+                }
+                for lane in &group {
+                    assert!((start..start + (1 << 16)).all(|at| (lane.bytes(at..at + 1), lane.perm(at)) == (base.bytes(at..at + 1), base.perm(at))));
+                    assert!(lane.sizes == base.sizes && lane.arena == base.arena && lane.quarantine == base.quarantine);
+                    assert_eq!(lane.first_difference(&base), None);
+                }
+            }
+            // A fork of a fork takes the heap along
+            let new = group[0].alloc(64).unwrap();
+            group[0].write_from(new, &[3; 64]).unwrap();
+            let child = group[0].fork();
+            assert_eq!((child.read::<u64>(new).unwrap(), child.get_alloc_size(new)), (0x0303_0303_0303_0303, Some(64)));
+            assert_eq!(child.first_difference(&group[0]), None);
+        }
+    }
+
+    // Pages of large blocks that wait for their first access behave as if the heap had
+    // prepared them at once. The memory on the other side opens them after every step.
+    #[test]
+    fn pending_pages_look_like_open_ones() {
+        const ARENA: usize = 1 << 20;
+        let mut rng = nightcrawler::Rng::new_with_seed(5);
+        let (mut waited, mut together) = (0, 0);
+        for (round, uninit) in [UninitMode::Off, UninitMode::Word, UninitMode::Strict, UninitMode::Precise].into_iter().cycle().take(24).enumerate() {
+            let lanes = if round / 4 % 3 == 0 { 1 } else { GROUP };
+            let mut base = Mmu::new(2 << 20, uninit);
+            let start = base.reserve(ARENA, PAGE_SIZE).unwrap().0 + round % 3 * 0x7F0;
+            // Behind a small arena, the heap goes on with what `reserve` has left
+            let arena = if round % 2 == 0 { ARENA - 0x1000 } else { 100_000 };
+            base.set_arena(start..start + arena, 0x10);
+            let kept = base.alloc(40_000).unwrap();
+            base.write_from(VirtAddr(kept.0 + 9_000), &[7; 5_000]).unwrap();
+            let mut group = base.fork_lanes(lanes);
+            let mut singles: Vec<Mmu> = (0..lanes).map(|_| base.fork()).collect();
+            for case in 0..6 {
+                let mut blocks = vec![vec![(kept.0, 40_000)]; lanes];
+                for step in 0..60 {
+                    let r = [(); 6].map(|_| rng.rng() as usize);
+                    // A place in or around some block, and a length that suits it
+                    let pick = |blocks: &[(usize, usize)], r: usize, s: usize| {
+                        let (at, size) = blocks[r % blocks.len()];
+                        let len = match s % 4 { 0 => 1 << (s / 4 % 4), 1 => s / 4 % 80, 2 => s / 4 % 9_000, _ => s / 4 % (size + 40) };
+                        (at + (r >> 16) % (size + 30), len)
+                    };
+                    let size = match r[1] % 4 { 0 => r[2] % 200, 1 => LARGE - 20 + r[2] % 40, _ => r[2] % 150_000 };
+                    let what = r[0] % 16;
+                    // All lanes of a group do the same at once, or one lane does something
+                    let one = r[3] % lanes;
+                    let who = if lanes == 1 || r[3] >> 8 & 3 == 0 { one..one + 1 } else { 0..lanes };
+                    let (to, len) = pick(&blocks[one], r[4], r[5]);
+                    let (from, _) = pick(&blocks[one], r[5], r[4]);
+                    let context = format!("round {round} case {case} step {step}: {what} of {size:#x}, {len:#x} bytes from {from:#x} to {to:#x} in lanes {who:?}");
+                    let alike = who.len() == GROUP;
+                    let place = VirtAddr(blocks[one][r[4] % blocks[one].len()].0);
+                    let mut done = None;
+                    if alike {
+                        let mut all: [&mut Mmu; GROUP] = group.iter_mut().collect::<Vec<_>>().try_into().ok().unwrap();
+                        done = match what {
+                            0..=2 => Mmu::alloc_group(&mut all, size, what == 1).map(|at| at.0),
+                            3 => Mmu::free_group(&mut all, place).then_some(1),
+                            4 => Mmu::move_group(&mut all, place, size).map(|at| at.0),
+                            5 => Mmu::copy_group(&mut all, to, from, len).then_some(1),
+                            6 => Mmu::fill_group_bytes(&mut all, to, [r[2] as u8; GROUP], len).then_some(1),
+                            _ => None,
+                        };
+                        together += done.is_some() as usize;
+                    }
+                    for lane in who {
+                        let act = |mmu: &mut Mmu| -> String {
+                            let mut buf = vec![0; len];
+                            match what {
+                                0..=2 => format!("{:?}", mmu.alloc_fresh(size, what == 1).map(|at| at.0)),
+                                3 => format!("{:?}", mmu.quick_free(place).then_some(1)),
+                                4 => format!("{:?}", mmu.move_fresh(place, size).map(|at| at.0)),
+                                5 => match mmu.quick_copy(to, from, len) {
+                                    true => "Some(1)".into(),
+                                    false => format!("{:?}", mmu.copy(to, from, len)),
+                                },
+                                6 => match mmu.quick_fill(to, r[2] as u8, len) {
+                                    true => "Some(1)".into(),
+                                    false => format!("{:?}", mmu.fill(to, r[2] as u8, len)),
+                                },
+                                7 => format!("{:?}", mmu.store_from(VirtAddr(to), &vec![r[2] as u8; len])),
+                                8 => format!("{:?} {buf:?}", mmu.read_into(VirtAddr(to), &mut buf)),
+                                9 => format!("{:?} {buf:?}", mmu.peek(VirtAddr(to), &mut buf)),
+                                10 => format!("{:?} {:?} {:?} {:?} {}", mmu.eight(to).0, mmu.eight(to).1 & every(!(PermBit::Clean as u8)), mmu.is_undefined(VirtAddr(to)), mmu.is_freed(VirtAddr(to)), mmu.can_store(to as u64, 8)),
+                                11 => { mmu.forget(to, to + len); String::new() }
+                                12 => {
+                                    let cause = MmuError::OutOfMemory(String::new());
+                                    let read = mmu.read_undefined(VirtAddr(to), 8, r[2] % 20, cause).map(|(val, u)| (val, u.bits, u.origin));
+                                    format!("{read:?} {:?}", read.as_ref().map(|&(_, bits, origin)| mmu.write_undefined(VirtAddr(from), &[1; 8], Undefined { bits, origin })))
+                                }
+                                14 => format!("{:?}", mmu.reserve_pages(page_align(size.max(1))).map(|at| {
+                                    mmu.map(at, page_align(size.max(1)), &[9; 5000][..r[3] % 5000 * (r[4] % 2)], Perm(r[5] as u8 & 0b110)).unwrap();
+                                    at.0
+                                }).ok()),
+                                15 if mmu.get_alloc_size(place).is_none() && place.0 % PAGE_SIZE == 0 => format!("{:?}", mmu.unmap(place, len / PAGE_SIZE * PAGE_SIZE)),
+                                _ => format!("{:?}", mmu.protect(VirtAddr(to), len, Perm(PermBit::Read as u8 | r[2] as u8 & PermBit::Write as u8))),
+                            }
+                        };
+                        let expected = act(&mut singles[lane]);
+                        singles[lane].settle(&(0..usize::MAX));
+                        let got = match done { Some(at) => format!("{:?}", Some(at)), None => act(&mut group[lane]) };
+                        assert_eq!(got.replace("Ok(())", "Some(1)"), expected.replace("Ok(())", "Some(1)"), "{context}");
+                        let size_of = |at: usize| singles[lane].get_alloc_size(VirtAddr(at));
+                        if let Some(at) = got.strip_prefix("Some(").and_then(|at| at.strip_suffix(')')).and_then(|at| at.parse().ok()).filter(|_| what < 3 || what == 4 || what == 14) {
+                            blocks[lane].push((at, size));
+                            if what == 14 { continue; }
+                            assert_eq!((group[lane].get_alloc_size(VirtAddr(at)), size_of(at)), (Some(size), Some(size)), "{context}");
+                        }
+                    }
+                    if group[0].store.lazy.load(Relaxed) {
+                        waited += (0..group[0].len() / PAGE_SIZE).filter(|&page| unsafe { *group[one].pending(page) } != 0).count();
+                    }
+                    if step % 20 != 19 { continue; }
+                    // This opens every page, so do it before some of the resets only
+                    if case % 2 == 0 { continue; }
+                    for (lane, single) in group.iter().zip(&singles) { assert_eq!(lane.first_difference(single), None, "{context}"); }
+                }
+                match &mut group[..] {
+                    [a, b, c, d] if case % 3 < 2 => Mmu::reset_group([a, b, c, d], &base),
+                    lanes => lanes.iter_mut().for_each(|lane| lane.reset(&base)),
+                }
+                for single in &mut singles { single.reset(&base); }
+                for (lane, mmu) in group.iter().enumerate() {
+                    assert!((0..mmu.len() / PAGE_SIZE).all(|page| unsafe { *mmu.pending(page) } == 0));
+                    let word = |mmu: &Mmu, at: usize| unsafe { mmu.eight_at(at) };
+                    let keep = every(!(PermBit::Clean as u8));
+                    let differs = (0..2 << 20).step_by(WORD).take((2 << 20) / WORD - 1).find(|&at| {
+                        let (a, b) = (word(mmu, at), word(&base, at));
+                        a.0 != b.0 || (a.1 ^ b.1) & keep != 0
+                    });
+                    assert_eq!(differs, None, "round {round} case {case} lane {lane}");
+                    assert!(mmu.sizes == base.sizes && mmu.arena == base.arena && mmu.quarantine == base.quarantine);
+                    assert!(mmu.allocations == base.allocations && mmu.alloc_base == base.alloc_base);
+                }
+            }
+        }
+        assert!(waited > 10_000 && together > 300, "{waited} pages waited, and {together} steps ran in all lanes at once");
     }
 
     // Lanes that wrote different blocks, or nothing at all, start the next case
@@ -1852,7 +3606,7 @@ mod tests {
             Mmu::reset_group([a, b, c, d], &base);
             for (i, lane) in group.iter().enumerate() {
                 assert!(state(lane) == expected, "round {round} lane {i}");
-                assert_eq!(lane.allocations, base.allocations);
+                assert!(lane.allocations == base.allocations && lane.sizes == base.sizes);
                 // The order of a list means nothing
                 let sorted = |mmu: &Mmu| { let mut list = mmu.dirty.clone(); list.sort(); list };
                 assert_eq!(sorted(lane), sorted(&group[0]));
@@ -1876,8 +3630,8 @@ mod tests {
         }
         // A length from the guest fails before the host allocates that much
         assert!(mmu.read_vec(VirtAddr(0x1000), usize::MAX / 2, ro).is_err());
-        // Addresses at or above 2^47 fail reach
-        assert!(matches!(mmu.reach(VirtAddr(MAX_FAR_ADDR), PAGE_SIZE), Err(MmuError::OutOfMemory(_))));
+        // The last address of all has no end
+        assert!(matches!(mmu.reach(VirtAddr(usize::MAX - 7), 16), Err(MmuError::AddressOverflow(..))));
 
         mmu.reach(far_a, 2 * PAGE_SIZE).unwrap();
         mmu.map(far_a, 2 * PAGE_SIZE, &[1, 2, 3, 4], rw).unwrap();

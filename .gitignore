@@ -1,4 +1,5 @@
 /target
+__pycache__/
 /demo/build
 /demo/output/*/corpus
 /demo/output/fuzzweek/*/corpus

@@ -102,6 +102,7 @@ unsafe impl Sync for Coverage {}
 
 // Factor that spreads nearby addresses over the lower half of the map
 pub const EDGE_FACTOR: u64 = 0x9E37_79B9_7F4A_7C15;
+const MIX_FACTOR: u64 = 0xBF58_476D_1CE4_E5B9;
 pub const EDGE_SHIFT: u8 = 64 - HASHED.trailing_zeros() as u8;
 
 // Hashed position of the edge between two addresses
@@ -435,30 +436,82 @@ impl Coverage {
         self.hashed().chain(self.numbered()).map(|index| (index, BUCKETS[self.count(index) as usize])).filter(|&(_, bucket)| bucket != 0)
     }
 
-    // Visited edges in the upper half. Most counters are zero, so this looks at
-    // eight of them at once.
+    // Visited edges in the upper half. Most counters are zero, so this looks at 16
+    // of them at once. The counters of the lanes of a group alternate.
     fn numbered(&self) -> impl Iterator<Item = usize> + '_ {
         let lanes = self.bank.lanes;
-        // The bytes of a word that belong to this lane
-        let own = u64::from_le_bytes(std::array::from_fn(|i| if i % lanes == 0 { 0xFF } else { 0 }));
-        (HASHED..HASHED + numbered()).step_by(8 / lanes).flat_map(move |index| {
-            // SAFETY: the map holds MAP_SIZE counters
-            let word = unsafe { (self.counts.add(index * lanes) as *const u64).read_unaligned() } & own;
-            let next = |word: &u64| {
-                let rest = word & !(0xFFu64.checked_shl(word.trailing_zeros() & !7).unwrap_or(0));
-                (rest != 0).then_some(rest)
+        // SAFETY: both point into the same map
+        let lane = unsafe { self.counts.offset_from(self.bank.counts(0)) };
+        let own = if lanes == 1 { 0xFFFF } else { 0x1111 << lane };
+        (HASHED..HASHED + numbered()).step_by(16 / lanes).flat_map(move |index| {
+            // SAFETY: the map holds MAP_SIZE counters for each lane
+            let zero = unsafe {
+                let counters = _mm_loadu_si128(self.bank.counts(0).add(index * lanes) as *const __m128i);
+                _mm_movemask_epi8(_mm_cmpeq_epi8(counters, _mm_setzero_si128()))
             };
-            std::iter::successors((word != 0).then_some(word), next)
-                .map(move |word| index + word.trailing_zeros() as usize / 8 / lanes)
+            let used = !zero & own;
+            std::iter::successors((used != 0).then_some(used), |used| (used & (used - 1) != 0).then_some(used & (used - 1)))
+                .map(move |used| index + used.trailing_zeros() as usize / lanes)
         })
     }
 
-    // Number that identifies the edges and buckets, whatever their order
+    // Number that identifies the edges and buckets of this lane
     pub fn signature(&self) -> u64 {
-        self.edges().fold(0, |acc, (index, bucket)| {
-            let mixed = ((index as u64) << 8 | bucket as u64).wrapping_mul(EDGE_FACTOR);
-            acc.wrapping_add((mixed ^ mixed >> 29).wrapping_mul(0xBF58_476D_1CE4_E5B9))
-        })
+        // SAFETY: both point into the same map
+        self.signatures()[unsafe { self.counts.offset_from(self.bank.counts(0)) } as usize]
+    }
+
+    // The same for every lane of the group. A single lane has the first one.
+    pub fn signatures(&self) -> [u64; 4] {
+        // SAFETY: `main` checks the processor for AVX2
+        let mut sums = unsafe { self.mix_numbered() };
+        let lanes = self.bank.lanes;
+        if lanes == 1 { sums = [sums.into_iter().fold(0, u64::wrapping_add), 0, 0, 0]; }
+        for index in self.hashed() {
+            for (lane, sum) in sums[..lanes].iter_mut().enumerate() {
+                // SAFETY: the list holds positions in the map
+                let bucket = BUCKETS[unsafe { *self.bank.counts(lane).add(index * lanes) }.wrapping_neg() as usize];
+                if bucket == 0 { continue; }
+                let mixed = ((index as u64) << 8 | bucket as u64).wrapping_mul(EDGE_FACTOR);
+                *sum = sum.wrapping_add((mixed ^ mixed >> 29).wrapping_mul(MIX_FACTOR));
+            }
+        }
+        sums
+    }
+
+    // Mix the buckets of eight edges at a time with their place, and add the results
+    // up. A group gets a sum for each lane, and a single lane one for each quarter of
+    // a vector.
+    #[target_feature(enable = "avx2")]
+    unsafe fn mix_numbered(&self) -> [u64; 4] {
+        const PLACE_FACTOR: u64 = 0xD6E8_FEB8_6659_FD93;
+        let lanes = self.bank.lanes;
+        // The counters of a lane lie together only if it has no neighbours
+        let bytes = _mm256_broadcastsi128_si256(_mm_setr_epi8(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15));
+        let halves = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+        let product = |a: __m256i, factor: u64| {
+            let (low, high) = (_mm256_set1_epi64x(factor as i64), _mm256_set1_epi64x((factor >> 32) as i64));
+            let cross = _mm256_add_epi64(_mm256_mul_epu32(_mm256_srli_epi64::<32>(a), low), _mm256_mul_epu32(a, high));
+            _mm256_add_epi64(_mm256_mul_epu32(a, low), _mm256_slli_epi64::<32>(cross))
+        };
+        let mut sums = _mm256_setzero_si256();
+        for index in (HASHED..HASHED + numbered()).step_by(32 / lanes) {
+            // SAFETY: the map holds MAP_SIZE counters for each lane
+            let mut words = buckets(unsafe { _mm256_loadu_si256(self.bank.counts(0).add(index * lanes) as *const __m256i) });
+            let place = |part: usize| (((index / 8 + part) as u64).wrapping_mul(PLACE_FACTOR)) as i64;
+            let places = if lanes == 1 {
+                _mm256_setr_epi64x(place(0), place(1), place(2), place(3))
+            } else {
+                words = _mm256_permutevar8x32_epi32(_mm256_shuffle_epi8(words, bytes), halves);
+                _mm256_set1_epi64x(place(0))
+            };
+            let mixed = product(_mm256_xor_si256(words, places), EDGE_FACTOR);
+            let mixed = product(_mm256_xor_si256(mixed, _mm256_srli_epi64::<29>(mixed)), MIX_FACTOR);
+            // Edges that nobody visited count for nothing, because their number grows
+            sums = _mm256_add_epi64(sums, _mm256_andnot_si256(_mm256_cmpeq_epi64(words, _mm256_setzero_si256()), mixed));
+        }
+        // SAFETY: both types hold 32 bytes
+        unsafe { std::mem::transmute(sums) }
     }
 }
 
@@ -728,7 +781,10 @@ mod tests {
         let edges: Vec<u64> = (0..100).map(|i| 0x9000 + i * 4).collect();
         for &to in &edges { branch_index(0x9000, to); }
         let mut rng = nightcrawler::Rng::new();
-        for _ in 0..200 {
+        let mut known: HashMap<u64, Vec<(usize, u8)>> = HashMap::new();
+        for round in 0..200u64 {
+            // More edges must not change the signatures of earlier runs
+            if round % 50 == 49 { for to in 0..64 { branch_index(0xA000 + round, to); } }
             let seen = Seen::new();
             let bank = Bank::new(4);
             let mut lanes: Vec<_> = (0..4).map(|i| Coverage::new(&bank, i)).collect();
@@ -747,10 +803,14 @@ mod tests {
                     }
                     let expected = single.edges().any(|(index, bucket)| seen.word(index) >> (index % 8 * 8) & bucket as u64 == 0);
                     assert_eq!(seen.lacks(&single), expected);
-                    assert_eq!(single.signature(), lane.signature());
+                    let signature = single.signature();
+                    assert_eq!(signature, lane.signature());
+                    let visited: Vec<_> = single.edges().collect();
+                    assert_eq!(*known.entry(signature).or_insert_with(|| visited.clone()), visited, "different edges share a signature");
                     if round < 2 { seen.add(&single.edges().collect::<Vec<_>>()); }
                 }
                 let [a, b, c, d] = &lanes[..] else { unreachable!() };
+                assert_eq!(a.signatures(), [a, b, c, d].map(Coverage::signature));
                 let expected = [a, b, c, d].map(|lane| {
                     lane.edges().any(|(index, bucket)| seen.word(index) >> (index % 8 * 8) & bucket as u64 == 0)
                 });

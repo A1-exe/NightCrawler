@@ -9,12 +9,15 @@
 use elf::abi::{PT_LOAD, SHT_DYNSYM, SHT_SYMTAB, STB_GLOBAL, STB_WEAK, STT_FUNC};
 use elf::{endian::AnyEndian, ElfBytes};
 
+use crate::arch::{Arch, Argument};
 use crate::emu::{EmuExit, Emulator};
 use crate::files::{EINVAL, ENOMEM};
 use crate::il::Helper;
 use crate::jit::group::LANES;
+use crate::machine::MAX_STUBS;
 use crate::mmu::{mix, Mmu, Perm, PermBit, VirtAddr, PAGE_SIZE};
 use crate::profile::{self, Activity};
+use crate::routines::{Routine, DIRECT, ROUTINES};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -32,31 +35,65 @@ pub enum HeapCall {
     UsableSize,
 }
 
-const CALLS: [HeapCall; 9] = [
+const CALLS: [HeapCall; HEAP] = [
     HeapCall::Malloc, HeapCall::Calloc, HeapCall::Realloc, HeapCall::Free, HeapCall::Memalign,
     HeapCall::PosixMemalign, HeapCall::Valloc, HeapCall::Pvalloc, HeapCall::UsableSize,
 ];
 
-impl HeapCall {
-    pub fn from(number: u64) -> Self { CALLS[number as usize] }
-}
+// Number of allocation functions. The functions of routines.rs follow them in the
+// numbers that `Stop::Call` carries.
+pub const HEAP: usize = 9;
+const SERVED: usize = HEAP + ROUTINES.len();
+// The stubs of a snapshot come last (see machine.rs)
+const CALL_COUNT: usize = SERVED + MAX_STUBS;
 
-// Generated code serves an allocation function through a helper, without a
-// return to the engine. The call reads and writes registers that generated code
-// has already stored, and it sets the program counter itself.
-pub static HEAP_HELPERS: [Helper; 9] = {
-    let mut helpers = [const { Helper { run: serve, args: [0; 3], reads: 0, writes: 0, addresses: 0, exact: true } }; 9];
+// Generated code serves these functions through a helper, without a return to the
+// engine. The call reads and writes registers that generated code has already
+// stored, and it sets the program counter itself.
+pub static CALL_HELPERS: [Helper; CALL_COUNT] = {
+    let mut helpers = [const { Helper { run: serve, args: [0; 3], reads: 0, writes: 0, addresses: 0, exact: true } }; CALL_COUNT];
     let mut i = 0;
-    while i < 9 {
+    while i < CALL_COUNT {
         helpers[i].args[0] = i as u64;
         i += 1;
     }
     helpers
 };
 
-fn serve(emu: &mut Emulator, args: [u64; 3]) -> Result<(), EmuExit> {
-    let _scope = profile::scope_at(Activity::HeapCall, emu.pc());
-    emu.heap_call(HeapCall::from(args[0]))
+fn serve(emu: &mut Emulator, args: [u64; 3]) -> Result<(), EmuExit> { emu.serve_call(args[0]) }
+
+impl HeapCall {
+    // Number of arguments
+    pub fn arguments(self) -> usize {
+        match self {
+            HeapCall::Malloc | HeapCall::Free | HeapCall::UsableSize | HeapCall::Valloc | HeapCall::Pvalloc => 1,
+            HeapCall::Calloc | HeapCall::Realloc | HeapCall::Memalign => 2,
+            HeapCall::PosixMemalign => 3,
+        }
+    }
+}
+
+// What stands behind a number of `Stop::Call`
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Served {
+    Heap(HeapCall),
+    Routine(Routine),
+    Stub(usize),
+}
+
+impl Served {
+    pub fn activity(self) -> Activity {
+        if let Served::Routine(_) = self { Activity::Routine } else { Activity::HeapCall }
+    }
+}
+
+pub fn served(number: u64) -> Served {
+    let number = number as usize;
+    match (CALLS.get(number), number.checked_sub(HEAP).and_then(|at| ROUTINES.get(at))) {
+        (Some(&call), _) => Served::Heap(call),
+        (_, Some(&routine)) => Served::Routine(routine),
+        _ => Served::Stub(number - SERVED),
+    }
 }
 
 fn by_name(name: &str) -> Option<HeapCall> {
@@ -115,7 +152,73 @@ pub fn heap_symbols(contents: &[u8]) -> Vec<HeapSymbol> {
     found
 }
 
+// What generated code may call by itself for function `number`, and the registers
+// of the arguments. Arguments on the stack, pointers of 32 bits in larger
+// registers and changes of the instruction set need `quick_call`.
+pub fn direct_call(arch: Arch, windows: bool, number: u64) -> Option<(usize, Vec<usize>)> {
+    let routine = *ROUTINES.get((number as usize).checked_sub(HEAP)?)?;
+    if arch.word() * 8 != arch.register_bits() as usize || arch == Arch::Arm || routine.arguments() > 3 { return None; }
+    let slots = (0..routine.arguments()).map(|n| match arch.argument_of(n, windows) {
+        Argument::Register(slot) => Some(slot),
+        Argument::Stack(_) => None,
+    }).collect::<Option<_>>()?;
+    Some((DIRECT[routine as usize] as usize, slots))
+}
+
 impl Emulator {
+    // The number of the function at `pc`, if the emulator serves it
+    pub fn served_at(&self, pc: u64) -> Option<u64> {
+        if self.bare { return None; }
+        if let Some(stub) = self.machine.as_ref().and_then(|machine| machine.stub_at(pc)) { return Some((SERVED + stub) as u64); }
+        let pc = pc as usize;
+        match self.heap_calls.get(&pc) {
+            Some(&call) => Some(call as u64),
+            None if self.serves_strings => self.routine_calls.get(&pc).map(|&routine| (HEAP + routine as usize) as u64),
+            None => None,
+        }
+    }
+
+    // Perform a call and return to its caller
+    pub fn serve_call(&mut self, number: u64) -> Result<(), EmuExit> {
+        let served = served(number);
+        let _scope = profile::scope_at(served.activity(), self.pc());
+        match served {
+            Served::Heap(call) => self.heap_call(call),
+            Served::Routine(routine) => self.serve_routine(routine),
+            Served::Stub(stub) => self.serve_stub(stub),
+        }
+    }
+
+    // The same for calls that look like most do. `live` tells which registers
+    // hold undefined bits. Returns false if `serve_call` has to do it.
+    pub fn quick_call(&mut self, number: u64, live: u128) -> bool {
+        let served = served(number);
+        let _scope = profile::scope_at(served.activity(), self.pc());
+        match served {
+            Served::Heap(call) => self.quick_heap_call(call, live),
+            Served::Routine(routine) => self.quick_routine(routine, live),
+            Served::Stub(_) => false,
+        }
+    }
+
+    // Where the function that starts here returns to, unless that is unusual
+    pub fn return_target(&self, live: u128) -> Option<u64> {
+        match self.arch.abi().link {
+            Some(link) => (live >> link & 1 == 0).then(|| self.regs.get(link)),
+            None => self.quick_word(self.sp()),
+        }
+    }
+
+    pub fn return_to(&mut self, target: u64) {
+        match self.arch.abi().link {
+            Some(_) => self.enter_code(target),
+            None => {
+                self.set_pc(target);
+                self.set_gpr(self.arch.abi().stack_pointer, self.sp() + self.arch.word() as u64);
+            }
+        }
+    }
+
     // Serve an allocation function from now on instead of running it
     pub fn hook_heap_call(&mut self, address: usize, call: HeapCall) {
         self.heap_calls.insert(address, call);
@@ -141,7 +244,7 @@ impl Emulator {
     }
 
     // Return from a function without running its code
-    fn return_from_call(&mut self) -> Result<(), EmuExit> {
+    pub fn return_from_call(&mut self) -> Result<(), EmuExit> {
         match self.arch.abi().link {
             Some(link) => {
                 self.require(link)?;
@@ -159,13 +262,10 @@ impl Emulator {
 
     // Perform an allocation call and return to its caller
     pub fn heap_call(&mut self, call: HeapCall) -> Result<(), EmuExit> {
-        let arguments = match call {
-            HeapCall::Malloc | HeapCall::Free | HeapCall::UsableSize | HeapCall::Valloc | HeapCall::Pvalloc => 1,
-            HeapCall::Calloc | HeapCall::Realloc | HeapCall::Memalign => 2,
-            HeapCall::PosixMemalign => 3,
-        };
-        let [a0, a1, a2] = self.call_arguments(arguments)?.map(|v| v as usize);
+        let [a0, a1, a2] = self.call_arguments(call.arguments())?.map(|v| v as usize);
         let word = self.arch.word();
+        // A block from before the snapshot belongs to the guest's own heap
+        if matches!(call, HeapCall::Realloc | HeapCall::Free | HeapCall::UsableSize) && self.is_foreign(a0) { return self.run_original(); }
 
         let result = match call {
             HeapCall::Malloc => self.allocate(a0, 16),
@@ -227,35 +327,49 @@ impl Emulator {
         self.return_from_call()
     }
 
-    // Serve the same call for all lanes of a group at once. This handles only what
-    // most calls look like: no undefined bits, equal arguments, and heaps that
-    // agree. Otherwise it returns false and changes nothing.
-    pub fn heap_call_group(lanes: [&mut Emulator; LANES], call: HeapCall) -> bool {
-        if !matches!(call, HeapCall::Malloc | HeapCall::Free) || lanes.iter().any(|lane| lane.taint.any() || lane.tainted_run.is_some()) {
-            return false;
+    // The same for `quick_call`. If this returns false, it changed nothing.
+    pub fn quick_heap_call(&mut self, call: HeapCall, live: u128) -> bool {
+        let mut arguments = [0; 2];
+        for (n, argument) in arguments.iter_mut().take(call.arguments()).enumerate() {
+            let Some(value) = self.quick_argument(n, live) else { return false };
+            *argument = value;
         }
-        let Ok([size, ..]) = lanes[0].call_arguments(1) else { return false };
-        if lanes[1..].iter().any(|lane| !matches!(lane.call_arguments(1), Ok([other, ..]) if other == size)) { return false; }
-        // The return must not fail behind the call
-        if lanes[0].arch.abi().link.is_none() && lanes.iter().any(|lane| lane.read_word(lane.sp(), 0).is_err()) { return false; }
-        let _scope = profile::scope_at(Activity::HeapCall, lanes[0].pc());
-        let mut lanes = lanes;
-        let memories = lanes.each_mut().map(|lane| &mut lane.memory);
-        let result = match call {
-            HeapCall::Malloc => match Mmu::alloc_group(memories, size as usize) {
-                Some(base) => base.0 as u64,
-                None => return false,
-            },
-            _ => {
-                if size != 0 && !Mmu::free_group(memories, VirtAddr(size as usize)) { return false; }
-                0
-            }
-        };
-        for lane in lanes {
-            if call == HeapCall::Malloc { lane.set_result(result); }
-            lane.return_from_call().expect("the stack holds the return address");
-        }
+        let Some(target) = self.return_target(live) else { return false };
+        let Some(result) = self.quick_heap(call, arguments) else { return false };
+        if let Some(result) = result { self.finish_routine(result); }
+        self.return_to(target);
         true
+    }
+
+    // Allocate from fresh memory, or free a valid allocation. Returns the result, if
+    // the function has one, or None if the call needs `heap_call`.
+    pub fn quick_heap(&mut self, call: HeapCall, [a, b]: [u64; 2]) -> Option<Option<u64>> {
+        let (a, b) = (a as usize, b as usize);
+        let base = match call {
+            HeapCall::Malloc => self.memory.alloc_fresh(a, false)?,
+            HeapCall::Calloc => self.memory.alloc_fresh(a.checked_mul(b)?, true)?,
+            HeapCall::Realloc if a == 0 => self.memory.alloc_fresh(b, false)?,
+            // glibc frees the block if the new size is zero
+            HeapCall::Realloc if b != 0 => self.memory.move_fresh(VirtAddr(a), b)?,
+            HeapCall::Free => return (a == 0 || self.memory.quick_free(VirtAddr(a))).then_some(None),
+            _ => return None,
+        };
+        Some(Some(base.0 as u64))
+    }
+
+    // `quick_heap` for a whole group whose lanes pass the same arguments
+    pub fn group_heap(lanes: &mut [&mut Emulator; LANES], call: HeapCall, [a, b]: [u64; 2]) -> Option<Option<u64>> {
+        let (a, b) = (a as usize, b as usize);
+        let mut memories = lanes.each_mut().map(|lane| &mut lane.memory);
+        let base = match call {
+            HeapCall::Malloc => Mmu::alloc_group(&mut memories, a, false)?,
+            HeapCall::Calloc => Mmu::alloc_group(&mut memories, a.checked_mul(b)?, true)?,
+            HeapCall::Realloc if a == 0 => Mmu::alloc_group(&mut memories, b, false)?,
+            HeapCall::Realloc if b != 0 => Mmu::move_group(&mut memories, VirtAddr(a), b)?,
+            HeapCall::Free => return (a == 0 || Mmu::free_group(&mut memories, VirtAddr(a))).then_some(None),
+            _ => return None,
+        };
+        Some(Some(base.0 as u64))
     }
 
     // Returns zero if memory ran out
@@ -263,7 +377,7 @@ impl Emulator {
         self.memory.alloc_aligned(size, align).map_or(0, |base| base.0)
     }
 
-    fn allocation_size(&self, base: usize) -> Result<usize, EmuExit> {
+    pub fn allocation_size(&self, base: usize) -> Result<usize, EmuExit> {
         self.memory.get_alloc_size(VirtAddr(base)).ok_or(if self.memory.is_freed(VirtAddr(base)) {
             EmuExit::DoubleFree(VirtAddr(base))
         } else {

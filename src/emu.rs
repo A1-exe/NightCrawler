@@ -12,6 +12,7 @@ use crate::il::interp::Scratch;
 use crate::il::{Block, Builder, Stop};
 use crate::jit::Engine;
 use crate::lift;
+use crate::machine::{Control, Machine};
 use crate::mmu::{mix, Mmu, MmuError, Perm, PermBit, UninitMode, VirtAddr};
 use crate::riscv::vector::VectorState;
 use crate::profile::{self, Activity};
@@ -37,9 +38,9 @@ pub enum EmuExit {
     Timeout,
     // Breakpoint instruction
     Breakpoint(VirtAddr),
-    // The guest called an allocation function that the emulator replaces. `run`
-    // handles this itself.
-    HeapCall,
+    // The guest called a function that the emulator serves. `run` handles this
+    // itself.
+    Call,
     // Integer division by zero, or with a result that does not fit. Only some
     // architectures trap.
     DivideError(VirtAddr),
@@ -68,16 +69,41 @@ pub enum EmuExit {
     WriteFault(VirtAddr),
     // The guest reached a mark (see `set_marks`)
     Arrived,
+
+    // Reports about a machine from outside (see machine.rs). The guest needed a
+    // page or a register that its snapshot lacks, or something that only the rest
+    // of the machine could do.
+    Missing(VirtAddr),
+    MissingRegister(String),
+    Unsupported(VirtAddr),
+    // An instruction that this emulator does not know, although the machine may
+    // have known it
+    UnknownInstruction(VirtAddr, u32),
+    // The guest called a function that stands for a crash
+    Abort(VirtAddr),
+    // A kernel's check failed, but the kernel goes on
+    Warning(VirtAddr),
     // A lane of a group reached the place where others wait
     Meeting,
 }
 
 impl EmuExit {
+    // Whether the case left what its snapshot can run. That says nothing about the
+    // program.
+    pub fn leaves_snapshot(&self) -> bool {
+        use EmuExit::*;
+        matches!(self, Missing(_) | MissingRegister(_) | Unsupported(_) | UnknownInstruction(..))
+    }
+
     // How reports name this exit: a signal by its name and number, anything
     // else as it is
     pub fn describe(&self, arch: Arch) -> String {
         match self {
             EmuExit::Signal(signal) => format!("{} (signal {signal})", arch.signal_name(*signal)),
+            EmuExit::Missing(addr) => format!("the snapshot lacks the page of {:#x}, which the code uses", addr.0),
+            EmuExit::MissingRegister(name) => format!("the snapshot lacks the register '{name}', which the code reads"),
+            EmuExit::Unsupported(_) => "the code needs the rest of its machine".to_string(),
+            EmuExit::UnknownInstruction(_, word) => format!("the emulator does not know the instruction {word:08x}"),
             exit => format!("{exit:x?}"),
         }
     }
@@ -204,8 +230,10 @@ pub struct Emulator {
     // Whether to serve malloc and free, and the functions that this replaces
     pub check_heap: bool,
     pub heap_calls: FastMap<usize, HeapCall>,
-    // String functions whose arguments the emulator looks at (see routines.rs)
+    // Memory and string functions of the C library (see routines.rs)
     pub routine_calls: FastMap<usize, Routine>,
+    // Whether the emulator serves these functions instead of running them
+    pub serves_strings: bool,
     // Whether an integer division by zero stops the guest on processors that do
     // not trap
     pub divide_faults: bool,
@@ -213,13 +241,26 @@ pub struct Emulator {
     // share. It stays the same for the life of the process, so translations
     // never mix.
     pub value_profile: bool,
+    // Register coverage, with the number of values that count for one register
+    pub register_coverage: Option<usize>,
     // Addresses that stop the guest, each with the lowest stack pointer at which
     // it does so
     pub marks: Vec<(u64, u64)>,
     // Instruction count at the snapshot. A mark there does not stop a new case.
     marks_from: u64,
-    // The code under the last mark that the guest passed
+    // The last code that ran in spite of a mark or a hook
     passed: Option<((u64, u64, u64), Arc<Block>)>,
+    // Whether the front ends ignore marks and hooks right now
+    pub bare: bool,
+
+    // The machine that a snapshot from outside belongs to, and its registers that
+    // have no slot
+    pub machine: Option<Arc<Machine>>,
+    pub control: Control,
+    // Whether the front ends may read code from open memory right now, and how much
+    // of the machine's list of code this memory knows
+    pub finding_code: bool,
+    pub code_known: usize,
 
     pub files: Files,
 
@@ -271,13 +312,18 @@ impl fmt::Debug for Emulator {
 impl Emulator {
     // Create new emulator with `size` bytes of memory
     pub fn new(arch: Arch, size: usize, uninit: UninitMode) -> Self {
+        Self::over(arch, Mmu::new_for(size, arch.register_bits(), uninit))
+    }
+
+    // Create new emulator for this memory
+    pub fn over(arch: Arch, memory: Mmu) -> Self {
         let bank = Bank::new(1);
         let mut regs = Registers::new(&bank, 0);
         regs.set(MXCSR, MXCSR_DEFAULT);
         regs.set(RESERVED, !0);
         Self {
             arch,
-            memory: Mmu::new_for(size, arch.register_bits(), uninit),
+            memory,
             coverage: Coverage::new(&bank, 0),
             regs,
             taint: Taint::new(),
@@ -297,11 +343,18 @@ impl Emulator {
             check_heap: true,
             heap_calls: FastMap::default(),
             routine_calls: FastMap::default(),
+            serves_strings: true,
             divide_faults: true,
             value_profile: false,
+            register_coverage: None,
             marks: Vec::new(),
             marks_from: u64::MAX,
             passed: None,
+            bare: false,
+            finding_code: false,
+            code_known: 0,
+            machine: None,
+            control: Control::default(),
             files: Files::new(FileType::Null),
             sysroot: String::new(),
             directory: "/".to_string(),
@@ -355,11 +408,18 @@ impl Emulator {
                 check_heap: self.check_heap,
                 heap_calls: self.heap_calls.clone(),
                 routine_calls: self.routine_calls.clone(),
+                serves_strings: self.serves_strings,
                 divide_faults: self.divide_faults,
                 value_profile: self.value_profile,
+                register_coverage: self.register_coverage,
                 marks: self.marks.clone(),
                 marks_from: self.marks_from,
                 passed: None,
+                bare: false,
+                finding_code: false,
+                code_known: self.code_known,
+                machine: self.machine.clone(),
+                control: self.control.clone(),
                 files: self.files.clone(),
                 sysroot: self.sysroot.clone(),
                 directory: self.directory.clone(),
@@ -411,6 +471,10 @@ impl Emulator {
         self.instret = other.instret;
         self.process.reset(&other.process);
         if self.heap_calls.len() != other.heap_calls.len() { self.heap_calls.clone_from(&other.heap_calls); }
+        if self.machine.is_some() {
+            self.control.reset(&other.control);
+            self.share_code();
+        }
         self.files.reset(&other.files);
         self.directory.clone_from(&other.directory);
         self.images.truncate(other.images.len());
@@ -464,12 +528,44 @@ impl Emulator {
     pub fn location(&self) -> String {
         let pc = self.pc();
         let place = self.describe(pc);
-        let exec = Perm(PermBit::Execute as u8);
-        if self.memory.check(VirtAddr(pc as usize), 1, exec).is_ok() { return place; }
-        format!("{place} after a jump at {}", self.describe(self.jump_source))
+        // The caller matters more than the place of a function that never runs
+        self.caller().map_or(place.clone(), |caller| format!("{place}, called from {}", self.describe(caller)))
+    }
+
+    // The same for the place where an exit happened. If the guest had no business
+    // there, the last jump tells more.
+    pub fn location_of(&self, exit: &EmuExit) -> String {
+        if !self.is_astray(exit) { return self.location(); }
+        format!("{} after a jump at {}", self.describe(self.pc()), self.describe(self.jump_source))
+    }
+
+    // Whether an exit means that the guest jumped to a place without code, most often
+    // through a corrupt pointer
+    pub fn is_astray(&self, exit: &EmuExit) -> bool {
+        match *exit {
+            EmuExit::ExecFault(_) => true,
+            EmuExit::Misaligned(at) => at.0 as u64 == self.pc(),
+            // Compilers place UD2 and UDF where the program must not go
+            EmuExit::IllegalInstruction(_, word) => match self.arch {
+                Arch::X86_64 | Arch::I386 => word >> 16 != 0x0F0B,
+                Arch::Arm => word >> 8 != 0xDE && word & 0xFFF0_00F0 != 0xE7F0_00F0,
+                _ => true,
+            },
+            _ => false,
+        }
+    }
+
+    // Where the call returns to, if the program counter stands at a function that
+    // the emulator serves
+    pub fn caller(&self) -> Option<u64> {
+        self.served_at(self.pc())?;
+        self.return_target(0)
     }
 
     pub fn describe(&self, pc: u64) -> String {
+        if let Some((name, distance)) = self.machine.as_ref().and_then(|machine| machine.nearest(pc)) {
+            return format!("{pc:#x} ({name}+{distance:#x})");
+        }
         let pc = pc as usize;
         match self.images.iter().rev().find(|(range, ..)| range.contains(&pc)) {
             Some((range, offset, path)) => {
@@ -503,25 +599,28 @@ impl Emulator {
 
     // Run the instruction under a mark, which `run` refuses to do
     pub fn pass_mark(&mut self) -> Result<(), EmuExit> {
-        let pc = self.pc();
-        if let Some(&call) = self.heap_calls.get(&(pc as usize)) {
-            self.heap_call(call)?;
+        if let Some(call) = self.served_at(self.pc()) {
+            self.serve_call(call)?;
             self.instret += 1;
             return Ok(());
         }
-        let key = (self.memory.code_version, pc, self.regs.get(MODE));
-        let block = match &self.passed {
-            Some((found, block)) if *found == key => block.clone(),
-            _ => {
-                let marks = std::mem::take(&mut self.marks);
-                let result = lift::lift(self, pc, key.2, &mut Builder::new(self.arch.register_bits()), &mut Vec::new(), None);
-                self.marks = marks;
-                let block = Arc::new(result?);
-                self.passed = Some((key, block.clone()));
-                block
-            }
-        };
+        let block = self.bare_block()?;
         self.interpret_as(Activity::Plain, &block, 1)
+    }
+
+    // The translation of the code at the program counter, without regard for marks
+    // and hooks
+    pub fn bare_block(&mut self) -> Result<Arc<Block>, EmuExit> {
+        let key = (self.memory.code_version, self.pc(), self.regs.get(MODE));
+        if let Some((found, block)) = &self.passed {
+            if *found == key { return Ok(block.clone()); }
+        }
+        self.bare = true;
+        let result = lift::lift(self, key.1, key.2, &mut Builder::new(self.arch.register_bits()), &mut Vec::new(), None);
+        self.bare = false;
+        let block = Arc::new(result?);
+        self.passed = Some((key, block.clone()));
+        Ok(block)
     }
 
     // Where the function that starts at the program counter returns to, and the
@@ -537,12 +636,23 @@ impl Emulator {
         }
     }
 
+    // Whether `target` can be where the code of an outside snapshot returns to. The
+    // register or the stack holds it only at the start of a function.
+    pub fn check_return(&self, target: u64) -> Result<(), String> {
+        let advice = "Capture the state at the first instruction of a function, or name the end of a case with --until";
+        if let Some((name, distance)) = self.machine.as_ref().and_then(|machine| machine.nearest(self.pc())).filter(|&(_, distance)| distance > 0) {
+            return Err(format!("the snapshot stands inside of {name}, {distance:#x} bytes behind its start. {advice}"));
+        }
+        if self.may_hold_code(target) { return Ok(()); }
+        Err(format!("the snapshot would return to {target:#x}, which holds no code. {advice}"))
+    }
+
     pub fn illegal(&self, inst: u32) -> EmuExit {
         EmuExit::IllegalInstruction(VirtAddr(self.pc() as usize), inst)
     }
 
     // The exit that a `Stop` in a block stands for
-    pub fn stopped(stop: Stop, pc: u64, operand: u64) -> EmuExit {
+    pub fn stopped(&self, stop: Stop, pc: u64, operand: u64) -> EmuExit {
         let at = VirtAddr(pc as usize);
         match stop {
             Stop::Syscall => EmuExit::Syscall,
@@ -550,9 +660,12 @@ impl Emulator {
             Stop::Illegal => EmuExit::IllegalInstruction(at, operand as u32),
             Stop::Divide => EmuExit::DivideError(at),
             Stop::Misaligned => EmuExit::Misaligned(VirtAddr(operand as usize)),
-            Stop::HeapCall => EmuExit::HeapCall,
+            Stop::Call => EmuExit::Call,
             Stop::Fetch => EmuExit::ExecFault(VirtAddr(operand as usize)),
             Stop::Mark => EmuExit::Arrived,
+            Stop::Leave => EmuExit::Unsupported(at),
+            Stop::Abort => EmuExit::Abort(at),
+            Stop::Lacks => EmuExit::MissingRegister(crate::machine::control_name(self.arch, operand)),
         }
     }
 
@@ -604,15 +717,16 @@ impl Emulator {
                 let _scope = profile::scope(Activity::Event);
                 if let Err(exit) = self.handle_event() { return exit; }
             }
-            match step(self) {
-                Ok(()) => {}
-                Err(EmuExit::HeapCall) => {
-                    let call = self.heap_calls[&(self.pc() as usize)];
-                    let _scope = profile::scope_at(Activity::HeapCall, self.pc());
-                    if let Err(exit) = self.heap_call(call) { return exit; }
-                    self.instret += 1;
+            let result = match step(self) {
+                Err(EmuExit::Call) => {
+                    let call = self.served_at(self.pc()).expect("the block ends at a served function");
+                    self.serve_call(call).map(|()| self.instret += 1)
                 }
-                Err(exit) => return exit,
+                result => result,
+            };
+            if let Err(exit) = result {
+                if self.machine.is_none() { return exit; }
+                if let Some(exit) = self.refine(exit) { return exit; }
             }
         }
     }

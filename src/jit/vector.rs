@@ -22,18 +22,21 @@
 use std::cell::Cell;
 use std::sync::Arc;
 
-use crate::coverage::{branch_index, Mode, EDGE_FACTOR, EDGE_SHIFT, HASHED};
+use crate::arch::Arch;
+use crate::coverage::{branch_index, edge_index, Mode, EDGE_FACTOR, EDGE_SHIFT, HASHED};
+use crate::differ::{self, Differ, Site};
 use crate::emu::{Blocks, EmuExit, Emulator};
 use crate::hash::FastMap;
 use crate::il::opt::{address_key, Analysis, Plan, NEVER};
-use crate::heap::{HeapCall, HEAP_HELPERS};
 use crate::il::fp::{self, ALL_FLAGS, INT_HOST, INT_ROUND, NAN_HOST};
-use crate::il::{self, Block, Code, Helper, Op, Stop, Val, KEEP_MODE, NO_OPERAND};
+use crate::il::{self, Block, Builder, Code, Helper, Op, Stop, Val, KEEP_MODE, NO_OPERAND};
 use crate::jit::asm::*;
+use crate::jit::chain::{retrace, Chains, Key};
 use crate::jit::group::LANES;
 use crate::jit::runtime::*;
+use crate::jit::serve::ServePlan;
 use crate::jit::{Cache, Core, Enter, Entry, Found, MAX_BUDGET};
-use crate::mmu::{UninitMode, WINDOW_32};
+use crate::mmu::{Undefined, UninitMode, FAR_PIECE, WINDOW_32};
 use crate::profile::{self, Activity, Amount};
 use crate::state::{MODE, MXCSR, PC, SLOTS};
 
@@ -59,7 +62,7 @@ pub struct VecThunks {
     pub forget: usize,
     pub forget_each: usize,
     pub helper: usize,
-    pub heap: usize,
+    pub serve: usize,
     pub eval: usize,
     pub call: usize,
     // The same for floating point, and the check of the flags
@@ -73,7 +76,14 @@ pub struct VecThunks {
     pub writable: usize,
     pub fresh: usize,
     pub fresh_xor_writable: usize,
+    // Permission bits that keep a new stack frame away: the word may be executable, lie
+    // beyond an allocation, or belong to a block that no reset would find
+    pub unusual: usize,
+    pub write: usize,
     pub minus_one: usize,
+    // All bits but the one that is left of fresh permissions, and of no others, once
+    // one takes the writable ones away
+    pub not_fresh: usize,
     // For 8, 16 and 32 bits, and for each offset in a word: a mask, followed by
     // the shuffle that moves the value to the start of its word or back.
     // Loads test permissions with their mask, stores select bytes with it.
@@ -83,38 +93,72 @@ pub struct VecThunks {
 
 // ---- Rust helpers called by vector thunks ----
 
-extern "C" fn vec_slow_load(slots: *mut u64, addr: u64, size: u64, wide: u64) -> u64 {
+extern "C" fn vec_slow_load(slots: *mut u64, addr: u64, size: u64, kind: u64, block: *const Block, remaining: u64) -> u64 {
+    // SAFETY: the slots lead to the lanes, and the engine needs AVX2 anyway
+    if unsafe { load_across(slots, addr, size) } { return 1; }
+    slow_loads(slots, [addr; LANES], size, kind, Spot { block, remaining })
+}
+
+// Most slow loads from one address just cross the border between two words
+#[target_feature(enable = "avx2")]
+unsafe fn load_across(slots: *mut u64, addr: u64, size: u64) -> bool {
+    let _scope = profile::scope(Activity::SlowLoad);
+    unsafe {
+        let first = &*(*slots.add(EMU * LANES) as *const Emulator);
+        let Some(row) = first.memory.read_across(addr as usize, size as usize) else { return false };
+        std::arch::x86_64::_mm256_store_si256(slots.add(ARGS * LANES) as *mut _, row);
+    }
+    true
+}
+
+extern "C" fn vec_load_each(slots: *mut u64, size: u64, kind: u64, block: *const Block, remaining: u64) -> u64 {
+    slow_loads(slots, std::array::from_fn(|lane| unsafe { *slots.add((ARGS + 1) * LANES + lane) }), size, kind, Spot { block, remaining })
+}
+
+// No lane takes bytes of its input unless all of them can load
+fn slow_loads(slots: *mut u64, addrs: [u64; LANES], size: u64, kind: u64, spot: Spot) -> u64 {
+    let _scope = profile::scope(Activity::SlowLoad);
+    let emu = |lane: usize| unsafe { *slots.add(EMU * LANES + lane) as *mut Emulator };
+    let mut takes = [0; LANES];
+    let mut undefined = [Undefined::default(); LANES];
     for lane in 0..LANES {
-        let emu = unsafe { *slots.add(EMU * LANES + lane) as *mut Emulator };
-        let Pair { first, second } = slow_load(emu, addr, size, wide);
-        if second == 0 { return 0; }
-        unsafe { *slots.add(ARGS * LANES + lane) = first; }
+        let Some(found) = load_slowly(unsafe { &*emu(lane) }, addrs[lane], size, kind) else { return 0 };
+        unsafe { *slots.add(ARGS * LANES + lane) = found.val; }
+        (takes[lane], undefined[lane]) = (found.taken, found.undefined);
+    }
+    for lane in 0..LANES { unsafe { (*emu(lane)).control.taken += takes[lane]; } }
+    if undefined.iter().any(|undefined| undefined.bits != 0) {
+        share_run(slots);
+        for lane in 0..LANES { unsafe { spot.carry(&mut *emu(lane), kind, undefined[lane]); } }
+        gather_taint(slots);
     }
     1
 }
 
-extern "C" fn vec_load_each(slots: *mut u64, size: u64, wide: u64) -> u64 {
-    for lane in 0..LANES {
-        let emu = unsafe { *slots.add(EMU * LANES + lane) as *mut Emulator };
-        let addr = unsafe { *slots.add((ARGS + 1) * LANES + lane) };
-        let Pair { first, second } = slow_load(emu, addr, size, wide);
-        if second == 0 { return 0; }
-        unsafe { *slots.add(ARGS * LANES + lane) = first; }
+// Code for all lanes notes its block in the slots of the first one
+fn share_run(slots: *mut u64) {
+    for lane in 1..LANES {
+        for slot in [RUN_BLOCK, RUN_BUDGET] { unsafe { *slots.add(slot * LANES + lane) = *slots.add(slot * LANES); } }
     }
-    1
+}
+
+// Tell the code whether any lane holds undefined bits
+fn gather_taint(slots: *mut u64) {
+    let tainted = (0..LANES).fold(0, |all, lane| all | unsafe { *slots.add(TAINTED * LANES + lane) });
+    unsafe { *slots.add(GROUP_TAINTED * LANES) = tainted; }
 }
 
 extern "C" fn vec_slow_store(slots: *mut u64, addr: u64, size: u64) -> u64 {
     let _scope = profile::scope(Activity::SlowStore);
     for lane in 0..LANES {
         let emu = unsafe { &*(*slots.add(EMU * LANES + lane) as *const Emulator) };
-        if !emu.memory.can_store(addr, size as usize) { return 0; }
+        if !emu.memory.can_store(addr, size as usize) && !emu.writes_device(addr) { return 0; }
     }
     for lane in 0..LANES {
         let emu = unsafe { &mut *(*slots.add(EMU * LANES + lane) as *mut Emulator) };
         let val = unsafe { *slots.add(ARGS * LANES + lane) };
         let ok = emu.memory.try_store(addr, val, size as usize);
-        debug_assert!(ok);
+        debug_assert!(ok || emu.writes_device(addr));
     }
     1
 }
@@ -124,14 +168,14 @@ extern "C" fn vec_store_each(slots: *mut u64, size: u64) -> u64 {
     for lane in 0..LANES {
         let emu = unsafe { &*(*slots.add(EMU * LANES + lane) as *const Emulator) };
         let addr = unsafe { *slots.add((ARGS + 1) * LANES + lane) };
-        if !emu.memory.can_store(addr, size as usize) { return 0; }
+        if !emu.memory.can_store(addr, size as usize) && !emu.writes_device(addr) { return 0; }
     }
     for lane in 0..LANES {
         let emu = unsafe { &mut *(*slots.add(EMU * LANES + lane) as *mut Emulator) };
         let addr = unsafe { *slots.add((ARGS + 1) * LANES + lane) };
         let val = unsafe { *slots.add((ARGS + 2) * LANES + lane) };
         let ok = emu.memory.try_store(addr, val, size as usize);
-        debug_assert!(ok);
+        debug_assert!(ok || emu.writes_device(addr));
     }
     1
 }
@@ -146,62 +190,44 @@ extern "C" fn vec_slow_forget(slots: *mut u64, start: u64, end: u64) {
 
 extern "C" fn vec_forget_each(slots: *mut u64, imm: u64) {
     let _scope = profile::scope(Activity::Forget);
-    let (head, tail) = (imm & 0xFFFF_FFFF, imm >> 32);
+    let (head, tail) = il::trimmed(imm);
     for lane in 0..LANES {
         let emu = unsafe { &mut *(*slots.add(EMU * LANES + lane) as *mut Emulator) };
         let a = unsafe { *slots.add(ARGS * LANES + lane) };
         let b = unsafe { *slots.add((ARGS + 1) * LANES + lane) };
-        let (start, end) = (a.wrapping_add(head), b.wrapping_sub(tail));
+        let (start, end) = (a.wrapping_add_signed(head), b.wrapping_add_signed(-tail));
         if a < b && start < end { emu.memory.forget(start as usize, end as usize); }
     }
 }
 
 extern "C" fn vec_run_helper(slots: *mut u64, helper: *const Helper, remaining: u64) -> u64 {
+    each_lane(slots, 0, |emu| run_helper(emu, helper, remaining))
+}
+
+// Run a helper or a function of the C library for each lane, except for those with a
+// bit in `done`
+fn each_lane(slots: *mut u64, done: u64, run: impl Fn(*mut Emulator) -> u64) -> u64 {
     // SAFETY: the thunk left the guest's floating-point environment before this
     unsafe { settle_flags(slots); }
-    let run_table = unsafe { *slots.add(RUN_TABLE * LANES) };
-    let run_start = unsafe { *slots.add(RUN_START * LANES) };
-    for lane in 1..LANES {
-        unsafe {
-            *slots.add(RUN_TABLE * LANES + lane) = run_table;
-            *slots.add(RUN_START * LANES + lane) = run_start;
-        }
-    }
-    let mut any_nonzero = 0u64;
-    let mut any_tainted = false;
+    share_run(slots);
+    let (mut any_nonzero, mut tainted) = (0u64, 0u64);
     for lane in 0..LANES {
-        let emu = unsafe { *slots.add(EMU * LANES + lane) as *mut Emulator };
-        let status = run_helper(emu, helper, remaining);
+        let status = if done >> lane & 1 != 0 { 0 } else { run(unsafe { *slots.add(EMU * LANES + lane) as *mut Emulator }) };
         unsafe { *slots.add(HELPER_STATUS * LANES + lane) = status; }
         any_nonzero |= status;
-        any_tainted |= unsafe { (*emu).taint.any() };
+        let live = |half: usize| unsafe { *slots.add((LIVE + half) * LANES + lane) } as u128;
+        tainted |= tainted_halves(live(1) << 64 | live(0));
     }
-    unsafe {
-        *slots.add(GROUP_TAINTED * LANES) = any_tainted as u64;
-        if any_tainted {
-            *slots.add(RUN_TABLE * LANES) = run_table;
-            *slots.add(RUN_START * LANES) = run_start;
-        } else {
-            *slots.add(RUN_TABLE * LANES) = 0;
-        }
-    }
+    unsafe { *slots.add(GROUP_TAINTED * LANES) = tainted; }
     // SAFETY: as above
     let same = unsafe { share_env(slots) };
     (any_nonzero != 0 || !same) as u64
 }
 
-// An allocation function
-extern "C" fn vec_heap(slots: *mut u64, call: u64, remaining: u64) -> u64 {
-    // SAFETY: the slots lead to the lanes, which nothing else uses meanwhile
-    let lanes = std::array::from_fn(|lane| unsafe { &mut *(*slots.add(EMU * LANES + lane) as *mut Emulator) });
-    if !Emulator::heap_call_group(lanes, HeapCall::from(call)) {
-        return vec_run_helper(slots, &HEAP_HELPERS[call as usize], remaining);
-    }
-    // SAFETY: as in `vec_run_helper`
-    unsafe {
-        settle_flags(slots);
-        !share_env(slots) as u64
-    }
+// Finish a call that the function of the plan left to some lanes. Returns 1 if a lane
+// has to stop, and 2 if the lanes may stand at different places now.
+extern "C" fn vec_serve_rest(slots: *mut u64, plan: &ServePlan, done: u64, remaining: u64) -> u64 {
+    2 - each_lane(slots, done, |emu| run_call(emu, plan.number, remaining))
 }
 
 extern "C" fn vec_eval(slots: *mut u64, op: *const Op) {
@@ -415,6 +441,10 @@ struct EachConsts {
     // For 8, 16 and 32 bits: permissions and bits of a value at the start of a word
     readable_low: [usize; 3],
     value: [usize; 3],
+    // For scattered memory: bits of an address that choose an entry of the lookup
+    // table, and the last place where eight bytes fit
+    index: usize,
+    last_place: usize,
 }
 
 struct ThunkWriter<'a> {
@@ -482,11 +512,15 @@ impl ThunkWriter<'_> {
         self.a.ldmxcsr(self.slot(HOST_MXCSR));
     }
 
-    // Slow uniform load: RAX = addr, RDX = wide -> ymm13 = values, CF=1 on failure
+    // Slow uniform load: RAX = addr, RDX = kind, RCX = block if the kind carries
+    // undefined bits -> ymm13 = values, CF=1 on failure
     fn load(&mut self, w: u8) {
         self.save();
         self.a.mov(RDI, RBP);
         self.a.mov(RSI, RAX);
+        // The block, if the load may bring undefined bits
+        self.a.mov(R8, RCX);
+        self.a.mov(R9, R15);
         self.a.mov(RCX, RDX);
         self.a.constant(RDX, w as u64 / 8);
         self.call(vec_slow_load as *const () as usize);
@@ -496,6 +530,37 @@ impl ThunkWriter<'_> {
         self.a.ret();
     }
 
+    // Bring the place of the address in RAX into the register that this returns, for
+    // all lanes at once. Jumps to `slow` if it lies outside of memory.
+    fn place(&mut self, slow: Label) -> u8 {
+        if self.opts.entries > 0 {
+            emit_lookup(&mut self.a, self.opts, RAX, RDX, slow);
+            return RDX;
+        }
+        self.a.alu(Alu::Cmp, 64, RAX, self.slot(LIMIT));
+        self.a.jump_if(Cond::Above, slow);
+        RAX
+    }
+
+    // Turn four addresses in ymm14, which also stand in ARGS + 1, into their places
+    // in scattered memory
+    fn look_up_each(&mut self) {
+        let table = (self.opts.entries * LANES * 8) as i32;
+        // Entries of the lanes alternate, and those of the first one will do
+        let mut from = Y_TEMP2;
+        if self.opts.fold > 0 {
+            self.a.vshift(true, Shift::Shr, 64, Y_TEMP, Y_TEMP2, self.opts.fold);
+            self.a.vop(true, 0xEF, Y_TEMP, Y_TEMP, Rm::R(Y_TEMP2));
+            from = Y_TEMP;
+        }
+        self.a.vshift(true, Shift::Shr, 64, Y_TEMP, from, FAR_PIECE.trailing_zeros() as u8 - 2);
+        self.a.vop(true, 0xDB, Y_TEMP, Y_TEMP, Rm::At(self.each.index));
+        self.a.vstore(true, self.slot(ARGS), Y_TEMP);
+        for (lane, at) in EACH.into_iter().enumerate() { self.a.load(64, at, self.lane_slot(ARGS, lane)); }
+        self.collect(R12, 8, -table);
+        self.a.vop(true, 0xD4, Y_TEMP2, Y_TEMP, self.slot(ARGS + 1));
+    }
+
     // Offsets of four accesses of `w` bits at the addresses in ymm14, for `EACH`.
     // Narrow accesses find the position of their value inside its word, in bits,
     // in the slots at ARGS + 3. Jumps to `slow` if an access leaves its word or
@@ -503,7 +568,12 @@ impl ThunkWriter<'_> {
     fn locate_each(&mut self, w: u8, slow: Label) {
         // A limit below 2^63 allows a signed comparison, and the sign bit
         // catches the addresses above that
-        self.a.vpbroadcastq(Y_TEMP, self.slot(LIMIT));
+        if self.opts.entries > 0 {
+            self.look_up_each();
+            self.a.vload(true, Y_TEMP, Rm::At(self.each.last_place));
+        } else {
+            self.a.vpbroadcastq(Y_TEMP, self.slot(LIMIT));
+        }
         self.a.vop38(true, 0x37, Y_TEMP, Y_TEMP2, Rm::R(Y_TEMP));
         self.a.vop(true, 0xEB, Y_TEMP, Y_TEMP, Rm::R(Y_TEMP2));
         self.a.vmovmskpd(RAX, Y_TEMP);
@@ -530,8 +600,8 @@ impl ThunkWriter<'_> {
 
     // Collect one word per lane in ymm13. Four small stores and a load of all
     // their bytes would stall the processor.
-    fn collect(&mut self, base: u8) {
-        let word = |lane: usize| indexed(base, EACH[lane], 1, 0);
+    fn collect(&mut self, base: u8, scale: u8, disp: i32) {
+        let word = |lane: usize| indexed(base, EACH[lane], scale, disp);
         self.a.vmov_from(64, Y_TEMP, word(0));
         self.a.vpinsrq(Y_TEMP, Y_TEMP, word(1), 1);
         self.a.vmov_from(64, Y_TEMP2, word(2));
@@ -539,13 +609,14 @@ impl ThunkWriter<'_> {
         self.a.vinserti128(Y_TEMP, Y_TEMP, Rm::R(Y_TEMP2), 1);
     }
 
-    // Divergent load: ymm14 = addresses, RDX = wide -> ymm13 = values, CF=1 on failure
+    // Divergent load: ymm14 = addresses, RDX = kind, the first slot of ARGS + 2 = block
+    // as above -> ymm13 = values, CF=1 on failure
     fn load_each(&mut self, w: u8) {
         let size = w as i32 / 8;
         let slow = self.a.label();
         self.a.vstore(true, self.slot(ARGS + 1), Y_TEMP2);
         self.locate_each(w, slow);
-        self.collect(R13);
+        self.collect(R13, 1, 0);
         if w == 64 {
             self.a.vptest(true, Y_TEMP, Rm::At(self.each.readable));
         } else {
@@ -554,7 +625,7 @@ impl ThunkWriter<'_> {
             self.a.vptest(true, Y_TEMP, Rm::R(Y_TEMP2));
         }
         self.a.jump_if(Cond::AboveEqual, slow);
-        self.collect(R12);
+        self.collect(R12, 1, 0);
         if w < 64 {
             self.a.vpsrlvq(Y_TEMP, Y_TEMP, self.slot(ARGS + 3));
             self.a.vop(true, 0xDB, Y_TEMP, Y_TEMP, Rm::At(self.each.value[w.trailing_zeros() as usize - 3]));
@@ -566,7 +637,9 @@ impl ThunkWriter<'_> {
         self.save();
         self.a.mov(RDI, RBP);
         self.a.constant(RSI, size as u64);
-        // RDX already holds `wide`
+        // RDX already holds `kind`
+        self.a.load(64, RCX, self.slot(ARGS + 2));
+        self.a.mov(R8, R15);
         self.call(vec_load_each as *const () as usize);
         self.restore();
         self.a.vload(true, Y_TEMP, self.slot(ARGS));
@@ -579,18 +652,17 @@ impl ThunkWriter<'_> {
         let size = w as i32 / 8;
         if self.opts.uninit != UninitMode::Off {
             let slow = self.a.label();
-            self.a.alu(Alu::Cmp, 64, RAX, self.slot(LIMIT));
-            self.a.jump_if(Cond::Above, slow);
+            let place = self.place(slow);
             if w == 64 {
                 self.a.test_imm(8, Rm::R(RAX), 7);
                 self.a.jump_if(Cond::NotEqual, slow);
-                self.a.vload(true, Y_TEMP2, indexed(R13, RAX, 4, 0));
+                self.a.vload(true, Y_TEMP2, indexed(R13, place, 4, 0));
                 self.a.vop(true, 0xEF, Y_TEMP2, Y_TEMP2, Rm::At(vt.fresh));
                 self.a.vptest(true, Y_TEMP2, Rm::R(Y_TEMP2));
                 self.a.jump_if(Cond::NotEqual, slow);
                 self.a.vload(true, Y_TEMP2, Rm::At(vt.writable));
-                self.a.vstore(true, indexed(R13, RAX, 4, 0), Y_TEMP2);
-                self.a.vstore(true, indexed(R12, RAX, 4, 0), Y_TEMP);
+                self.a.vstore(true, indexed(R13, place, 4, 0), Y_TEMP2);
+                self.a.vstore(true, indexed(R12, place, 4, 0), Y_TEMP);
                 self.a.clear_carry();
                 self.a.ret();
             } else {
@@ -601,7 +673,7 @@ impl ThunkWriter<'_> {
                     self.a.alu_imm(Alu::Cmp, 32, Rm::R(RCX), 8 - size);
                     self.a.jump_if(Cond::Above, slow);
                 }
-                self.a.mov(RDX, RAX);
+                if place != RDX { self.a.mov(RDX, place); }
                 self.a.alu(Alu::Sub, 64, RDX, Rm::R(RCX));
                 self.a.push(RSI);
                 self.a.push(RDI);
@@ -660,7 +732,7 @@ impl ThunkWriter<'_> {
         self.a.vstore(true, self.slot(ARGS + 2), Y_TEMP);
         let slow = self.a.label();
         self.locate_each(w, slow);
-        self.collect(R13);
+        self.collect(R13, 1, 0);
         self.a.vop(true, 0xEF, Y_TEMP, Y_TEMP, Rm::At(vt.writable));
         if w == 64 {
             self.a.vptest(true, Y_TEMP, Rm::R(Y_TEMP));
@@ -669,7 +741,11 @@ impl ThunkWriter<'_> {
             self.a.vpsllvq(Y_TEMP2, Y_TEMP2, self.slot(ARGS + 3));
             self.a.vptest(true, Y_TEMP, Rm::R(Y_TEMP2));
         }
-        self.a.jump_if(Cond::NotEqual, slow);
+        // Without `Word` mode, a narrow store makes only some bytes of a word defined
+        let opens = self.opts.uninit == UninitMode::Word || w == 64 && self.opts.uninit != UninitMode::Off;
+        let (fresh, store) = (self.a.label(), self.a.label());
+        self.a.jump_if(Cond::NotEqual, if opens { fresh } else { slow });
+        self.a.bind(store);
         if w == 64 {
             self.a.vload(true, Y_TEMP, self.slot(ARGS + 2));
             self.a.vextracti128(Y_TEMP2, Y_TEMP);
@@ -689,6 +765,30 @@ impl ThunkWriter<'_> {
         self.a.clear_carry();
         self.a.ret();
 
+        if opens {
+            // Some lanes store to words that no store has touched yet. Those words
+            // turn into written ones, unless another lane fails the check.
+            self.a.bind(fresh);
+            self.a.vop38(true, 0x29, Y_TEMP2, Y_TEMP, Rm::At(vt.fresh_xor_writable));
+            self.a.vop(true, 0xDB, Y_TEMP2, Y_TEMP2, Rm::At(vt.fresh_xor_writable));
+            self.a.vop(true, 0xEF, Y_TEMP, Y_TEMP, Rm::R(Y_TEMP2));
+            if w == 64 {
+                self.a.vptest(true, Y_TEMP, Rm::R(Y_TEMP));
+            } else {
+                self.a.vload(true, Y_TEMP2, Rm::At(self.each.value[w.trailing_zeros() as usize - 3]));
+                self.a.vpsllvq(Y_TEMP2, Y_TEMP2, self.slot(ARGS + 3));
+                self.a.vptest(true, Y_TEMP, Rm::R(Y_TEMP2));
+            }
+            self.a.jump_if(Cond::NotEqual, slow);
+            self.a.vop(true, 0xEF, Y_TEMP, Y_TEMP, Rm::At(vt.writable));
+            self.a.vextracti128(Y_TEMP2, Y_TEMP);
+            for (lane, at) in EACH.into_iter().enumerate() {
+                let (from, into) = ([Y_TEMP, Y_TEMP2][lane / 2], indexed(R13, at, 1, 0));
+                if lane % 2 == 0 { self.a.vmov_to(64, into, from); } else { self.a.vpextrq(into, from, 1); }
+            }
+            self.a.jump(store);
+        }
+
         self.a.bind(slow);
         self.save();
         self.a.mov(RDI, RBP);
@@ -701,36 +801,90 @@ impl ThunkWriter<'_> {
 
     // Uniform forget: RAX = start, RDX = end
     fn forget(&mut self, vt: &VecThunks) {
-        let (nothing, slow, next, other, end) =
+        let (nothing, slow, back, unusual, end) =
+            (self.a.label(), self.a.label(), self.a.label(), self.a.label(), self.a.label());
+        let (even, four, words, next, last) =
             (self.a.label(), self.a.label(), self.a.label(), self.a.label(), self.a.label());
         self.a.alu(Alu::Cmp, 64, RAX, Rm::R(RDX));
         self.a.jump_if(Cond::AboveEqual, nothing);
         self.a.mov(RCX, RAX);
         self.a.alu(Alu::Or, 64, RCX, Rm::R(RDX));
-        self.a.test_imm(8, Rm::R(RCX), 7);
+        self.a.test_imm(8, Rm::R(RCX), 3);
         self.a.jump_if(Cond::NotEqual, slow);
-        self.a.alu(Alu::Cmp, 64, RDX, self.slot(LIMIT));
-        self.a.jump_if(Cond::Above, slow);
-        self.a.mov(RCX, RDX);
-        self.a.bind(next);
-        self.a.alu_imm(Alu::Sub, 64, Rm::R(RCX), 8);
-        let perms = indexed(R13, RCX, 4, 0);
-        // Each byte is either written or fresh already. The lanes may differ, so
-        // turn the fresh ones into written ones before the comparison.
-        self.a.vload(true, Y_TEMP, perms);
-        self.a.vop(true, 0x74, Y_TEMP2, Y_TEMP, Rm::At(vt.fresh));
-        self.a.vop(true, 0xDB, Y_TEMP2, Y_TEMP2, Rm::At(vt.fresh_xor_writable));
-        self.a.vop(true, 0xEF, Y_TEMP, Y_TEMP, Rm::R(Y_TEMP2));
-        self.a.vop(true, 0xEF, Y_TEMP, Y_TEMP, Rm::At(vt.writable));
-        self.a.vptest(true, Y_TEMP, Rm::R(Y_TEMP));
-        self.a.jump_if(Cond::NotEqual, other);
-        self.a.vload(true, Y_TEMP2, Rm::At(vt.fresh));
-        self.a.vstore(true, perms, Y_TEMP2);
+        let scattered = self.opts.entries > 0;
+        if scattered {
+            // Go on with places, if both ends have the same distance from theirs. The
+            // bytes between them then lie in one run of pieces, or in a gap, which
+            // nobody may write.
+            emit_lookup(&mut self.a, self.opts, RDX, RCX, slow);
+            self.a.alu(Alu::Sub, 64, RCX, Rm::R(RDX));
+            self.a.store(64, self.slot(ARGS), RCX);
+            emit_distance(&mut self.a, self.opts, RAX, RCX);
+            self.a.alu(Alu::Cmp, 64, RCX, self.slot(ARGS));
+            self.a.jump_if(Cond::NotEqual, slow);
+            self.a.alu(Alu::Add, 64, RAX, Rm::R(RCX));
+            self.a.alu(Alu::Add, 64, RDX, Rm::R(RCX));
+        } else {
+            self.a.alu(Alu::Cmp, 64, RDX, self.slot(LIMIT));
+            self.a.jump_if(Cond::Above, slow);
+        }
+        // From the end to the start. RDX leads behind the bytes that are left. Programs
+        // with 32 bits move their stack pointer by half a word as well.
+        self.a.test_imm(8, Rm::R(RDX), 4);
+        self.a.jump_if(Cond::Equal, even);
+        self.a.lea(64, RCX, mem(RDX, -4));
+        self.forget_row(vt, 0x55, back);
+        self.a.mov(RDX, RCX);
+        self.a.alu(Alu::Cmp, 64, RDX, Rm::R(RAX));
+        self.a.jump_if(Cond::Equal, end);
+        self.a.bind(even);
+        // Four words at a time, with the bits that all bytes have in Y_TEMP, and those
+        // that some byte has in Y_TEMP2
+        let row = |i: i32| indexed(R13, RCX, 4, i * 32);
+        self.a.lea(64, RCX, mem(RDX, -32));
         self.a.alu(Alu::Cmp, 64, RCX, Rm::R(RAX));
-        self.a.jump_if(Cond::Above, next);
-        self.a.jump(end);
-        self.a.bind(other);
+        self.a.jump_if(Cond::Less, words);
+        self.a.bind(four);
+        self.a.vload(true, Y_TEMP, row(0));
+        self.a.vop(true, 0xEB, Y_TEMP2, Y_TEMP, row(1));
+        self.a.vop(true, 0xDB, Y_TEMP, Y_TEMP, row(1));
+        for i in 2..4 {
+            self.a.vop(true, 0xEB, Y_TEMP2, Y_TEMP2, row(i));
+            self.a.vop(true, 0xDB, Y_TEMP, Y_TEMP, row(i));
+        }
+        self.a.vptest(true, Y_TEMP2, Rm::At(vt.unusual));
+        self.a.jump_if(Cond::NotEqual, words);
+        self.a.vptest(true, Y_TEMP, Rm::At(vt.write));
+        self.a.jump_if(Cond::AboveEqual, words);
+        self.a.vload(true, Y_TEMP, Rm::At(vt.fresh));
+        for i in 0..4 { self.a.vstore(true, row(i), Y_TEMP); }
+        self.a.mov(RDX, RCX);
+        self.a.alu_imm(Alu::Sub, 64, Rm::R(RCX), 32);
+        self.a.alu(Alu::Cmp, 64, RCX, Rm::R(RAX));
+        self.a.jump_if(Cond::GreaterEqual, four);
+        self.a.bind(words);
+        self.a.lea(64, RCX, mem(RDX, -8));
+        self.a.alu(Alu::Cmp, 64, RCX, Rm::R(RAX));
+        self.a.jump_if(Cond::Less, last);
+        self.a.bind(next);
+        self.forget_row(vt, 0xFF, unusual);
+        self.a.alu_imm(Alu::Sub, 64, Rm::R(RCX), 8);
+        self.a.alu(Alu::Cmp, 64, RCX, Rm::R(RAX));
+        self.a.jump_if(Cond::GreaterEqual, next);
+        self.a.bind(last);
         self.a.lea(64, RDX, mem(RCX, 8));
+        self.a.alu(Alu::Cmp, 64, RDX, Rm::R(RAX));
+        self.a.jump_if(Cond::Equal, end);
+        self.forget_row(vt, 0xAA, unusual);
+        self.a.jump(end);
+        self.a.bind(unusual);
+        self.a.lea(64, RDX, mem(RCX, 8));
+        self.a.bind(back);
+        if scattered {
+            // Back to addresses
+            self.a.alu(Alu::Sub, 64, RAX, self.slot(ARGS));
+            self.a.alu(Alu::Sub, 64, RDX, self.slot(ARGS));
+        }
         self.a.bind(slow);
         self.save();
         self.a.mov(RDI, RBP);
@@ -742,16 +896,41 @@ impl ThunkWriter<'_> {
         self.a.bind(nothing);
         self.a.ret();
     }
+
+    // The word at RCX becomes fresh in all lanes, or only one half of it. `halves` tells
+    // which 32-bit parts of the row belong to it. Bytes that a new stack frame must not
+    // cover, and those that no reset would find, need Rust.
+    fn forget_row(&mut self, vt: &VecThunks, halves: u8, unusual: Label) {
+        let row = indexed(R13, RCX, 4, 0);
+        self.a.vload(true, Y_TEMP, row);
+        let tested = if halves == 0xFF { Y_TEMP } else {
+            // Fresh bytes pass both tests
+            self.a.vpblendd(Y_TEMP2, Y_TEMP, Rm::At(vt.fresh), !halves);
+            Y_TEMP2
+        };
+        self.a.vptest(true, tested, Rm::At(vt.unusual));
+        self.a.jump_if(Cond::NotEqual, unusual);
+        self.a.vptest(true, tested, Rm::At(vt.write));
+        self.a.jump_if(Cond::AboveEqual, unusual);
+        self.a.vpblendd(Y_TEMP, Y_TEMP, Rm::At(vt.fresh), halves);
+        self.a.vstore(true, row, Y_TEMP);
+    }
 }
 
 pub fn write_vector_thunks(opts: &mut Options, origin: usize) -> (Vec<u8>, VecThunks) {
+    // RBP points at the slots of the first lane
+    opts.bias = 0;
     let mut vt = VecThunks::default();
+    let (entries, span) = (opts.entries, (opts.span as u64).wrapping_sub(8));
     let mut w = ThunkWriter { a: Asm::new(origin), opts, each: EachConsts::default() };
     vt.readable = w.emit_row([0x04; 32]);
     vt.writable = w.emit_row([0x06; 32]);
     vt.fresh = w.emit_row([0x0A; 32]);
     vt.fresh_xor_writable = w.emit_row([0x0A ^ 0x06; 32]);
+    vt.unusual = w.emit_row([0xB1; 32]);
+    vt.write = w.emit_row([0x02; 32]);
     vt.minus_one = w.emit_row([0xFF; 32]);
+    vt.not_fresh = w.emit_row([!(0x0A - 0x06); 32]);
     for (i, size) in [1, 2, 4].into_iter().enumerate() {
         vt.narrow_load[i] = w.narrow_table(size, false);
         vt.narrow_store[i] = w.narrow_table(size, true);
@@ -766,6 +945,8 @@ pub fn write_vector_thunks(opts: &mut Options, origin: usize) -> (Vec<u8>, VecTh
         last: [1, 3].map(|last| word(&mut w, last)),
         readable_low: [0x04, 0x0404, 0x0404_0404].map(|perms| word(&mut w, perms)),
         value: [0xFF, 0xFFFF, 0xFFFF_FFFF].map(|bits| word(&mut w, bits)),
+        index: word(&mut w, (entries.max(1) as u64 - 1) * LANES as u64),
+        last_place: word(&mut w, span),
     };
 
     let start = |w: &mut ThunkWriter| {
@@ -824,14 +1005,27 @@ pub fn write_vector_thunks(opts: &mut Options, origin: usize) -> (Vec<u8>, VecTh
     w.a.ldmxcsr(w.slot(FP_ENV));
     w.a.ret();
 
-    vt.heap = start(&mut w);
-    w.save();
-    w.leave_env();
+    // The call ends its block, so only the zero in ymm15 has to survive. The first
+    // function computes nothing with floating-point numbers, so MXCSR may stay as it is.
+    vt.serve = start(&mut w);
+    let served = w.a.label();
+    w.a.push(RDX);
+    w.a.mov(R14, RAX);
     w.a.mov(RDI, RBP);
     w.a.mov(RSI, RAX);
-    w.call(vec_heap as *const () as usize);
-    w.restore();
+    w.a.vzeroupper();
+    w.a.call_rm(mem(R14, std::mem::offset_of!(ServePlan, run) as i32));
+    w.a.test(32, Rm::R(RAX), RAX);
+    w.a.jump_if(Cond::Equal, served);
+    w.leave_env();
+    w.a.mov(RDI, RBP);
+    w.a.mov(RSI, R14);
+    w.a.load(64, RCX, mem(RSP, 0));
+    w.call(vec_serve_rest as *const () as usize);
     w.a.ldmxcsr(w.slot(FP_ENV));
+    w.a.bind(served);
+    w.a.vop(true, 0xEF, Y_ZERO, Y_ZERO, Rm::R(Y_ZERO));
+    w.a.pop(RDX);
     w.a.ret();
 
     vt.settle = start(&mut w);
@@ -931,6 +1125,10 @@ struct Exit {
     refund: u32,
     start: u32,
     end: u32,
+    // The last indirect jump that a chain followed, if JUMP_SOURCE lacks it
+    source: Option<u64>,
+    // Where `Gen::counts` holds the edges that the counters lack
+    counts: (u32, u32),
 }
 
 // Host registers that hold addresses on which the lanes agreed. The thunks for
@@ -981,8 +1179,8 @@ struct Divergent {
 #[derive(Clone, Copy)]
 enum Cold {
     // `check` names a base register that may hold DISAGREED
-    LoadUniform { slow: Label, back: Label, dst: u8, w: u8, extend: u8, wide: u64, exit: Exit, check: Option<(u8, Label)> },
-    LoadDivergent { path: Divergent, back: Label, dst: u8, w: u8, extend: u8, wide: u64, exit: Exit },
+    LoadUniform { slow: Label, back: Label, dst: u8, w: u8, extend: u8, kind: u64, exit: Exit, check: Option<(u8, Label)> },
+    LoadDivergent { path: Divergent, back: Label, dst: u8, w: u8, extend: u8, kind: u64, exit: Exit },
     StoreUniform { slow: Label, back: Label, val: Src, val_mask: MaskKind, w: u8, exit: Exit, check: Option<(u8, Label)> },
     StoreDivergent { path: Divergent, back: Label, val: Src, val_mask: MaskKind, w: u8, exit: Exit },
     Branch {
@@ -992,14 +1190,24 @@ enum Cold {
         mask_reg: u8, inverted: bool, at_end: bool,
         sp_check: bool, mode_check: bool,
         exit: Exit, retry: Exit,
+        // Slots that only the rest of the block would write
+        later: Unwritten,
+        // Position of the operation
+        index: u32,
     },
     Trap { at: Label, retry: Exit },
+    // An indirect jump at `from` leads somewhere else than the chain. The fields have
+    // the same meaning as those of a branch.
+    Follow { at: Label, target: u8, from: u64, exit: Exit, sp_check: bool, mode_check: bool, later: Unwritten },
     Helper { at: Label, next_pc: u64, fail_pc: u64, next_mode: Option<u64>, done_refund: u32 },
     EdgeFirst { at: Label, back: Label, index: Option<usize> },
     // Rust computes a floating-point operation again to apply the guest's rules
     Float { at: Label, back: Label, op: u64, operands: [Option<(Src, MaskKind)>; 3], dst: u8 },
     // The log of floating-point operands has no room left
     LogFull { at: Label, back: Label },
+    // The lanes differ in a register that the block wrote. An indirect jump then
+    // needs its target in R8 again.
+    Differ { at: Label, back: Label, check: usize, jumps: bool },
 }
 
 pub struct Workspace {
@@ -1084,14 +1292,10 @@ impl Pool {
     }
 }
 
-// Reject blocks that vector code does not handle: a helper directly before JumpTo
+// Reject blocks that vector code does not handle: a helper that is not the last
+// part of its instruction, or one right before JumpTo
 fn supported(block: &Block) -> bool {
-    for (i, op) in block.ops.iter().enumerate() {
-        if op.code == Code::Helper && block.ops.get(i + 1).is_some_and(|n| n.code == Code::JumpTo) {
-            return false;
-        }
-    }
-    true
+    block.ops.windows(2).all(|pair| pair[0].code != Code::Helper || matches!(pair[1].code, Code::Insn | Code::Jump))
 }
 
 // Identify values known to agree across all four lanes at entry
@@ -1181,8 +1385,18 @@ struct Gen<'a> {
     mode: Option<u64>,
     sp_may_diverge: bool,
     mode_may_diverge: bool,
+    // See `Exit::source`
+    source: Option<u64>,
+    // Edges that a chain passed and has not counted yet, and how often. The rounds of
+    // a loop pass the same ones, so one addition serves all of them.
+    passed: Vec<(usize, u8)>,
+    // The same for each exit
+    counts: Vec<(usize, u8)>,
+    // Set for a chain: the code of its first block alone
+    single: Option<usize>,
     failed: bool,
     marks: &'a mut Vec<(u32, u64)>,
+    differ: Option<&'a mut Differ>,
 }
 
 pub fn compile(
@@ -1193,7 +1407,8 @@ pub fn compile(
     pool: &mut Pool,
     (origin, far): (usize, usize),
     first_link: usize,
-    table: u64,
+    single: Option<usize>,
+    differ: Option<&mut Differ>,
 ) -> Option<Unit> {
     if !supported(block) { return None; }
     let count = block.ops.len();
@@ -1253,8 +1468,13 @@ pub fn compile(
         mode: Some(block.mode),
         sp_may_diverge: false,
         mode_may_diverge: false,
+        source: None,
+        passed: Vec::new(),
+        counts: Vec::new(),
+        single,
         failed: false,
         marks: &mut work.marks,
+        differ,
     };
 
     // Budget check
@@ -1263,9 +1483,10 @@ pub fn compile(
     gen.a.jump_if(Cond::Sign, bail);
 
     // Inline undefined-bits check across all four lanes
+    let high = checks_high(block);
     let taint = opts.watch_taint.then(|| {
         let (at, back) = (gen.a.label(), gen.a.label());
-        gen.a.alu_imm(Alu::Cmp, 64, gen.slot(GROUP_TAINTED), 0);
+        if high { gen.a.alu_imm(Alu::Cmp, 8, gen.slot(GROUP_TAINTED), 0) } else { gen.a.test_imm(8, gen.slot(GROUP_TAINTED), TAINTED_LOW as i32) }
         gen.a.jump_if(Cond::NotEqual, at);
         gen.a.bind(back);
         (at, back)
@@ -1275,72 +1496,64 @@ pub fn compile(
         gen.a.load(64, RBX, gen.slot(opts.sp));
     }
 
+    gen.note_returns();
     for i in 0..count { gen.operation(i); }
     let cold = gen.a.code.len();
     gen.cold_code(far);
 
     if let Some((at, back)) = taint {
         gen.mark_rare("check for undefined bits");
-        let (fresh, clean, slow) = (gen.a.label(), gen.a.label(), gen.a.label());
+        let slow = gen.a.label();
         let insns = block.insns as i32;
         gen.a.bind(at);
-        gen.a.load(64, RDX, gen.slot(RUN_TABLE));
-        gen.a.test(64, Rm::R(RDX), RDX);
-        gen.a.jump_if(Cond::Equal, fresh);
-        // Apply the written-slot table of the previous block to LIVE and LIVE+1 of all lanes
-        gen.a.load(64, RAX, gen.slot(RUN_START));
-        gen.a.lea(64, RCX, mem(R15, insns));
-        gen.a.alu(Alu::Sub, 64, RAX, Rm::R(RCX));
-        gen.a.shift_imm(Shift::Shl, 64, Rm::R(RAX), 4);
-        gen.a.alu(Alu::Add, 64, RDX, Rm::R(RAX));
-        gen.a.vpbroadcastq(Y_TEMP, mem(RDX, 0));
-        gen.a.vop(true, 0xDB, Y_TEMP, Y_TEMP, gen.slot(LIVE));
-        gen.a.vstore(true, gen.slot(LIVE), Y_TEMP);
-        gen.a.vpbroadcastq(Y_TEMP, mem(RDX, 8));
-        gen.a.vop(true, 0xDB, Y_TEMP, Y_TEMP, gen.slot(LIVE + 1));
-        gen.a.vstore(true, gen.slot(LIVE + 1), Y_TEMP);
-
-        gen.a.bind(fresh);
-        gen.a.vload(true, Y_TEMP, gen.slot(LIVE));
-        gen.a.vload(true, Y_TEMP2, gen.slot(LIVE + 1));
-        gen.a.vop(true, 0xEB, Y_TEMP2, Y_TEMP2, Rm::R(Y_TEMP));
-        gen.a.vptest(true, Y_TEMP2, Rm::R(Y_TEMP2));
-        gen.a.jump_if(Cond::Equal, clean);
-        let (reads_lo, reads_hi) = (block.reads as u64, (block.reads >> 64) as u64);
-        if reads_lo != 0 {
-            let mask = gen.const_u64(reads_lo);
-            gen.a.vptest(true, Y_TEMP, mask);
-            gen.a.jump_if(Cond::NotEqual, slow);
+        let halves = [(Y_TEMP, RAX, block.reads as u64, block.writes as u64), (Y_TEMP2, RCX, (block.reads >> 64) as u64, (block.writes >> 64) as u64)];
+        let halves = &halves[..1 + high as usize];
+        for (i, &(reg, _, reads, _)) in halves.iter().enumerate() {
+            gen.a.vload(true, reg, gen.slot(LIVE + i));
+            if reads != 0 {
+                let mask = gen.const_u64(reads);
+                gen.a.vptest(true, reg, mask);
+                gen.a.jump_if(Cond::NotEqual, slow);
+            }
         }
-        if reads_hi != 0 {
-            let mask = gen.const_u64(reads_hi);
-            gen.a.vload(true, Y_TEMP2, gen.slot(LIVE + 1));
-            gen.a.vptest(true, Y_TEMP2, mask);
-            gen.a.jump_if(Cond::NotEqual, slow);
+        // The block will run and define what it writes
+        for (i, &(reg, flag, _, writes)) in halves.iter().enumerate() {
+            gen.a.vstore(true, gen.slot(SAVED + i), reg);
+            if writes != 0 {
+                let mask = gen.const_u64(!writes);
+                gen.a.vop(true, 0xDB, reg, reg, mask);
+                gen.a.vstore(true, gen.slot(LIVE + i), reg);
+            }
+            gen.a.vptest(true, reg, Rm::R(reg));
+            gen.a.set(Cond::NotEqual, flag);
         }
-        gen.a.constant(RAX, table);
-        gen.a.store(64, gen.slot(RUN_TABLE), RAX);
-        gen.a.lea(64, RAX, mem(R15, insns));
-        gen.a.store(64, gen.slot(RUN_START), RAX);
-        gen.a.jump(back);
-
-        gen.a.bind(clean);
-        gen.a.store_imm(64, gen.slot(GROUP_TAINTED), 0);
-        gen.a.store_imm(64, gen.slot(RUN_TABLE), 0);
+        if high {
+            gen.a.alu(Alu::Add, 32, RCX, Rm::R(RCX));
+            gen.a.alu(Alu::Or, 32, RAX, Rm::R(RCX));
+        } else {
+            // The bit of the other half stays
+            gen.a.load(8, RCX, gen.slot(GROUP_TAINTED));
+            gen.a.alu_imm(Alu::And, 32, Rm::R(RCX), !(TAINTED_LOW as i32));
+            gen.a.alu(Alu::Or, 32, RAX, Rm::R(RCX));
+        }
+        gen.a.store(8, gen.slot(GROUP_TAINTED), RAX);
+        gen.a.constant(RAX, &**block as *const Block as u64);
+        gen.a.store(64, gen.slot(RUN_BLOCK), RAX);
+        gen.a.store(64, gen.slot(RUN_BUDGET), R15);
+        if opts.carries() && !block.carried(opts.sp).is_empty() {
+            for i in 0..2 { gen.a.vstore(true, gen.slot(CARRIED + i), Y_ZERO); }
+        }
         gen.a.jump(back);
 
         gen.a.bind(slow);
-        gen.a.store_imm(64, gen.slot(RUN_TABLE), 0);
         gen.a.alu_imm(Alu::Add, 64, Rm::R(R15), insns);
-        gen.set_slot_all(PC, block.pc);
-        gen.leave(Reason::Continue);
+        gen.refuse(Reason::Continue);
     }
 
     gen.mark_rare("end of the budget");
     gen.a.bind(bail);
     gen.a.alu_imm(Alu::Add, 64, Rm::R(R15), block.insns as i32);
-    gen.set_slot_all(PC, block.pc);
-    gen.leave(Reason::Budget);
+    gen.refuse(Reason::Budget);
 
     // Constant pool behind the block
     gen.emit_consts();
@@ -1422,6 +1635,13 @@ impl Gen<'_> {
     fn leave(&mut self, reason: Reason) {
         self.a.constant(RAX, reason as u64);
         self.a.jump_at(self.vt.exit);
+    }
+
+    // The block cannot start. The first block of a chain may still run alone.
+    fn refuse(&mut self, reason: Reason) {
+        if let Some(single) = self.single { return self.a.jump_at(single); }
+        self.set_slot_all(PC, self.block.pc);
+        self.leave(reason);
     }
 
     // ---- Values and register allocation ----
@@ -1644,7 +1864,12 @@ impl Gen<'_> {
             let kind = self.masks[val as usize];
             self.states.push((slot, src, kind));
         }
-        Exit { pc, refund: self.block.insns - finished, start, end: self.states.len() as u32 }
+        let counts = self.counts.len() as u32;
+        self.counts.extend_from_slice(&self.passed);
+        Exit {
+            pc, refund: self.block.insns - finished, start, end: self.states.len() as u32,
+            source: self.source, counts: (counts, self.counts.len() as u32),
+        }
     }
 
     fn retry(&mut self) -> Exit { self.exit_at(self.pc, self.done - 1) }
@@ -1811,10 +2036,12 @@ impl Gen<'_> {
             Cover => self.cover(op),
             Branch | Leave => self.branch(op),
             Trap => self.trap(op),
+            Follow => self.follow(op),
             Jump => self.jump(op),
             JumpTo => self.jump_to(op),
-            Exit if op.imm == Stop::HeapCall as u64 => self.heap_call(op),
+            Exit if op.imm == Stop::Call as u64 => self.serve(op),
             Exit => {
+                self.catch_up();
                 let from = self.source(op.b);
                 let kind = self.masks[op.b as usize];
                 self.put_slot_src(EXIT_ARG, from, kind);
@@ -2049,6 +2276,15 @@ impl Gen<'_> {
             let dst = self.alloc_y();
             self.a.vop(true, 0xF4, dst, a, b);
             self.truncate(dst, dst, w);
+            self.define_y(dst, MaskKind::None);
+            return;
+        }
+        // One product is enough for two factors without high halves
+        if [op.a, op.b].iter().all(|&val| il::width(&self.block.ops, self.opts.word, val) <= 32) {
+            let a = self.use_y(op.a);
+            let b = self.use_rm(op.b);
+            let dst = self.alloc_y();
+            self.a.vop(true, 0xF4, dst, a, b);
             self.define_y(dst, MaskKind::None);
             return;
         }
@@ -2451,7 +2687,7 @@ impl Gen<'_> {
         if let (Some(ua), Some(ub)) = (self.uniform[op.a as usize], self.uniform[op.b as usize]) {
             self.emit_uniform_addr(ua, RAX);
             self.emit_uniform_addr(ub, RDX);
-            let (start, end) = (op.imm & 0xFFFF_FFFF, op.imm >> 32);
+            let (start, end) = il::trimmed(op.imm);
             if start != 0 { self.a.lea(64, RAX, mem(RAX, start as i32)); }
             if end != 0 { self.a.lea(64, RDX, mem(RDX, -(end as i32))); }
             self.a.call_at(self.vt.forget);
@@ -2479,8 +2715,13 @@ impl Gen<'_> {
 
     fn jump_to(&mut self, op: &Op) {
         let target = self.use_y(op.a);
+        self.depart(target, self.pc, self.sp_may_diverge, self.mode_may_diverge);
+    }
+
+    // Go on where the indirect jump at `from` leads
+    fn depart(&mut self, target: u8, from: u64, sp_check: bool, mode_check: bool) {
         self.a.vstore(true, self.slot(PC), target);
-        self.set_slot_all(JUMP_SOURCE, self.pc);
+        self.set_slot_all(JUMP_SOURCE, from);
         let split = self.a.label();
         self.a.vpbroadcastq(Y_TEMP, Rm::R(target));
         self.a.vop38(true, 0x29, Y_TEMP, Y_TEMP, Rm::R(target));
@@ -2489,16 +2730,18 @@ impl Gen<'_> {
         self.a.jump_if(Cond::NotEqual, split);
         self.a.vmov_to(64, Rm::R(R8), target);
         if self.opts.edges {
-            self.a.constant(RCX, self.pc.rotate_left(32));
+            self.a.constant(RCX, from.rotate_left(32));
             self.a.alu(Alu::Xor, 64, RCX, Rm::R(R8));
             self.a.constant(RAX, EDGE_FACTOR);
             self.a.imul(64, RCX, Rm::R(RAX));
             self.a.shift_imm(Shift::Shr, 64, Rm::R(RCX), EDGE_SHIFT);
             self.count_row(indexed(RBP, RCX, 4, ROW_COUNTS_OFFSET), None, Rm::At(self.vt.minus_one));
         }
-        let plain_split = (self.sp_may_diverge || (self.mode_may_diverge && self.opts.has_modes)).then(|| self.a.label());
-        if self.sp_may_diverge { self.check_agreement(self.opts.sp, plain_split.unwrap()); }
-        if self.mode_may_diverge && self.opts.has_modes { self.check_agreement(MODE, plain_split.unwrap()); }
+        self.check_registers(self.pc, self.i, true);
+        let mode_check = mode_check && self.opts.has_modes;
+        let plain_split = (sp_check || mode_check).then(|| self.a.label());
+        if sp_check { self.check_agreement(self.opts.sp, plain_split.unwrap()); }
+        if mode_check { self.check_agreement(MODE, plain_split.unwrap()); }
         if self.opts.has_modes {
             self.a.jump_at(self.vt.dispatch);
         } else {
@@ -2510,22 +2753,50 @@ impl Gen<'_> {
             self.leave(Reason::Split);
         }
         self.a.bind(split);
-        self.set_slot_lane0(EXIT_ARG, self.pc);
+        self.set_slot_lane0(EXIT_ARG, from);
         self.a.constant(RDX, 2);
         self.leave(Reason::Split);
+    }
+
+    // The way of a chain through an indirect jump
+    fn follow(&mut self, op: &Op) {
+        if self.known(op.a) != Some(op.imm) {
+            let target = self.use_y(op.a);
+            let expected = self.const_rm(op.imm);
+            let exit = self.exit_at(0, self.done);
+            let at = self.a.label();
+            self.a.vop38(true, 0x29, Y_TEMP, target, expected);
+            self.a.vmovmskpd(RAX, Y_TEMP);
+            self.a.alu_imm(Alu::Cmp, 32, Rm::R(RAX), 15);
+            self.a.jump_if(Cond::NotEqual, at);
+            let later = Unwritten::at(self.block, self.i, self.opts);
+            self.cold.push(Cold::Follow {
+                at, target, from: self.pc, exit, later,
+                sp_check: self.sp_may_diverge, mode_check: self.mode_may_diverge,
+            });
+        }
+        if self.opts.edges { self.pass_edge(edge_index(self.pc, op.imm)); }
+        self.source = Some(self.pc);
+    }
+
+    // Do on the main path what a chain has put off until its end
+    fn catch_up(&mut self) {
+        if let Some(from) = self.source.take() { self.set_slot_all(JUMP_SOURCE, from); }
+        for (index, times) in std::mem::take(&mut self.passed) { self.count_edge(index, times); }
     }
 
     fn helper(&mut self, op: &Op) {
         let helper = &self.block.helpers[op.imm as usize];
         for slot in (0..SLOTS).filter(|slot| helper.writes >> slot & 1 != 0) { self.vacate_slot(slot); }
         debug_assert!(self.waiting.is_empty());
+        self.catch_up();
         self.set_slot_all(PC, self.pc);
         let following = self.block.ops[self.i + 1];
         let (next_pc, next_mode) = match following.code {
             Code::Insn => (following.imm, self.mode),
             Code::Jump if following.c as u64 != KEEP_MODE => (following.imm, Some(following.c as u64)),
             Code::Jump => (following.imm, None),
-            _ => unreachable!("Helper followed by JumpTo should have been rejected"),
+            _ => unreachable!("`supported` rejects any other operation behind a helper"),
         };
         let failed = self.block.insns - (self.done - 1);
         let done_refund = self.block.insns - self.done;
@@ -2543,20 +2814,27 @@ impl Gen<'_> {
         }
     }
 
-    fn heap_call(&mut self, op: &Op) {
-        let call = self.known(op.b).expect("the lifter names the allocation function");
+    fn serve(&mut self, op: &Op) {
+        let call = self.known(op.b).expect("the lifter names the function");
         debug_assert!(self.waiting.is_empty());
+        self.catch_up();
+        self.check_registers(self.pc, self.i, false);
         self.set_slot_all(PC, self.pc);
-        self.a.constant(RAX, call);
+        self.a.constant(RAX, &self.opts.calls[call as usize] as *const ServePlan as u64);
         self.a.lea(64, RDX, mem(R15, 1));
-        self.a.call_at(self.vt.heap);
+        self.a.call_at(self.vt.serve);
         self.a.test(32, Rm::R(RAX), RAX);
-        let unusual = self.a.label();
-        let split = self.a.label();
-        self.a.jump_if(Cond::NotEqual, unusual);
+        let (rest, unusual, split) = (self.a.label(), self.a.label(), self.a.label());
+        self.a.jump_if(Cond::NotEqual, rest);
+        self.check_result();
+        self.a.jump_at(self.vt.dispatch);
+        self.a.bind(rest);
+        self.a.alu_imm(Alu::Cmp, 32, Rm::R(RAX), 1);
+        self.a.jump_if(Cond::Equal, unusual);
         self.check_agreement(PC, split);
         self.check_agreement(self.opts.sp, split);
         if self.opts.has_modes { self.check_agreement(MODE, split); }
+        self.check_result();
         self.a.jump_at(self.vt.dispatch);
         self.a.bind(split);
         self.a.constant(RDX, 0);
@@ -2776,14 +3054,22 @@ impl Gen<'_> {
         self.opts.size != WINDOW_32 || self.info.widths[val as usize] > 32
     }
 
-    // Check the address in host register `addr`, which holds the value `val`
-    fn bounds_check(&mut self, addr: u8, val: Val, slow: Label) {
-        if !self.needs_bounds(val) { return; }
-        match i32::try_from(self.opts.size - 8) {
-            Ok(limit) => self.a.alu_imm(Alu::Cmp, 64, Rm::R(addr), limit),
-            Err(_) => self.a.alu(Alu::Cmp, 64, addr, self.slot(LIMIT)),
+    // Bring the place of the address in RAX, which is the value `val`, into the
+    // register that this returns. Jumps to `slow` if it lies outside of memory.
+    fn place(&mut self, val: Val, slow: Label) -> u8 {
+        if self.opts.entries > 0 {
+            // The tables of all lanes are equal
+            emit_lookup(&mut self.a, self.opts, RAX, RDX, slow);
+            return RDX;
         }
-        self.a.jump_if(Cond::Above, slow);
+        if self.needs_bounds(val) {
+            match i32::try_from(self.opts.size - 8) {
+                Ok(limit) => self.a.alu_imm(Alu::Cmp, 64, Rm::R(RAX), limit),
+                Err(_) => self.a.alu(Alu::Cmp, 64, RAX, self.slot(LIMIT)),
+            }
+            self.a.jump_if(Cond::Above, slow);
+        }
+        RAX
     }
 
     fn load(&mut self, op: &Op) {
@@ -2796,14 +3082,14 @@ impl Gen<'_> {
         let target = self.target(op.a);
         let exit = self.retry();
         let (divergent, check) = self.aim(op.a, target);
-        self.bounds_check(RAX, op.a, slow);
+        let place = self.place(op.a, slow);
         if w == 64 {
             self.a.test_imm(8, Rm::R(RAX), 7);
             self.a.jump_if(Cond::NotEqual, slow);
-            self.a.vload(true, Y_TEMP, indexed(R13, RAX, 4, 0));
+            self.a.vload(true, Y_TEMP, indexed(R13, place, 4, 0));
             self.a.vptest(true, Y_TEMP, Rm::At(self.vt.readable));
             self.a.jump_if(Cond::AboveEqual, slow);
-            self.a.vload(true, dst, indexed(R12, RAX, 4, 0));
+            self.a.vload(true, dst, indexed(R12, place, 4, 0));
         } else {
             let size = w as i32 / 8;
             let idx = w.trailing_zeros() as usize - 3;
@@ -2813,7 +3099,7 @@ impl Gen<'_> {
                 self.a.alu_imm(Alu::Cmp, 32, Rm::R(RCX), 8 - size);
                 self.a.jump_if(Cond::Above, slow);
             }
-            self.a.mov(RDX, RAX);
+            if place != RDX { self.a.mov(RDX, place); }
             self.a.alu(Alu::Sub, 64, RDX, Rm::R(RCX));
             self.a.shift_imm(Shift::Shl, 32, Rm::R(RCX), 6);
             self.a.lea(64, R9, Rm::At(self.vt.narrow_load[idx]));
@@ -2826,9 +3112,10 @@ impl Gen<'_> {
             if extend != 0 { self.sign_extend(dst, dst, w, extend, true); }
         }
         self.a.bind(back);
-        self.cold.push(Cold::LoadUniform { slow, back, dst, w, extend, wide: op.imm, exit, check });
+        let kind = carrying_kind(self.block, self.i, self.opts);
+        self.cold.push(Cold::LoadUniform { slow, back, dst, w, extend, kind, exit, check });
         if let Some(path) = divergent {
-            self.cold.push(Cold::LoadDivergent { path, back, dst, w, extend, wide: op.imm, exit });
+            self.cold.push(Cold::LoadDivergent { path, back, dst, w, extend, kind, exit });
         }
         self.define_y(dst, MaskKind::None);
     }
@@ -2840,15 +3127,27 @@ impl Gen<'_> {
         let target = self.target(op.a);
         let exit = self.retry();
         let (divergent, check) = self.aim(op.a, target);
-        self.bounds_check(RAX, op.a, slow);
+        let place = self.place(op.a, slow);
         if w == 64 {
             self.a.test_imm(8, Rm::R(RAX), 7);
             self.a.jump_if(Cond::NotEqual, slow);
-            self.a.vload(true, Y_TEMP, indexed(R13, RAX, 4, 0));
-            self.a.vop(true, 0xEF, Y_TEMP, Y_TEMP, Rm::At(self.vt.writable));
-            self.a.vptest(true, Y_TEMP, Rm::R(Y_TEMP));
-            self.a.jump_if(Cond::NotEqual, slow);
-            self.a.vstore(true, indexed(R12, RAX, 4, 0), val_y);
+            let perms = indexed(R13, place, 4, 0);
+            self.a.vload(true, Y_TEMP, perms);
+            if self.opts.forgets {
+                // Every other store to the stack is the first one to its word in a new
+                // frame. So this accepts written and fresh words without a branch
+                // between them, and all of them are written afterwards.
+                self.a.vop(true, 0xF8, Y_TEMP, Y_TEMP, Rm::At(self.vt.writable));
+                self.a.vptest(true, Y_TEMP, Rm::At(self.vt.not_fresh));
+                self.a.jump_if(Cond::NotEqual, slow);
+                self.a.vload(true, Y_TEMP, Rm::At(self.vt.writable));
+                self.a.vstore(true, perms, Y_TEMP);
+            } else {
+                self.a.vop(true, 0xEF, Y_TEMP, Y_TEMP, Rm::At(self.vt.writable));
+                self.a.vptest(true, Y_TEMP, Rm::R(Y_TEMP));
+                self.a.jump_if(Cond::NotEqual, slow);
+            }
+            self.a.vstore(true, indexed(R12, place, 4, 0), val_y);
         } else {
             let size = w as i32 / 8;
             let idx = w.trailing_zeros() as usize - 3;
@@ -2858,7 +3157,7 @@ impl Gen<'_> {
                 self.a.alu_imm(Alu::Cmp, 32, Rm::R(RCX), 8 - size);
                 self.a.jump_if(Cond::Above, slow);
             }
-            self.a.mov(RDX, RAX);
+            if place != RDX { self.a.mov(RDX, place); }
             self.a.alu(Alu::Sub, 64, RDX, Rm::R(RCX));
             self.a.shift_imm(Shift::Shl, 32, Rm::R(RCX), 6);
             self.a.lea(64, R9, Rm::At(self.vt.narrow_store[idx]));
@@ -2883,11 +3182,106 @@ impl Gen<'_> {
         }
     }
 
+    // ---- Register coverage ----
+
+    // General registers that the operations before `end` wrote and in which the
+    // lanes may differ. A copy of another register says nothing new.
+    fn written(&self, end: usize) -> u32 {
+        let mut last = [NO_OPERAND; 32];
+        let mut unknown = 0u32;
+        for op in &self.block.ops[..end] {
+            if op.code == Code::Set && op.imm < 32 {
+                last[op.imm as usize] = op.a;
+                unknown &= !(1 << op.imm);
+            } else if op.code == Code::Helper {
+                unknown |= self.block.helpers[op.imm as usize].writes as u32;
+            }
+        }
+        for slot in 0..32 {
+            let val = last[slot];
+            if val == NO_OPERAND || unknown >> slot & 1 != 0 || last[..slot].contains(&val) { continue; }
+            let op = &self.block.ops[val as usize];
+            let copy = op.code == Code::Get && op.imm < 32;
+            if !copy && self.uniform[val as usize].is_none() { unknown |= 1 << slot; }
+        }
+        unknown & !(1 << self.opts.sp)
+    }
+
+    // Note the addresses to which the calls in this block return
+    fn note_returns(&mut self) {
+        let Some(differ) = &mut self.differ else { return };
+        let link = self.opts.arch.abi().link;
+        for op in &self.block.ops {
+            let val = match op.code {
+                Code::Set if Some(op.imm as usize) == link => op.a,
+                Code::Store if link.is_none() && matches!(self.uniform[op.a as usize], Some(Uniform::Sp { .. })) => op.b,
+                _ => continue,
+            };
+            let source = &self.block.ops[val as usize];
+            if source.code == Code::Const { differ.returns_to(source.imm); }
+        }
+    }
+
+    // Look at the result of a served call. The lanes stand behind it.
+    fn check_result(&mut self) {
+        if self.differ.is_none() { return; }
+        let result = self.opts.arch.abi().result;
+        let row = self.slot(result);
+        self.a.vpbroadcastq(Y_TEMP, row);
+        self.a.vop(true, 0xEF, Y_TEMP, Y_TEMP, row);
+        self.a.vptest(true, Y_TEMP, Rm::R(Y_TEMP));
+        let same = self.a.label();
+        self.a.jump_if(Cond::Equal, same);
+        self.a.mov(RDI, RBP);
+        self.a.constant(RSI, result as u64);
+        self.a.constant(RAX, differ::served as *const () as u64);
+        self.a.call_rm(Rm::R(RAX));
+        self.a.vop(true, 0xEF, Y_ZERO, Y_ZERO, Rm::R(Y_ZERO));
+        self.a.bind(same);
+    }
+
+    // Look for registers in which the lanes differ. All registers have their final
+    // values in the slots, and no value of the block has another use. Nothing but
+    // R8 and the stack survives this.
+    fn check_registers(&mut self, pc: u64, end: usize, jumps: bool) {
+        if self.differ.is_none() { return; }
+        let slots = self.written(end);
+        if slots == 0 { return; }
+        let Some(differ) = &mut self.differ else { return };
+        let check = differ.check(pc ^ self.block.mode << 48, Site::Exit, slots, jumps);
+        for (n, slot) in (0..32).filter(|slot| slots >> slot & 1 != 0).enumerate() {
+            let row = self.slot(slot);
+            let differences = if n == 0 { Y_TEMP } else { Y_TEMP2 };
+            self.a.vpbroadcastq(differences, row);
+            self.a.vop(true, 0xEF, differences, differences, row);
+            if n > 0 { self.a.vop(true, 0xEB, Y_TEMP, Y_TEMP, Rm::R(Y_TEMP2)); }
+        }
+        self.a.vptest(true, Y_TEMP, Rm::R(Y_TEMP));
+        let (at, back) = (self.a.label(), self.a.label());
+        self.a.jump_if(Cond::NotEqual, at);
+        self.a.bind(back);
+        self.cold.push(Cold::Differ { at, back, check, jumps });
+    }
+
     // ---- Edges & Control flow ----
 
-    fn count_edge(&mut self, index: usize) {
+    // The main path goes along an edge
+    fn pass_edge(&mut self, index: usize) {
+        if self.single.is_none() { return self.count_edge(index, 1); }
+        match self.passed.iter_mut().find(|(other, times)| *other == index && *times < 127) {
+            Some((_, times)) => *times += 1,
+            None => self.passed.push((index, 1)),
+        }
+    }
+
+    // The counters go down to -128 and stay there, in several steps or in one
+    fn count_edge(&mut self, index: usize, times: u8) {
         let row = mem(RBP, ROW_COUNTS_OFFSET + (index * LANES) as i32);
-        self.count_row(row, Some(index), Rm::At(self.vt.minus_one));
+        let step = match times {
+            1 => Rm::At(self.vt.minus_one),
+            _ => self.const_u64(u64::from_ne_bytes([times.wrapping_neg(); 8])),
+        };
+        self.count_row(row, Some(index), step);
     }
 
     // Count an equality test for each lane whose gate is open. The lanes may
@@ -2944,7 +3338,8 @@ impl Gen<'_> {
         self.a.jump_at(0);
     }
 
-    fn finish_exit(&mut self, pc: u64, mode: Option<u64>, sp_check: bool, mode_check: bool) {
+    fn finish_exit(&mut self, pc: u64, mode: Option<u64>, sp_check: bool, mode_check: bool, (from, end): (u64, usize)) {
+        self.check_registers(from, end, false);
         let sp_split = sp_check.then(|| self.a.label());
         let mode_split = (mode_check && mode.is_none() && self.opts.has_modes).then(|| self.a.label());
         if let Some(lbl) = sp_split { self.check_agreement(self.opts.sp, lbl); }
@@ -2972,7 +3367,7 @@ impl Gen<'_> {
         let edge = |to| reports.then(|| branch_index(self.pc, to));
         let (taken, passed) = (edge(op.imm), edge(next));
         if self.known(op.a) == Some(0) {
-            if let Some(index) = passed { self.count_edge(index); }
+            if let Some(index) = passed { self.pass_edge(index); }
             return;
         }
         let following = self.block.ops.get(self.i + 1).copied();
@@ -3002,14 +3397,15 @@ impl Gen<'_> {
             _ => self.mode,
         };
         let changes = taken_mode != self.mode;
+        let later = Unwritten::at(self.block, self.i, self.opts);
         self.cold.push(Cold::Branch {
             at, from: self.pc, target: op.imm, not_taken,
             taken_mode, not_taken_mode, changes, edge: taken, is_branch,
             mask_reg, inverted, at_end,
             sp_check: self.sp_may_diverge, mode_check: self.mode_may_diverge,
-            exit, retry,
+            exit, retry, later, index: self.i as u32,
         });
-        if let Some(index) = passed { self.count_edge(index); }
+        if let Some(index) = passed { self.pass_edge(index); }
     }
 
     fn jump(&mut self, op: &Op) {
@@ -3017,12 +3413,18 @@ impl Gen<'_> {
         if let Some(m) = mode {
             if self.mode != Some(m) { self.set_slot_all(MODE, m); }
         }
-        self.finish_exit(op.imm, mode, self.sp_may_diverge, self.mode_may_diverge);
+        self.catch_up();
+        self.finish_exit(op.imm, mode, self.sp_may_diverge, self.mode_may_diverge, (self.pc, self.i));
     }
 
     // ---- Rare cases ----
 
     fn settle(&mut self, exit: Exit) {
+        if let Some(from) = exit.source { self.set_slot_all(JUMP_SOURCE, from); }
+        for at in exit.counts.0..exit.counts.1 {
+            let (index, times) = self.counts[at as usize];
+            self.count_edge(index, times);
+        }
         let (start, end) = (exit.start as usize, exit.end as usize);
         let mut pushed = 0i32;
         for at in start..end {
@@ -3063,19 +3465,54 @@ impl Gen<'_> {
         self.leave(Reason::Interpret);
     }
 
+    // The block ends early in all lanes, so it will not write `slots` after all.
+    // If it noted itself at its start, it already called them defined.
+    fn keep_unwritten(&mut self, slots: Unwritten) {
+        if !slots.any() { return; }
+        let done = self.a.label();
+        self.a.alu(Alu::Cmp, 64, R15, self.slot(RUN_BUDGET));
+        self.a.jump_if(Cond::NotEqual, done);
+        self.a.constant(RAX, &**self.block as *const Block as u64);
+        self.a.alu_store(Alu::Cmp, 64, self.slot(RUN_BLOCK), RAX);
+        self.a.jump_if(Cond::NotEqual, done);
+        for source in slots.sources(self.block, self.opts.sp) {
+            self.a.vload(true, Y_TEMP, self.slot(source.from));
+            // One slot is enough here, so a shift will do for a turn
+            let (name, slot) = ((source.slots.trailing_zeros() as u8 + source.turn) % 64, source.slots.trailing_zeros() as u8);
+            if name > slot { self.a.vshift(true, Shift::Shr, 64, Y_TEMP, Y_TEMP, name - slot); }
+            if name < slot { self.a.vshift(true, Shift::Shl, 64, Y_TEMP, Y_TEMP, slot - name); }
+            let mask = self.const_u64(source.slots);
+            self.a.vop(true, 0xDB, Y_TEMP, Y_TEMP, mask);
+            self.a.vop(true, 0xEB, Y_TEMP, Y_TEMP, self.slot(LIVE + source.half));
+            self.a.vstore(true, self.slot(LIVE + source.half), Y_TEMP);
+            // The next block finds out whether anything is left
+            self.a.alu_imm(Alu::Or, 8, self.slot(GROUP_TAINTED), source.flag() as i32);
+        }
+        // LIVE is exact again
+        self.a.store_imm(64, self.slot(RUN_BLOCK), 0);
+        self.a.bind(done);
+    }
+
     fn cold_code(&mut self, far: usize) {
-        // Taken branches still run often, and so do first visits of an edge. Only
-        // branches add edges to the list.
+        // Taken branches still run often, and so do first visits of an edge. Those of
+        // a chain lead away from its usual way.
+        let chain = self.single.is_some();
+        let near = |cold: &Cold| !chain && matches!(cold, Cold::Branch { .. });
         let count = self.cold.len();
         for at in 0..count {
-            if let Cold::Branch { .. } = self.cold[at] { self.rare_case(self.cold[at]); }
+            if near(&self.cold[at]) { self.rare_case(self.cold[at]); }
         }
         for at in 0..self.cold.len() {
             if let Cold::EdgeFirst { .. } = self.cold[at] { self.rare_case(self.cold[at]); }
         }
         self.a.split(far);
+        let first = self.cold.len();
         for at in 0..count {
-            if !matches!(self.cold[at], Cold::Branch { .. } | Cold::EdgeFirst { .. }) { self.rare_case(self.cold[at]); }
+            if !near(&self.cold[at]) && !matches!(self.cold[at], Cold::EdgeFirst { .. }) { self.rare_case(self.cold[at]); }
+        }
+        // Exits may add edges to the list, and checks of registers, as those above did
+        for at in count..self.cold.len() {
+            if at >= first || matches!(self.cold[at], Cold::Differ { .. }) { self.rare_case(self.cold[at]); }
         }
         self.mark_rare("link");
         for at in 0..self.links.len() {
@@ -3088,11 +3525,12 @@ impl Gen<'_> {
 
     fn rare_case(&mut self, cold: Cold) {
         match cold {
-            Cold::LoadUniform { slow, back, dst, w, extend, wide, exit, check } => {
+            Cold::LoadUniform { slow, back, dst, w, extend, kind, exit, check } => {
                 self.mark_rare("load");
                 self.a.bind(slow);
                 self.check_base(check);
-                self.a.constant(RDX, wide);
+                self.a.constant(RDX, kind);
+                if carries(kind) { self.a.constant(RCX, &**self.block as *const Block as u64); }
                 self.a.call_at(self.vt.load[w.trailing_zeros() as usize - 3]);
                 let failed = self.a.label();
                 self.a.jump_if(Cond::Below, failed);
@@ -3102,10 +3540,14 @@ impl Gen<'_> {
                 self.a.bind(failed);
                 self.give_up(exit);
             }
-            Cold::LoadDivergent { path, back, dst, w, extend, wide, exit } => {
+            Cold::LoadDivergent { path, back, dst, w, extend, kind, exit } => {
                 self.mark_rare("divergent load");
                 self.diverge(path);
-                self.a.constant(RDX, wide);
+                self.a.constant(RDX, kind);
+                if carries(kind) {
+                    self.a.constant(RCX, &**self.block as *const Block as u64);
+                    self.a.store(64, self.slot(ARGS + 2), RCX);
+                }
                 self.a.call_at(self.vt.load_each[w.trailing_zeros() as usize - 3]);
                 let failed = self.a.label();
                 self.a.jump_if(Cond::Below, failed);
@@ -3134,7 +3576,7 @@ impl Gen<'_> {
             }
             Cold::Branch {
                 at, from, target, not_taken, taken_mode, not_taken_mode, changes, edge,
-                is_branch, mask_reg, inverted, at_end, sp_check, mode_check, exit, retry,
+                is_branch, mask_reg, inverted, at_end, sp_check, mode_check, exit, retry, later, index,
             } => {
                 self.mark_rare("exit of the block");
                 self.a.bind(at);
@@ -3147,10 +3589,11 @@ impl Gen<'_> {
                     self.a.jump_if(Cond::NotEqual, split);
                 }
                 // All four lanes took the branch
+                self.keep_unwritten(later);
                 self.settle(exit);
                 if let (true, Some(m)) = (changes, taken_mode) { self.set_slot_all(MODE, m); }
-                if let Some(index) = edge { self.count_edge(index); }
-                self.finish_exit(target, taken_mode, sp_check, mode_check);
+                if let Some(index) = edge { self.count_edge(index, 1); }
+                self.finish_exit(target, taken_mode, sp_check, mode_check, (from, index as usize));
 
                 // Lanes disagreed
                 self.a.bind(split);
@@ -3201,6 +3644,14 @@ impl Gen<'_> {
                 self.a.bind(at);
                 self.give_up(retry);
             }
+            Cold::Follow { at, target, from, exit, sp_check, mode_check, later } => {
+                self.mark_rare("exit of a chain");
+                self.a.bind(at);
+                self.keep_unwritten(later);
+                // The jump itself becomes the last one
+                self.settle(Exit { source: None, ..exit });
+                self.depart(target, from, sp_check, mode_check);
+            }
             Cold::Helper { at, next_pc, fail_pc, next_mode, done_refund } => {
                 self.mark_rare("helper");
                 self.a.bind(at);
@@ -3231,6 +3682,17 @@ impl Gen<'_> {
                 self.a.bind(at);
                 self.a.call_at(self.vt.settle);
                 self.a.load(64, RAX, self.slot(FP_LOG));
+                self.a.jump(back);
+            }
+            Cold::Differ { at, back, check, jumps } => {
+                self.mark_rare("register coverage");
+                self.a.bind(at);
+                self.a.mov(RDI, RBP);
+                self.a.constant(RSI, check as u64);
+                self.a.constant(RAX, differ::visit as *const () as u64);
+                self.a.call_rm(Rm::R(RAX));
+                self.a.vop(true, 0xEF, Y_ZERO, Y_ZERO, Rm::R(Y_ZERO));
+                if jumps { self.a.load(64, R8, self.slot(PC)); }
                 self.a.jump(back);
             }
             Cold::EdgeFirst { at, back, index } => {
@@ -3278,6 +3740,12 @@ impl Gen<'_> {
     }
 }
 
+// The general registers but the stack pointer, as bits
+pub fn general(opts: &Options) -> u32 {
+    let count = match opts.arch { Arch::I386 => 8, Arch::X86_64 | Arch::Arm => 16, _ => 32 };
+    (((1u64 << count) - 1) as u32) & !(1 << opts.sp)
+}
+
 // ---- Vector Engine ----
 
 pub enum Turn {
@@ -3300,6 +3768,8 @@ pub struct VectorEngine {
     // Floating-point operations of all blocks, and the log of their operands
     parts: Vec<Box<FloatPart>>,
     log: Box<[[u64; 4]]>,
+    pub(crate) chains: Chains,
+    builder: Builder,
     // Instructions of all lanes that ran in vector code
     #[cfg(test)]
     pub executed: u64,
@@ -3310,6 +3780,7 @@ pub struct VectorEngine {
 impl VectorEngine {
     pub fn new(emu: &Emulator) -> Self {
         let mut opts = Options::new(emu);
+        opts.calls = ServePlan::all(opts.arch, opts.windows);
         let (thunks, vt) = write_vector_thunks(&mut opts, 0);
         let core = Core::new(&thunks);
         if profile::sampling() {
@@ -3318,7 +3789,7 @@ impl VectorEngine {
                 (vt.load[0], "vector thunk: slow load"), (vt.store[0], "vector thunk: slow store"),
                 (vt.load_each[0], "vector thunk: load each"), (vt.store_each[0], "vector thunk: store each"),
                 (vt.forget, "vector thunk: forget"), (vt.forget_each, "vector thunk: forget each"),
-                (vt.helper, "vector thunk: helper"), (vt.heap, "vector thunk: heap"), (vt.eval, "vector thunk: eval"),
+                (vt.helper, "vector thunk: helper"), (vt.serve, "vector thunk: served call"), (vt.eval, "vector thunk: eval"),
                 (vt.call, "vector thunk: call"), (vt.eval_float, "vector thunk: eval float"),
                 (vt.call_float, "vector thunk: call float"), (vt.settle, "vector thunk: flags"), (vt.dispatch, "vector thunk: dispatch"),
                 (thunks.len(), ""),
@@ -3338,6 +3809,8 @@ impl VectorEngine {
             work: Workspace::new(),
             parts: Vec::new(),
             log: vec![[0; 4]; LOG_SIZE / 32].into_boxed_slice(),
+            chains: Chains::new(),
+            builder: Builder::new(emu.arch.register_bits()),
             #[cfg(test)]
             executed: 0,
             #[cfg(test)]
@@ -3359,7 +3832,7 @@ impl VectorEngine {
         (emu.memory.code_version, if self.opts.has_modes { 0 } else { emu.regs.get(MODE) })
     }
 
-    fn translate(&mut self, emu: &mut Emulator) -> Result<Found, EmuExit> {
+    fn translate(&mut self, emu: &mut Emulator, differ: Option<&mut Differ>) -> Result<Found, EmuExit> {
         let (version, key) = (self.version(emu), (emu.pc(), emu.regs.get(MODE)));
         if let Some(found) = self.core.find(version, key) { return Ok(found); }
         debug_assert!(emu.joins.is_none());
@@ -3370,24 +3843,63 @@ impl VectorEngine {
         if self.core.needs_reset() {
             self.core.reset();
             self.parts.clear();
+            self.chains.clear();
         }
-        let mut entry = Entry { code: 0, body: 0, graph: Cell::new(0), block: block.clone(), table: None };
+        let mut entry = Entry { code: 0, body: 0, graph: Cell::new(0), block: block.clone() };
         profile::amount(Amount::Blocks, 1);
         profile::amount(Amount::Instructions, block.insns as u64);
         profile::amount(Amount::Operations, block.ops.len() as u64);
-        let table = self.opts.watch_taint.then(|| written_table(&block));
-        let table_addr = table.as_ref().map_or(0, |t| t.as_ptr().wrapping_add(1) as u64);
-        if let Some(unit) = compile(&mut self.work, &block, &self.opts, &self.vt, &mut self.pool, self.core.next(), self.core.links.len(), table_addr) {
+        if let Some(unit) = compile(&mut self.work, &block, &self.opts, &self.vt, &mut self.pool, self.core.next(), self.core.links.len(), None, differ) {
             let _scope = profile::scope(Activity::Install);
             let at = self.core.install(&self.work.a, &self.work.links, unit.cold, &mut self.work.marks, "vector code");
             entry.code = self.core.exec(at);
-            entry.table = table;
             self.parts.append(&mut self.work.parts);
         }
         Ok(self.core.caches.entry(version).or_insert_with(Cache::new).add(key, entry))
     }
 
-    pub fn run(&mut self, lanes: &mut [Emulator]) -> Turn {
+    // The watched run has ended. After the last one, translate the chain, and lead
+    // every jump to its first block there.
+    fn finish_chain(&mut self) {
+        let Some(path) = self.chains.agree() else { return };
+        if self.core.needs_reset() { return; }
+        let Some(cache) = self.core.caches.get_mut(&path.version) else { return };
+        let Some(found) = cache.found(&path.head) else { return };
+        let head = path.head;
+        // SAFETY: nothing translates before the end of this function
+        let entry = unsafe { found.entry() };
+        let block = {
+            let _scope = profile::scope(Activity::Graph);
+            Arc::new(path.join(&mut self.builder, self.opts.word))
+        };
+        let single = (entry.code - self.core.pages.exec as u64) as usize;
+        let (place, link) = (self.core.next(), self.core.links.len());
+        let Some(unit) = compile(&mut self.work, &block, &self.opts, &self.vt, &mut self.pool, place, link, Some(single), None) else { return };
+        let _scope = profile::scope(Activity::Install);
+        let at = self.core.install(&self.work.a, &self.work.links, unit.cold, &mut self.work.marks, "vector code");
+        self.parts.append(&mut self.work.parts);
+        self.chains.kept.push(block);
+        profile::amount(Amount::Graphs, 1);
+        entry.graph.set(self.core.exec(at));
+        self.core.redirect(single, at);
+        found.announce(table_key(&self.opts, head.0, head.1), entry.best());
+    }
+
+    // The lanes ran `done` instructions from the start of the watched block, and went
+    // on together
+    fn watch(&mut self, block: &Arc<Block>, done: u64, lane: &Emulator) {
+        let next = (lane.pc(), lane.regs.get(MODE));
+        let Some(path) = &mut self.chains.path else { return };
+        let cache = self.core.caches.get(&path.version);
+        let entry = |key: Key| cache.and_then(|cache| cache.entries.get(&key));
+        let mut steps = Vec::new();
+        let more = retrace(&|key| entry(key).map(|entry| entry.block.clone()), block, done as u32, next, &mut steps)
+            && path.add(steps, done as u32, next);
+        let chained = next != path.head && entry(next).is_some_and(|entry| entry.graph.get() != 0);
+        if !more || chained { self.finish_chain(); }
+    }
+
+    pub fn run(&mut self, lanes: &mut [Emulator], mut differ: Option<&mut Differ>) -> Turn {
         debug_assert_eq!(lanes.len(), LANES);
         let _scope = profile::scope(Activity::Engine);
         if lanes[0].coverage.mode == Mode::Trace { return Turn::Stuck; }
@@ -3395,28 +3907,32 @@ impl VectorEngine {
         let enter: Enter = unsafe { std::mem::transmute(self.core.pages.exec.add(self.vt.enter)) };
         let layout = lanes[0].memory.layout();
         let slots = lanes[0].regs.base;
+        // Generated code uses the pointer only while nothing here uses `differ`
+        lanes[0].regs.set(DIFFER, differ.as_deref_mut().map_or(0, |differ| differ as *mut Differ as u64));
         let mut waiting: Option<((u64, u64), u64, usize)> = None;
+        // The last call may have returned in the middle of a way
+        self.finish_chain();
         let start = self.log.as_ptr() as u64;
         for (lane, val) in [start, start + LOG_LIMIT as u64, start].into_iter().enumerate() { lanes[lane].regs.set(FP_LOG, val); }
 
         loop {
-            let left = lanes.iter().map(|l| l.next_event.saturating_sub(l.instret)).min().unwrap().min(MAX_BUDGET);
-            if left == 0 { return Turn::Stuck; }
+            let event = lanes.iter().map(|l| l.next_event.saturating_sub(l.instret)).min().unwrap().min(MAX_BUDGET);
+            if event == 0 { return Turn::Stuck; }
 
             let version = self.version(&lanes[0]);
-            let Ok(found) = self.translate(&mut lanes[0]) else { return Turn::Stuck; };
+            let Ok(found) = self.translate(&mut lanes[0], differ.as_deref_mut()) else { return Turn::Stuck; };
             // SAFETY: the next translation belongs to the next round
             let entry = unsafe { found.entry() };
             if entry.code == 0 { return Turn::Stuck; }
 
-            let table = found.announce(table_key(&self.opts, lanes[0].pc(), lanes[0].regs.get(MODE)), entry.code);
+            let table = found.announce(table_key(&self.opts, lanes[0].pc(), lanes[0].regs.get(MODE)), entry.best());
             if let Some((from, generation, at)) = waiting.take() {
                 #[cfg(test)]
                 let patch = !self.opts.stress;
                 #[cfg(not(test))]
                 let patch = true;
                 if patch && (from, generation) == (version, self.core.generation) {
-                    self.core.patch(at, (entry.code - self.core.pages.exec as u64) as usize);
+                    self.core.patch(at, (entry.best() - self.core.pages.exec as u64) as usize);
                 }
             }
             #[cfg(test)]
@@ -3426,39 +3942,49 @@ impl VectorEngine {
 
             let block = &entry.block;
             let watched = self.opts.watch_taint;
-            if left < block.insns as u64 { return Turn::Stuck; }
+            let insns = block.insns as u64;
+            if event < insns { return Turn::Stuck; }
+            // A chain keeps registers out of their slots where register coverage looks
+            let sampling = differ.is_none();
+            if sampling && self.chains.path.is_none() && self.chains.countdown < insns {
+                self.chains.hit(version, (lanes[0].pc(), lanes[0].regs.get(MODE)));
+                if entry.graph.get() != 0 { self.chains.path = None; }
+            }
+            let watching = self.chains.path.is_some();
+            let (code, left) = if watching { (entry.code, insns) } else { (entry.best(), if sampling { event.min(self.chains.countdown.max(insns)) } else { event }) };
             if lanes.iter().any(|l| l.taint.any() && (l.taint.overlaps(block.reads) || !watched)) {
                 return Turn::Stuck;
             }
 
-            let mut any_tainted = false;
+            let mut tainted = 0;
             let mut bases = [0u64; LANES];
             for (k, lane) in lanes.iter_mut().enumerate() {
                 lane.publish_taint();
-                any_tainted |= lane.taint.any();
-                lane.regs.set(RUN_TABLE, 0);
+                tainted |= lane.regs.get(TAINTED);
+                lane.regs.set(RUN_BLOCK, 0);
                 lane.regs.set(TABLE, table);
                 let source = lane.jump_source;
                 lane.regs.set(JUMP_SOURCE, source);
                 bases[k] = lane.instret;
                 lane.budget_end = lane.instret.wrapping_add(left);
             }
-            lanes[0].regs.set(GROUP_TAINTED, any_tainted as u64);
+            lanes[0].regs.set(GROUP_TAINTED, tainted);
             // SAFETY: `slots` leads to the registers of the lanes, and the log is valid
             let same = unsafe { share_env(slots) };
             debug_assert!(same, "the group checks the settings before it calls");
 
             let Pair { first, second } = {
                 let _scope = profile::scope(Activity::Vector);
-                enter(entry.code, slots, layout.contents, layout.permissions, left as i64)
+                enter(code, slots, layout.contents, layout.permissions, left as i64)
             };
 
             // SAFETY: as above
             unsafe { settle_flags(slots); }
             let spent = (left as i64).wrapping_sub(lanes[0].regs.get(BUDGET) as i64) as u64;
-            let run_table = lanes[0].regs.get(RUN_TABLE);
-            let run_start = lanes[0].regs.get(RUN_START);
+            let run_block = lanes[0].regs.get(RUN_BLOCK);
+            let run_budget = lanes[0].regs.get(RUN_BUDGET);
             let reason = Reason::from(first);
+            self.chains.countdown = self.chains.countdown.saturating_sub(spent);
 
             if reason == Reason::Helpers {
                 let mut total_instrs = 0u64;
@@ -3473,10 +3999,7 @@ impl VectorEngine {
                     total_instrs += lane_spent;
                     lane.jump_source = lane.regs.get(JUMP_SOURCE);
                     lane.instret = bases[k] + lane_spent;
-                    if watched {
-                        lane.regs.set(RUN_TABLE, run_table);
-                        lane.regs.set(RUN_START, run_start);
-                    }
+                    // Every lane already has its own record of the block
                     lane.leave_code(watched);
                     if status == 1 {
                         if !is_heap { lane.set_pc(fail_pc); }
@@ -3496,8 +4019,8 @@ impl VectorEngine {
                 lane.jump_source = lane.regs.get(JUMP_SOURCE);
                 lane.instret = bases[k] + spent;
                 if watched {
-                    lane.regs.set(RUN_TABLE, run_table);
-                    lane.regs.set(RUN_START, run_start);
+                    lane.regs.set(RUN_BLOCK, run_block);
+                    lane.regs.set(RUN_BUDGET, run_budget);
                 }
                 lane.leave_code(watched);
             }
@@ -3509,6 +4032,7 @@ impl VectorEngine {
                 Reason::Link => {
                     let link = self.core.links[second as usize];
                     for lane in lanes.iter_mut() { lane.set_pc(link.pc); }
+                    if watching { self.watch(&entry.block, spent, &lanes[0]); }
                     waiting = Some((version, self.core.generation, link.at));
                     #[cfg(test)]
                     if self.opts.stress {
@@ -3527,23 +4051,35 @@ impl VectorEngine {
                     }) {
                         return Turn::Split;
                     }
+                    if watching { self.watch(&entry.block, spent, &lanes[0]); }
                 }
                 Reason::Split => {
+                    if let (Some(differ), 1 | 2) = (differ, second) {
+                        // SAFETY: `slots` leads to the registers of the lanes
+                        unsafe { differ.look_at(slots, lanes[0].regs.get(EXIT_ARG), Site::Split, general(&self.opts)); }
+                    }
                     if self.opts.edges {
                         let from = lanes[0].regs.get(EXIT_ARG);
                         if second == 1 {
-                            for lane in lanes.iter_mut() { lane.coverage.branch(from, lane.pc()); }
+                            // Mostly two targets, and each lookup takes a lock
+                            let mut last = (lanes[0].pc(), branch_index(from, lanes[0].pc()));
+                            for lane in lanes.iter_mut() {
+                                if lane.pc() != last.0 { last = (lane.pc(), branch_index(from, lane.pc())); }
+                                lane.coverage.hit(last.1);
+                            }
                         } else if second == 2 {
                             for lane in lanes.iter_mut() { lane.coverage.edge(from, lane.pc()); }
                         }
                     }
                     return Turn::Split;
                 }
+                // Only the engine's own limit ended
+                Reason::Budget if left < event => if watching { self.watch(&entry.block, spent, &lanes[0]); },
                 Reason::Budget | Reason::Interpret => return Turn::Stuck,
                 Reason::Stop => {
                     let stop = Stop::from(second);
                     let exits = std::array::from_fn(|k| {
-                        Some(Emulator::stopped(stop, lanes[k].pc(), lanes[k].regs.get(EXIT_ARG)))
+                        Some(lanes[k].stopped(stop, lanes[k].pc(), lanes[k].regs.get(EXIT_ARG)))
                     });
                     return Turn::Exits(exits);
                 }
@@ -3556,46 +4092,85 @@ impl VectorEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arch::Arch;
     use crate::coverage::Mode;
     use crate::emu::EngineKind;
     use crate::il::{mask, Builder};
     use crate::jit::group::Group;
-    use crate::mmu::{Perm, PermBit, UninitMode, VirtAddr};
+    use crate::jit::runtime::{CARRIES, RED_ZONE, WAIT_PC, WAIT_SP};
+    use crate::jit::Engine;
+    use crate::mmu::{Mmu, Perm, PermBit, UninitMode, VirtAddr};
     use crate::riscv::Register;
     use crate::state::MXCSR_DEFAULT;
     use nightcrawler::Rng;
 
-    // Compile one synthetic IL block with `vector::compile`, run it across four
-    // lanes, and return the exit reason.
-    fn run_block(block: &Arc<Block>, lanes: &mut [Emulator]) -> Reason {
-        let mut opts = Options::new(&lanes[0]);
-        let (thunks, vt) = write_vector_thunks(&mut opts, 0);
-        let mut core = Core::new(&thunks);
-        let mut work = Workspace::new();
-        let unit = compile(&mut work, block, &opts, &vt, &mut Pool::new(&core, vt.pool), core.next(), 0, 0).expect("block must compile");
-        let at = core.install(&work.a, &work.links, unit.cold, &mut work.marks, "test");
-        let code = core.exec(at);
-        for lane in lanes.iter_mut() {
-            prepare_slots(lane);
-            lane.publish_taint();
-            lane.regs.set(RUN_TABLE, 0);
-            lane.budget_end = lane.instret + 100;
-        }
-        lanes[0].regs.set(GROUP_TAINTED, 0);
-        let log = vec![[0u64; 4]; LOG_SIZE / 32];
-        let start = log.as_ptr() as u64;
-        // Half of the blocks find the log full after its first entry
-        let limit = if block.ops.len() % 2 == 0 { start } else { start + LOG_LIMIT as u64 };
-        for (lane, val) in [start, limit, start].into_iter().enumerate() { lanes[lane].regs.set(FP_LOG, val); }
-        let slots = lanes[0].regs.base;
-        assert!(unsafe { share_env(slots) });
-        let enter: Enter = unsafe { std::mem::transmute(core.pages.exec.add(vt.enter)) };
-        let layout = lanes[0].memory.layout();
-        let Pair { first, .. } = enter(code, slots, layout.contents, layout.permissions, 100);
-        unsafe { settle_flags(slots); }
-        Reason::from(first)
+    const UNINIT_MODES: [UninitMode; 4] = [UninitMode::Off, UninitMode::Word, UninitMode::Precise, UninitMode::Strict];
+
+    // Places in two pieces of scattered memory where kernels live. The first one would
+    // share an entry of the lookup table with the window from address 0 on.
+    const HIGH: [u64; 2] = [0xFFFF_8880_0000_0100, 0xFFFF_FFFF_8100_0100];
+
+    // A guest with a window from address 0 on, or one with scattered memory too
+    fn guest(scattered: bool, uninit: UninitMode) -> Emulator {
+        if !scattered { return Emulator::new(Arch::Riscv64, 1 << 20, uninit); }
+        let pieces = HIGH.map(|at| at as usize / FAR_PIECE);
+        Emulator::over(Arch::Riscv64, Mmu::scattered(1 << 20, &pieces, uninit).unwrap())
     }
+
+    // New memory without contents, in the heap or at one of the high places
+    fn fresh(emu: &mut Emulator, scattered: bool, place: usize, size: usize) -> u64 {
+        if !scattered { return emu.memory.alloc(size).unwrap().0 as u64; }
+        let fresh = Perm(PermBit::Write as u8 | PermBit::ReadAfterWrite as u8);
+        emu.memory.map(VirtAddr(HIGH[place] as usize), size, &[], fresh).unwrap();
+        HIGH[place]
+    }
+
+    // The vector code of one synthetic IL block
+    struct Compiled {
+        core: Core,
+        vt: VecThunks,
+        code: u64,
+        limit: u64,
+        // The code refers to both
+        _work: Workspace,
+        _block: Arc<Block>,
+    }
+
+    impl Compiled {
+        fn new(block: &Arc<Block>, lane: &Emulator) -> Self {
+            let mut opts = Options::new(lane);
+            let (thunks, vt) = write_vector_thunks(&mut opts, 0);
+            let mut core = Core::new(&thunks);
+            let mut work = Workspace::new();
+            let unit = compile(&mut work, block, &opts, &vt, &mut Pool::new(&core, vt.pool), core.next(), 0, None, None).expect("block must compile");
+            let at = core.install(&work.a, &work.links, unit.cold, &mut work.marks, "test");
+            // Half of the blocks find the log full after its first entry
+            let limit = if block.ops.len() % 2 == 0 { 0 } else { LOG_LIMIT as u64 };
+            Self { code: core.exec(at), core, vt, limit, _work: work, _block: block.clone() }
+        }
+
+        // Run the block across four lanes, and return the reason of its exit
+        fn run(&self, lanes: &mut [Emulator]) -> Reason {
+            for lane in lanes.iter_mut() {
+                prepare_slots(lane);
+                lane.publish_taint();
+                lane.regs.set(RUN_BLOCK, 0);
+                lane.budget_end = lane.instret + 100;
+            }
+            lanes[0].regs.set(GROUP_TAINTED, 0);
+            let log = vec![[0u64; 4]; LOG_SIZE / 32];
+            let start = log.as_ptr() as u64;
+            for (lane, val) in [start, start + self.limit, start].into_iter().enumerate() { lanes[lane].regs.set(FP_LOG, val); }
+            let slots = lanes[0].regs.base;
+            assert!(unsafe { share_env(slots) });
+            let enter: Enter = unsafe { std::mem::transmute(self.core.pages.exec.add(self.vt.enter)) };
+            let layout = lanes[0].memory.layout();
+            let Pair { first, .. } = enter(self.code, slots, layout.contents, layout.permissions, 100);
+            unsafe { settle_flags(slots); }
+            Reason::from(first)
+        }
+    }
+
+    fn run_block(block: &Arc<Block>, lanes: &mut [Emulator]) -> Reason { Compiled::new(block, &lanes[0]).run(lanes) }
 
     // Compare a synthetic block executed by vector code against `il::interp` on each lane
     fn check_block_against_interp(block: &Arc<Block>, init: impl Fn(usize, &mut Emulator), check_slots: &[usize]) {
@@ -3808,6 +4383,41 @@ mod tests {
         vec![0, 1, 2, m, m - 1, sign, sign - 1, sign | 1, 0x5555_5555_5555_5555 & m, 0xAAAA_AAAA_AAAA_AAAA & m]
     }
 
+    // Factors whose high halves are empty share a shorter way, and all others must not
+    // take it
+    #[test]
+    fn products_of_narrow_factors_match_interpreter() {
+        let factor = |b: &mut Builder, slot: usize, kind: usize| {
+            let val = b.get(slot);
+            match kind {
+                0 => val,
+                1 => b.zext(32, val),
+                2 => b.zext(33, val),
+                3 => b.sext(32, 64, val),
+                4 => b.alu(Code::Eq, 64, val, val),
+                5 => b.alu_c(Code::And, 64, val, 0xFFFF_FFFF),
+                6 => b.c(0xFFFF_FFFF),
+                _ => b.c(1 << 32),
+            }
+        };
+        let edges = edge_values(64);
+        for (first, second) in (0..8).flat_map(|first| (0..8).map(move |second| (first, second))) {
+            let mut b = Builder::new(64);
+            b.begin(0x1000);
+            let (x, y) = (factor(&mut b, 1, first), factor(&mut b, 2, second));
+            let product = b.push(Code::Mul, 64, x, y, y, 0);
+            b.set(3, product);
+            b.stop(Stop::Syscall, 0);
+            let block = Arc::new(b.finish(0x1000, 0));
+            for at in 0..edges.len() {
+                check_block_against_interp(&block, |k, emu| {
+                    emu.regs.set(1, edges[(at + k) % edges.len()]);
+                    emu.regs.set(2, edges[(at * 3 + 2 * k + 1) % edges.len()]);
+                }, &[3]);
+            }
+        }
+    }
+
     #[test]
     fn all_operations_match_interpreter() {
         let mut rng = Rng::new_with_seed(0xC0FFEE);
@@ -4016,10 +4626,10 @@ mod tests {
         let rw = Perm(PermBit::Read as u8 | PermBit::Write as u8);
         let ro = Perm(PermBit::Read as u8);
         let wo = Perm(PermBit::Write as u8);
-        for uninit in [UninitMode::Off, UninitMode::Word, UninitMode::Precise, UninitMode::Strict] {
-            let mut base = Emulator::new(Arch::Riscv64, 1 << 20, uninit);
-            let region = base.memory.alloc(128).unwrap().0 as u64;
-            let fresh_region = base.memory.alloc(128).unwrap().0 as u64;
+        for (uninit, scattered) in UNINIT_MODES.into_iter().flat_map(|mode| [(mode, false), (mode, true)]) {
+            let mut base = guest(scattered, uninit);
+            let region = fresh(&mut base, scattered, 0, 128);
+            let fresh_region = fresh(&mut base, scattered, 1, 128);
             // Fill `region` with distinct bytes per position
             let data: Vec<u8> = (0..128u8).map(|i| i.wrapping_mul(37).wrapping_add(0x83)).collect();
             base.memory.map(VirtAddr(region as usize), 128, &data, rw).unwrap();
@@ -4152,8 +4762,175 @@ mod tests {
         }
     }
 
+    // Loads, stores and new stack frames over words in every state that memory can
+    // have. Vector code and the scalar code of a lane that travels alone must do what
+    // the interpreter does, and the next reset must find all of it.
     #[test]
-    fn stress_splits_and_stucks_match_single_runs() {
+    fn accesses_and_stack_frames_match_over_mixed_permissions() {
+        const SIZE: usize = 1024;
+        let rw = Perm(PermBit::Read as u8 | PermBit::Write as u8);
+        let states = [rw, Perm(PermBit::Read as u8), Perm(PermBit::Write as u8), Perm(PermBit::Write as u8 | PermBit::ReadAfterWrite as u8)];
+        let mut rng = Rng::new_with_seed(11);
+        for (uninit, scattered) in UNINIT_MODES.into_iter().flat_map(|mode| [(mode, false), (mode, true)]) {
+            let mut base = guest(scattered, uninit);
+            let region = fresh(&mut base, scattered, 0, SIZE);
+            // The upper half holds defined values
+            let data: Vec<u8> = (0..SIZE / 2).map(|i| (i * 37) as u8).collect();
+            base.memory.map(VirtAddr(region as usize + SIZE / 2), SIZE / 2, &data, rw).unwrap();
+
+            let mut lanes = base.fork_lanes(LANES);
+            let mut solo = base.fork_lanes(LANES);
+            let mut refs: Vec<Emulator> = (0..LANES).map(|_| base.fork()).collect();
+            let mut engine = Engine::for_group(&solo[0]);
+            engine.single = true;
+            // Both ways to find a narrow value, in both kinds of memory
+            engine.opts.slow_pdep = scattered == (uninit == UninitMode::Word);
+
+            // New stack frames of all these sizes, and accesses of all widths. Both start
+            // at the stack pointer, which all lanes share, or at an address of each lane.
+            let frames = [8, 16, 24, 32, 40, 64, 72, RED_ZONE, 200, 256].map(|size| (0, size));
+            let accesses = [8, 16, 32, 64].map(|w| (w, 0));
+            let kinds = frames.into_iter().chain(accesses).flat_map(|(w, size)| [(w, size, 2), (w, size, 10)]);
+            let blocks: Vec<_> = kinds.enumerate().map(|(i, (w, size, start))| {
+                let pc = 0x1000 + i as u64 * 16;
+                let mut b = Builder::new(64);
+                b.begin(pc);
+                let addr = b.get(start);
+                if w == 0 {
+                    let end = b.add_c(64, addr, size as u64);
+                    b.push(Code::Forget, 64, addr, end, 0, 0);
+                } else {
+                    let (from, val) = (b.get(12), b.get(13));
+                    let loaded = b.load(w, from);
+                    b.set(11, loaded);
+                    b.store(w, addr, val);
+                }
+                b.stop(Stop::Syscall, 0);
+                let block = Arc::new(b.finish(pc, 0));
+                let shared = engine.shared.as_mut().unwrap();
+                shared.blocks.insert_block_for_test(solo[0].memory.code_version, (pc, 0), block.clone());
+                (Compiled::new(&block, &lanes[0]), block, (size as usize).max(w as usize / 8))
+            }).collect();
+
+            let mut found = [0; 2];
+            for round in 0..3000 {
+                let (compiled, block, size) = &blocks[rng.rng() % blocks.len()];
+                let place = |at: usize| {
+                    let at = at % (SIZE - size + 1);
+                    region + if round % 5 == 0 { at } else { at & !7 } as u64
+                };
+                let (sp, shared) = (place(rng.rng()), rng.rng());
+                for k in 0..LANES {
+                    // Most rounds leave most of the memory alone, so that the short ways see use too
+                    let changes: Vec<_> = (0..[0, 0, 1, 6][rng.rng() % 4]).map(|_| {
+                        (rng.rng() % SIZE, 1 + rng.rng() % 40, rng.rng() % (states.len() + 1))
+                    }).collect();
+                    let (to, from) = (place(if round % 2 == 0 { shared } else { rng.rng() }), place(rng.rng()));
+                    for emu in [&mut lanes[k], &mut solo[k], &mut refs[k]] {
+                        for &(at, len, state) in &changes {
+                            let (at, len) = (VirtAddr(region as usize + at), len.min(SIZE - at));
+                            match states.get(state) {
+                                Some(&state) => emu.memory.set_perms(at, len, state).unwrap(),
+                                None => emu.memory.forget(at.0, at.0 + len),
+                            }
+                        }
+                        emu.set_pc(block.pc);
+                        for (slot, val) in [(2, sp), (10, to), (12, from)] { emu.regs.set(slot, val); }
+                        emu.regs.set(13, 0x0102_0304_0506_0708 * (k as u64 + 1));
+                    }
+                }
+                let context = format!("round {round} {uninit:?} scattered={scattered} {:?}", block.ops);
+                let results: Vec<_> = refs.iter_mut().map(|single| single.interpret(block, 100)).collect();
+                // Vector code leaves undefined bits to the interpreter
+                let fine = results.iter().all(|result| *result == Err(EmuExit::Syscall)) && !refs.iter().any(|single| single.taint.any());
+                found[fine as usize] += 1;
+                assert_eq!(compiled.run(&mut lanes), if fine { Reason::Stop } else { Reason::Interpret }, "{context}");
+                for (k, (lane, single)) in solo.iter_mut().zip(&refs).enumerate() {
+                    for slot in [WAIT_SP, WAIT_PC] { lane.regs.set(slot, u64::MAX); }
+                    lane.pause_at = u64::MAX;
+                    lane.next_event = lane.instret + 100;
+                    assert_eq!(engine.run(lane), results[k], "{context}");
+                    assert_eq!((lane.regs.get(11), lane.taint.get(11)), (single.regs.get(11), single.taint.get(11)), "{context}");
+                    assert_eq!(lane.memory.first_difference(&single.memory), None, "{context}");
+                    if fine {
+                        assert_eq!(lanes[k].regs.get(11), single.regs.get(11), "{context}");
+                        assert_eq!(lanes[k].memory.first_difference(&single.memory), None, "{context}");
+                    }
+                }
+                if !fine || round % 3 == 0 {
+                    for group in [&mut lanes, &mut solo] { Emulator::reset_group(group, &base); }
+                    for single in &mut refs { single.reset(&base); }
+                    for emu in lanes.iter().chain(&solo) { assert!(emu.memory.matches(&base.memory, VirtAddr(region as usize), SIZE), "{context}"); }
+                }
+            }
+            assert!(found.iter().all(|&count| count > 100), "{found:?}");
+        }
+    }
+
+    // Each lane reads and writes at an address of its own, around the ends of the
+    // pieces and at addresses that share an entry of the lookup table with memory
+    #[test]
+    fn scattered_accesses_of_a_group_match() {
+        let rw = Perm(PermBit::Read as u8 | PermBit::Write as u8);
+        let mut base = guest(true, UninitMode::Word);
+        let starts = HIGH.map(|at| at & !(FAR_PIECE as u64 - 1));
+        for start in starts { base.memory.map(VirtAddr(start as usize), FAR_PIECE, &[0x5A; 256], rw).unwrap(); }
+        let reach = (base.memory.table().entries * FAR_PIECE) as u64;
+        let mut places: Vec<u64> = starts.iter().flat_map(|&start| {
+            let end = start + FAR_PIECE as u64;
+            [start, start + 0x100, end - 16, end, start.wrapping_add(reach), start - reach]
+        }).collect();
+        places.extend([1 << 63, u64::MAX - 0xFFF]);
+        let blocks = [8u8, 16, 32, 64].map(|w| {
+            let mut b = Builder::new(64);
+            b.begin(0x1000);
+            let addr = b.get(10);
+            // Several accesses through one pointer share its register
+            for n in 0..3 {
+                let at = b.add_c(64, addr, n * 8);
+                let val = b.load(w, at);
+                b.set(11 + n as usize, val);
+                let val = b.get(14);
+                b.store(w, at, val);
+            }
+            b.stop(Stop::Syscall, 0);
+            let block = Arc::new(b.finish(0x1000, 0));
+            (Compiled::new(&block, &base.fork_lanes(LANES)[0]), block)
+        });
+        let mut lanes = base.fork_lanes(LANES);
+        let mut refs: Vec<Emulator> = (0..LANES).map(|_| base.fork()).collect();
+        let mut rng = Rng::new_with_seed(7);
+        let mut found = [0; 2];
+        for round in 0..4000 {
+            let (compiled, block) = &blocks[round % 4];
+            for emu in lanes.iter_mut().chain(&mut refs) { emu.reset(&base); }
+            let shared = places[rng.rng() % places.len()].wrapping_sub(rng.rng() as u64 % 20);
+            for (k, (lane, single)) in lanes.iter_mut().zip(&mut refs).enumerate() {
+                let own = places[rng.rng() % places.len()].wrapping_sub(rng.rng() as u64 % 20);
+                let addr = match round / 4 % 3 { 0 => shared, 1 => own, _ => starts[k % 2] + 0x800 - own % 16 };
+                for emu in [lane, single] {
+                    emu.regs.set(10, addr);
+                    emu.regs.set(14, 0x0102_0304_0506_0708 * (k as u64 + 1));
+                }
+            }
+            let reason = compiled.run(&mut lanes);
+            let results: Vec<_> = refs.iter_mut().map(|single| single.interpret(block, 100)).collect();
+            let fine = results.iter().all(|result| *result == Err(EmuExit::Syscall));
+            found[fine as usize] += 1;
+            assert_eq!(reason == Reason::Stop, fine, "round {round}: {results:?}");
+            if !fine { continue; }
+            for (k, (lane, single)) in lanes.iter().zip(&refs).enumerate() {
+                for slot in 11..14 { assert_eq!(lane.regs.get(slot), single.regs.get(slot), "round {round} lane {k}"); }
+                assert_eq!(lane.memory.first_difference(&single.memory), None, "round {round} lane {k}");
+            }
+        }
+        assert!(found.iter().all(|&count| count > 500), "{found:?}");
+    }
+
+    // A guest in front of a loop with a subroutine, which another place calls as
+    // well. It tests stack frames, all kinds of jumps, branches that part the lanes,
+    // and narrow accesses.
+    fn looping_guest(scattered: bool, uninit: UninitMode) -> Emulator {
         const ECALL: u32 = 0x0000_0073;
         let addi = |rd: u32, rs1: u32, imm: i32| (((imm as u32) & 0xfff) << 20) | (rs1 << 15) | (rd << 7) | 0x13;
         let andi = |rd: u32, rs1: u32, imm: i32| (((imm as u32) & 0xfff) << 20) | (rs1 << 15) | (7 << 12) | (rd << 7) | 0x13;
@@ -4183,14 +4960,12 @@ mod tests {
 
         let (zero, ra, sp, t0, t1, t2) = (0, 1, 2, 5, 6, 7);
         let (a0, a1, a2, a3) = (10, 11, 12, 13);
-        // Loop with a subroutine call (tests stack frames, Forget, Jump, JumpTo,
-        // diverging branches, narrow stores/loads, and re-joining under stress).
         let program = [
             addi(t0, zero, 0),          // 0x00: acc = 0
-            branch(0, a0, zero, 56),    // 0x04: if a0 == 0, goto 0x3c (done)
+            branch(0, a0, zero, 56),    // 0x04: if a0 == 0, goto 0x3c
             andi(t1, a1, 1),            // 0x08: loop head
             branch(0, t1, zero, 16),    // 0x0c: if even, goto 0x1c
-            jal(ra, 56),                // 0x10: call sub at 0x48
+            jal(ra, 60),                // 0x10: call sub at 0x4c
             add(t0, t0, a3),            // 0x14
             jal(zero, 12),              // 0x18: goto 0x24
             addi(t2, a1, 13),           // 0x1c: even path
@@ -4201,31 +4976,57 @@ mod tests {
             addi(a1, a1, 3),            // 0x30
             addi(a0, a0, -1),           // 0x34
             branch(1, a0, zero, -44),   // 0x38: bne a0, zero, 0x08
-            sd(t0, a2, 8),              // 0x3c: store result
-            sd(a1, a2, 16),             // 0x40
-            ECALL,                      // 0x44: stop
-            // Subroutine at 0x48: opens stack frame, stores/loads, returns via jalr
-            addi(sp, sp, -32),          // 0x48
-            addi(t2, a1, 77),           // 0x4c
-            sd(t2, sp, 8),              // 0x50
-            ld(a3, sp, 8),              // 0x54
-            addi(sp, sp, 32),           // 0x58
-            jalr(zero, ra, 0),          // 0x5c
+            jal(ra, 16),                // 0x3c: call sub at 0x4c
+            sd(t0, a2, 8),              // 0x40: store result
+            sd(a1, a2, 16),             // 0x44
+            ECALL,                      // 0x48: stop
+            // Subroutine at 0x4c: opens stack frame, stores/loads, returns via jalr
+            addi(sp, sp, -32),          // 0x4c
+            addi(t2, a1, 77),           // 0x50
+            sd(t2, sp, 8),              // 0x54
+            ld(a3, sp, 8),              // 0x58
+            addi(sp, sp, 32),           // 0x5c
+            jalr(zero, ra, 0),          // 0x60
         ];
+        let mut base = guest(scattered, uninit);
+        let code: Vec<u8> = program.iter().flat_map(|i| i.to_le_bytes()).collect();
+        let base_pc = base.memory.reserve(code.len(), 16).unwrap();
+        let rx = Perm(PermBit::Read as u8 | PermBit::Execute as u8);
+        base.memory.map(base_pc, code.len(), &code, rx).unwrap();
+        base.set_pc(base_pc.0 as u64);
+        let stack = fresh(&mut base, scattered, 0, 512) + 512;
+        let out = fresh(&mut base, scattered, 1, 64);
+        base.set_reg(Register::Sp, stack);
+        base.set_reg(Register::A2, out);
+        base.engine = EngineKind::Jit;
+        base
+    }
 
-        for uninit in [UninitMode::Off, UninitMode::Word, UninitMode::Precise, UninitMode::Strict] {
-            let mut base = Emulator::new(Arch::Riscv64, 1 << 20, uninit);
-            let code: Vec<u8> = program.iter().flat_map(|i| i.to_le_bytes()).collect();
-            let base_pc = base.memory.reserve(code.len(), 16).unwrap();
-            let rx = Perm(PermBit::Read as u8 | PermBit::Execute as u8);
-            base.memory.map(base_pc, code.len(), &code, rx).unwrap();
-            base.set_pc(base_pc.0 as u64);
-            let stack = base.memory.alloc(512).unwrap().0 as u64 + 512;
-            let out = base.memory.alloc(64).unwrap().0 as u64;
-            base.set_reg(Register::Sp, stack);
-            base.set_reg(Register::A2, out);
-            base.engine = EngineKind::Jit;
+    // Run a group from the state that `init` gives each lane, and each lane alone
+    fn check_group_against_single(group: &mut Group, single: &mut Emulator, base: &Emulator, init: impl Fn(usize, &mut Emulator)) {
+        group.reset(base);
+        for (i, lane) in group.lanes.iter_mut().enumerate() {
+            lane.coverage.mode = Mode::Edges;
+            init(i, lane);
+        }
+        let exits = group.run(|_, _, exit| Some(exit));
+        for (i, (lane, exit)) in group.lanes.iter().zip(&exits).enumerate() {
+            single.reset(base);
+            single.coverage.mode = Mode::Edges;
+            init(i, single);
+            assert_eq!(*exit, single.run(), "lane {i}");
+            assert_eq!(lane.instret, single.instret, "lane {i} instret");
+            assert_eq!(lane.regs.save(), single.regs.save(), "lane {i} regs");
+            assert_eq!(lane.memory.first_difference(&single.memory), None, "lane {i} memory");
+            for slot in 0..SLOTS { assert_eq!(lane.taint.get(slot), single.taint.get(slot), "lane {i} taint {slot}"); }
+            assert_eq!(lane.coverage.signature(), single.coverage.signature(), "lane {i} coverage");
+        }
+    }
 
+    #[test]
+    fn stress_splits_and_stucks_match_single_runs() {
+        for (uninit, scattered) in UNINIT_MODES.into_iter().flat_map(|mode| [(mode, false), (mode, true)]) {
+            let base = looping_guest(scattered, uninit);
             let mut group = Group::new(&base);
             group.set_stress(true);
             let mut single = base.fork();
@@ -4234,32 +5035,291 @@ mod tests {
                 [(12, 1), (0, 7), (25, 8), (6, 19)],
                 [(8, 0), (8, 0), (8, 0), (8, 0)],
             ] {
-                group.reset(&base);
-                for (lane, &(count, val)) in group.lanes.iter_mut().zip(&round) {
-                    lane.coverage.mode = Mode::Edges;
-                    lane.set_reg(Register::A0, count);
-                    lane.set_reg(Register::A1, val);
+                check_group_against_single(&mut group, &mut single, &base, |i, emu| {
+                    emu.set_reg(Register::A0, round[i].0);
+                    emu.set_reg(Register::A1, round[i].1);
+                });
+            }
+        }
+    }
+
+    // Chains give way to single blocks in front of a limit and for undefined bits, and
+    // lanes leave them at branches and at returns to the other call
+    #[test]
+    fn chains_match_single_runs() {
+        let mut rng = Rng::new_with_seed(0xC4A1);
+        let mut draw = |n: u64| (rng.rng() as u64 >> 8) % n;
+        let mut chains = 0;
+        for (uninit, scattered) in UNINIT_MODES.into_iter().flat_map(|mode| [(mode, false), (mode, true)]) {
+            let base = looping_guest(scattered, uninit);
+            let mut single = base.fork();
+            // Each group finds chains of its own
+            for stress in [false, true, false, true, false, true] {
+                let mut group = Group::new(&base);
+                group.set_stress(stress);
+                group.hurry_chains();
+                for round in 0..50 {
+                    // Some loops run until the counters are full
+                    let count = if draw(8) == 0 { 300 } else { draw(40) };
+                    let (val, limit) = (draw(100), 1 + draw(400));
+                    let alike = draw(3) != 0;
+                    let own: [_; LANES] = std::array::from_fn(|_| if alike { (count, val) } else { (draw(40), draw(100)) });
+                    // A register that the subroutine replaces, and one that nothing replaces
+                    let undefined = [None, None, Some(Register::A3), Some(Register::A1)][draw(4) as usize];
+                    let hazy = draw(LANES as u64) as usize;
+                    check_group_against_single(&mut group, &mut single, &base, |i, emu| {
+                        emu.set_reg(Register::A0, own[i].0);
+                        emu.set_reg(Register::A1, own[i].1);
+                        if round % 3 == 0 { emu.instret_limit = emu.instret + limit; }
+                        if let (Some(reg), true) = (undefined, i == hazy && uninit != UninitMode::Off) { emu.taint.set(reg as usize, 0xFF, 1); }
+                    });
                 }
-                let exits = group.run(|_, _, exit| Some(exit));
+                chains += group.vector.chains.kept.len();
+            }
+        }
+        assert!(chains > 40, "{chains} chains");
+    }
 
-                for (i, &(count, val)) in round.iter().enumerate() {
-                    single.reset(&base);
-                    single.coverage.mode = Mode::Edges;
-                    single.set_reg(Register::A0, count);
-                    single.set_reg(Register::A1, val);
-                    let expected = single.run();
-
-                    let lane = &group.lanes[i];
-                    assert_eq!(exits[i], expected, "{uninit:?} lane {i}");
-                    assert_eq!(lane.instret, single.instret, "{uninit:?} lane {i} instret");
-                    assert_eq!(lane.regs.save(), single.regs.save(), "{uninit:?} lane {i} regs");
-                    assert_eq!(lane.memory.first_difference(&single.memory), None, "{uninit:?} lane {i} memory");
-                    for slot in 0..SLOTS {
-                        assert_eq!(lane.taint.get(slot), single.taint.get(slot), "{uninit:?} lane {i} taint {slot}");
+    // Random loops of x86-64 code that pop words off the stack, some of which nobody
+    // wrote. Blocks go on behind such loads, write the registers again, leave through
+    // branches in between, and pass undefined bits on. Every engine has to keep the
+    // same record of them as the interpreter.
+    #[test]
+    fn undefined_words_of_the_stack_match_interpreter() {
+        const FRAME: u64 = 64;
+        let mut rng = Rng::new_with_seed(0xCA44);
+        let mut draw = |n: u64| (rng.rng() as u64 >> 8) % n;
+        // RBX counts up and decides about the branches, RCX counts the rounds, and RBP
+        // keeps the stack pointer
+        let (rbx, rcx, rsp, rbp) = (3, 1, 4, 5);
+        let wide = |reg: u8, extra: u8| 0x48 | (reg >> 3) << 2 | extra;
+        // An instruction with one register and a word of the frame
+        let access = |op: u8, reg: u8, word: u64| vec![wide(reg, 0), op, 0x44 | (reg & 7) << 3, 0x24, word as u8 * 8];
+        let add = |reg: u8, val: i8| vec![wide(0, reg >> 3), 0x83, 0xC0 | reg & 7, val as u8];
+        let pop = |reg: u8| if reg < 8 { vec![0x58 | reg] } else { vec![0x41, 0x58 | reg & 7] };
+        let (mut carries, mut chains, mut limits) = ([0; 2], 0, 0);
+        for program in 0..300 {
+            let uninit = [UninitMode::Word, UninitMode::Precise, UninitMode::Word, UninitMode::Strict][program % 4];
+            // Registers that hold data, not all of which the loop reads again
+            let any = |draw: &mut dyn FnMut(u64) -> u64| [0u8, 2, 6, 7, 8, 9, 10, 15][draw(8) as usize];
+            let mut body = vec![add(rsp, -(FRAME as i8))];
+            for _ in 0..4 + draw(24) {
+                let (reg, word) = (any(&mut draw), draw(6));
+                match draw(16) {
+                    0..=6 => body.push(pop(reg)),
+                    7 => body.push(access(0x8B, reg, word)),
+                    8 => body.push([&[0xF3, 0x0F, 0x7E][..], &access(0, reg & 7, word)[2..]].concat()), // movq
+                    9 | 10 => body.push(access(0x89, reg, word)),
+                    11 => body.push(add(reg, 5)),
+                    12 | 13 => body.push([&[0x40 | reg >> 3, 0xB8 | reg & 7][..], &(draw(99) as u32).to_le_bytes()].concat()),
+                    _ => {
+                        // Skip the next instructions in some of the rounds
+                        body.push(vec![0xF6, 0xC3, 1 << draw(3)]);
+                        body.push(vec![0x75, 1 + draw(3) as u8]);
                     }
-                    assert_eq!(lane.coverage.signature(), single.coverage.signature(), "{uninit:?} lane {i} coverage");
+                }
+            }
+            for i in 0..body.len() {
+                if let [0x75, skipped] = body[i][..] {
+                    body[i][1] = body[i + 1..].iter().take(skipped as usize).map(|insn| insn.len() as u8).sum();
+                }
+            }
+            body.extend([vec![0x48, 0x89, 0xEC], add(rbx, 3), add(rcx, -1)]);
+            let size: usize = body.iter().map(Vec::len).sum();
+            body.push([&[0x0F, 0x85][..], &(-(size as i32) - 6).to_le_bytes()].concat());
+            body.push(vec![0xCC]);
+            let code = body.concat();
+            let mut base = Emulator::new(Arch::X86_64, 1 << 20, uninit);
+            let at = base.memory.reserve(code.len(), 16).unwrap();
+            base.memory.map(at, code.len(), &code, Perm(PermBit::Read as u8 | PermBit::Execute as u8)).unwrap();
+            base.set_pc(at.0 as u64);
+            let stack = base.memory.alloc(1024).unwrap().0 as u64 + 512;
+            for reg in [rsp, rbp] { base.set_gpr(reg as usize, stack); }
+            base.engine = EngineKind::Jit;
+            let mut single = base.fork();
+            single.engine = EngineKind::Interpreter;
+            let mut jit = base.fork();
+            for stress in [false, true] {
+                let mut group = Group::new(&base);
+                group.set_stress(stress);
+                if program % 2 == 0 { group.hurry_chains(); }
+                for round in 0..6 {
+                    let (rounds, start) = (1 + draw([40, 120][program / 2 % 2]), draw(8));
+                    let start: [_; LANES] = std::array::from_fn(|_| if draw(4) == 0 { draw(8) } else { start });
+                    let limited = round % 3 == 2;
+                    let limit = if limited { limits += 1; 1 + draw(300) } else { 1 << 20 };
+                    let init = |i: usize, emu: &mut Emulator| {
+                        emu.coverage.mode = Mode::Edges;
+                        emu.set_gpr(rcx as usize, rounds);
+                        emu.set_gpr(rbx as usize, start[i]);
+                        emu.instret_limit = emu.instret + limit;
+                    };
+                    let count = || CARRIES.with(|count| count.get());
+                    let before = count();
+                    group.reset(&base);
+                    for (i, lane) in group.lanes.iter_mut().enumerate() { init(i, lane); }
+                    let exits = group.run(|_, _, exit| Some(exit));
+                    let between = count();
+                    jit.reset(&base);
+                    init(0, &mut jit);
+                    let exit = jit.run();
+                    carries = [carries[0] + between - before, carries[1] + count() - between];
+                    let runs = group.lanes.iter().zip(exits).enumerate().chain([(0, (&jit, exit))]);
+                    for (i, (emu, exit)) in runs {
+                        single.reset(&base);
+                        init(i, &mut single);
+                        let context = format!("program {program}, lane {i}, {uninit:?}");
+                        assert_eq!(exit, single.run(), "{context}");
+                        assert_eq!((emu.instret, emu.regs.save()), (single.instret, single.regs.save()), "{context}");
+                        for slot in 0..SLOTS { assert_eq!(emu.taint.get(slot), single.taint.get(slot), "{context}: slot {slot}"); }
+                        assert_eq!(emu.coverage.signature(), single.coverage.signature(), "{context}");
+                        // The lifter leaves out new words of a frame that the same block
+                        // fills, and a limit in between shows where the block started
+                        if !limited { assert_eq!(emu.memory.first_difference(&single.memory), None, "{context}"); }
+                    }
+                }
+                chains += group.vector.chains.kept.len();
+            }
+        }
+        assert!(carries[0] > 50_000 && carries[1] > 5_000 && chains > 10 && limits > 100, "{carries:?} {chains} {limits}");
+    }
+
+    // An indirect jump with an expected target: all lanes go there, all go somewhere
+    // else, or they part
+    #[test]
+    fn expected_targets_match_interpreter() {
+        const NEXT: u64 = 0x2000;
+        // The part up to the jump alone, or everything
+        let block = |known: bool, whole: bool| {
+            let mut b = Builder::new(64);
+            b.begin(0x1000);
+            let val = b.get(11);
+            let val = b.add_c(64, val, 1);
+            b.set(12, val);
+            let target = if known { b.c(NEXT) } else { b.get(10) };
+            if whole {
+                b.follow(target, NEXT);
+                b.begin(NEXT);
+                let val = b.add_c(64, val, 5);
+                // Nobody sees the first value if the guest goes on here
+                b.set(12, val);
+                b.set(13, val);
+                b.stop(Stop::Syscall, 0);
+            } else {
+                b.jump_to(target);
+            }
+            Arc::new(b.finish(0x1000, 0))
+        };
+        let mut table = vec![[!0u64, 0]; TABLE_SIZE];
+        for (known, targets, reason) in [
+            (true, [NEXT; LANES], Reason::Stop),
+            (false, [NEXT; LANES], Reason::Stop),
+            (false, [0x3000; LANES], Reason::Miss),
+            (false, [NEXT, NEXT, 0x3000, NEXT], Reason::Split),
+        ] {
+            let base = Emulator::new(Arch::Riscv64, 1 << 20, UninitMode::Word);
+            let mut lanes = base.fork_lanes(LANES);
+            let mut refs: Vec<Emulator> = (0..LANES).map(|_| base.fork()).collect();
+            for (k, emu) in lanes.iter_mut().enumerate().chain(refs.iter_mut().enumerate()) {
+                emu.coverage.mode = Mode::Edges;
+                emu.regs.set(10, targets[k]);
+                emu.regs.set(11, 100 * k as u64);
+            }
+            for lane in &mut lanes { lane.regs.set(TABLE, table.as_mut_ptr() as u64); }
+            assert_eq!(run_block(&block(known, true), &mut lanes), reason, "{targets:x?}");
+            for (k, (lane, single)) in lanes.iter().zip(&mut refs).enumerate() {
+                let end = single.interpret(&block(known, reason == Reason::Stop), 100);
+                assert_eq!(end == Err(EmuExit::Syscall), reason == Reason::Stop, "{targets:x?} lane {k}");
+                for slot in 10..14 { assert_eq!(lane.regs.get(slot), single.regs.get(slot), "{targets:x?} lane {k} slot {slot}"); }
+                assert_eq!(lane.pc(), single.pc(), "{targets:x?} lane {k}");
+                assert_eq!(lane.regs.get(JUMP_SOURCE), single.jump_source, "{targets:x?} lane {k}");
+                assert_eq!(100 - lanes[0].regs.get(BUDGET), single.instret, "{targets:x?} lane {k}");
+                // The engine counts the edges itself where lanes part
+                if reason != Reason::Split { assert_eq!(lane.coverage.signature(), single.coverage.signature(), "{targets:x?} lane {k}"); }
+            }
+        }
+        // The interpreter leaves the chain in the same place
+        let mut single = Emulator::new(Arch::Riscv64, 1 << 20, UninitMode::Word);
+        single.regs.set(10, 0x3000);
+        assert_eq!(single.interpret(&block(false, true), 100), Ok(()));
+        assert_eq!((single.pc(), single.regs.get(12), single.instret), (0x3000, 1, 1));
+    }
+
+    // Stores right behind a new stack frame, on top of memory with all kinds of
+    // permissions
+    #[test]
+    fn frames_and_first_stores_match() {
+        const SP: usize = 2;
+        const POINTER: usize = 9;
+        const SIZE: u64 = 512;
+        let mut rng = Rng::new_with_seed(0xF4A3);
+        let mut draw = |n: u64| (rng.rng() as u64 >> 8) % n;
+        let bits = |list: &[PermBit]| Perm(list.iter().fold(0, |all, &bit| all | bit as u8));
+        let (r, w, raw) = (PermBit::Read, PermBit::Write, PermBit::ReadAfterWrite);
+        let common = [bits(&[r, w]), bits(&[w, raw])];
+        let odd = [bits(&[w]), bits(&[r, w, raw]), bits(&[w, raw, PermBit::Freed]), bits(&[w, raw, PermBit::Shadowed]),
+            bits(&[r, w, PermBit::Execute]), bits(&[r]), Perm(0)];
+        let mut seen = [0; 2];
+        for (uninit, scattered) in UNINIT_MODES[1..].iter().flat_map(|&mode| [(mode, false), (mode, true)]) {
+            let mut base = guest(scattered, uninit);
+            let region = fresh(&mut base, scattered, 0, SIZE as usize);
+            for round in 0..500 {
+                let mut b = Builder::new(64);
+                b.begin(0x1000);
+                // The stack pointer is the same in all lanes, another pointer need not be
+                let (base_slot, apart) = if draw(4) == 0 { (POINTER, 8) } else { (SP, 0) };
+                let old = b.get(base_slot);
+                // Up to 40 words, and sometimes an odd number of bytes
+                let size = 8 * (1 + draw(40)) + if draw(8) == 0 { draw(8) } else { 0 };
+                let new = b.add_c(64, old, size.wrapping_neg());
+                if draw(4) != 0 { b.push(Code::Forget, 64, new, old, 0, 0); }
+                b.set(base_slot, new);
+                for n in 0..1 + draw(6) {
+                    b.begin(0x1004 + 4 * n);
+                    let at = b.add_c(64, new, if draw(6) == 0 { draw(size) } else { 8 * draw(size / 8) });
+                    let val = b.get(10 + n as usize);
+                    let width = if draw(4) == 0 { [8, 16, 32][draw(3) as usize] } else { 64 };
+                    b.store(width, at, val);
+                    if draw(3) == 0 { let val = b.load(width, at); b.set(20 + n as usize, val); }
+                }
+                b.stop(Stop::Syscall, 0);
+                let block = Arc::new(b.finish(0x1000, 0));
+
+                let mut start = base.fork();
+                for word in 0..SIZE / 8 {
+                    let perm = common[draw(2) as usize];
+                    start.memory.set_perms(VirtAddr((region + word * 8) as usize), 8, perm).unwrap();
+                }
+                // Lanes start with permissions of their own, down to single bytes
+                let strange: Vec<_> = (0..draw(6)).map(|_| {
+                    let perm = if draw(2) == 0 { odd[draw(odd.len() as u64) as usize] } else { common[draw(2) as usize] };
+                    (draw(LANES as u64) as usize, region + draw(SIZE - 8), 1 + draw(8) as usize, perm)
+                }).collect();
+                let top = region + SIZE - 8 * draw(16);
+                let mut lanes = start.fork_lanes(LANES);
+                let mut refs: Vec<Emulator> = (0..LANES).map(|_| start.fork()).collect();
+                for (k, emu) in lanes.iter_mut().enumerate().chain(refs.iter_mut().enumerate()) {
+                    for &(lane, at, size, perm) in &strange {
+                        if lane == k { emu.memory.set_perms(VirtAddr(at as usize), size, perm).unwrap(); }
+                    }
+                    emu.regs.set(SP, top);
+                    emu.regs.set(POINTER, top - k as u64 * apart);
+                    for n in 0..6 { emu.regs.set(10 + n, 0x0102_0304_0506_0708 * (k + n + 1) as u64); }
+                }
+                let reason = run_block(&block, &mut lanes);
+                let ends: Vec<_> = refs.iter_mut().map(|single| single.interpret(&block, 100)).collect();
+                let fine = ends.iter().all(|end| *end == Err(EmuExit::Syscall));
+                // Stores into code go to the interpreter, as they may change it
+                let code = strange.iter().any(|(.., perm)| perm.0 & PermBit::Execute as u8 != 0);
+                seen[(reason == Reason::Stop) as usize] += 1;
+                assert!((reason == Reason::Stop) == fine || fine && code, "{uninit:?} round {round}: {ends:?} {strange:x?}");
+                if reason != Reason::Stop { continue; }
+                for (k, (lane, single)) in lanes.iter().zip(&refs).enumerate() {
+                    assert_eq!(lane.regs.save(), single.regs.save(), "{uninit:?} round {round} lane {k}");
+                    assert_eq!(lane.memory.first_difference(&single.memory), None, "{uninit:?} round {round} lane {k}: {strange:x?}");
                 }
             }
         }
+        assert!(seen.iter().all(|&count| count > 50), "{seen:?}");
     }
 }

@@ -11,6 +11,7 @@ pub mod vector;
 use crate::arch::Arch;
 use crate::emu::{EmuExit, Emulator};
 use crate::il::fp;
+use crate::machine;
 use crate::mmu::VirtAddr;
 use crate::state::{FP, MXCSR, RESERVED, RESERVED_SIZE};
 
@@ -241,6 +242,12 @@ impl Emulator {
     fn exec_system(&mut self, instr: u32) -> Result<(), EmuExit> {
         let itype: Itype = instr.into();
         match itype.funct3 {
+            0b000 if self.privileged() => match instr >> 25 {
+                // SFENCE.VMA and its parts only concern the caches of the page tables
+                0x09 | 0x0B | 0x0C | 0x11 | 0x31 => Ok(()),
+                // WFI, SRET and MRET need the rest of the machine
+                _ => machine::unsupported(self),
+            },
             0b000 => Err(self.illegal(instr)),
             0b100 => {
                 // MOP.R.n and MOP.RR.n write zero until an extension claims them
@@ -257,7 +264,12 @@ impl Emulator {
                 let field = (instr >> 15) & 0b11111;
                 let operand = if funct3 & 0b100 != 0 { field as u64 } else { self.reg(itype.rs1) };
 
-                let old = self.read_csr(csr).ok_or_else(|| self.illegal(instr))?;
+                let old = match self.read_csr(csr) {
+                    Some(old) => old,
+                    // Every other register came with the snapshot
+                    None if self.privileged() => self.control(csr as u64)?,
+                    None => return Err(self.illegal(instr)),
+                };
                 let new = match funct3 & 0b11 {
                     /* CSRRW */ 0b01 => Some(operand),
                     /* CSRRS, CSRRC without side effects */ _ if field == 0 => None,
@@ -265,7 +277,11 @@ impl Emulator {
                     /* CSRRC */ _ => Some(old & !operand),
                 };
                 if let Some(new) = new {
-                    self.write_csr(csr, new).ok_or_else(|| self.illegal(instr))?;
+                    match self.write_csr(csr, new) {
+                        Some(()) => {}
+                        None if self.privileged() => self.set_control(csr as u64, new)?,
+                        None => return Err(self.illegal(instr)),
+                    }
                 }
                 self.set_reg(itype.rd, old);
                 Ok(())
@@ -296,7 +312,7 @@ impl Emulator {
         })
     }
 
-    fn write_csr(&mut self, csr: u32, val: u64) -> Option<()> {
+    pub fn write_csr(&mut self, csr: u32, val: u64) -> Option<()> {
         match csr {
             0x001 => self.set_accrued(val as u8),
             0x002 => self.set_frm(val as u8 & 0b111),

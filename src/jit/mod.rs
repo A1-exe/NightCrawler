@@ -12,10 +12,12 @@
 // blocks without graphs.
 
 pub mod asm;
+mod chain;
 mod graph;
 pub mod group;
 pub mod runtime;
 pub mod scalar;
+pub mod serve;
 pub mod vector;
 pub mod verify;
 
@@ -50,7 +52,6 @@ pub(crate) struct Entry {
     // Address of the tier-2 graph entry in the executable mapping, or 0
     pub graph: Cell<u64>,
     pub block: Arc<Block>,
-    pub table: Option<Arc<[[u64; 2]]>>,
 }
 
 // Translations of one version of the code. Modes that only a helper can change get
@@ -63,7 +64,10 @@ pub(crate) struct Cache {
 
 impl Cache {
     pub fn new() -> Self {
-        Self { entries: FastMap::default(), table: vec![[!0, 0]; TABLE_SIZE].into_boxed_slice() }
+        // No key of a row may stand for an address that belongs there
+        let mut table = vec![[!0, 0]; TABLE_SIZE].into_boxed_slice();
+        table[TABLE_SIZE - 1][0] = 0;
+        Self { entries: FastMap::default(), table }
     }
 
     pub fn add(&mut self, key: (u64, u64), entry: Entry) -> Found {
@@ -158,6 +162,11 @@ pub(crate) struct Core {
     pub generation: u64,
 }
 
+impl Entry {
+    // The code that jumps to this block should reach
+    pub fn best(&self) -> u64 { if self.graph.get() != 0 { self.graph.get() } else { self.code } }
+}
+
 impl Core {
     // Start with the thunks, which stay when the area overflows
     pub fn new(thunks: &[u8]) -> Self {
@@ -206,6 +215,16 @@ impl Core {
         unsafe { (self.pages.write.add(at) as *mut i32).write_unaligned(distance); }
     }
 
+    // Let every jump to one place lead to another
+    pub fn redirect(&mut self, from: usize, to: usize) {
+        for at in 0..self.links.len() {
+            let at = self.links[at].at;
+            // SAFETY: a link names four bytes of code that this area holds
+            let distance = unsafe { (self.pages.write.add(at) as *const i32).read_unaligned() };
+            if (at + 4) as i64 + distance as i64 == from as i64 { self.patch(at, to); }
+        }
+    }
+
     pub fn needs_reset(&self) -> bool {
         [&self.near, &self.far].iter().any(|region| region.used + RESERVE > region.end)
     }
@@ -231,8 +250,7 @@ pub struct Engine {
     hot: Box<[u32]>,
     // (code_version, pc, mode) keys where graph formation ran or failed
     tried: FastMap<(u64, u64, u64), ()>,
-    // Written-slot tables and blocks kept alive for graph code
-    tables: Vec<Arc<[[u64; 2]]>>,
+    // Blocks kept alive for graph code
     graph_blocks: Vec<Arc<Block>>,
     // Return after each block, and the last block that ran. `verify` uses this
     // to find faulty ones.
@@ -285,7 +303,7 @@ impl Engine {
             let t = &opts.thunks;
             let mut starts = vec![
                 (t.enter, "thunk: enter"), (t.exit, "thunk: exit"), (t.load[0], "thunk: slow load"), (t.store[0], "thunk: slow store"),
-                (t.forget, "thunk: forget"), (t.helper, "thunk: helper"), (t.call, "thunk: call"), (t.eval, "thunk: evaluate"),
+                (t.forget, "thunk: forget"), (t.forget_red, "thunk: forget the red zone"), (t.helper, "thunk: helper"), (t.serve, "thunk: served call"), (t.call, "thunk: call"), (t.eval, "thunk: evaluate"),
                 (t.fix_nan, "thunk: NaN"), (t.fix_int, "thunk: integer"), (t.dispatch, "thunk: dispatch"),
                 (thunks.len(), ""),
             ];
@@ -301,7 +319,6 @@ impl Engine {
             work: scalar::Workspace::new(),
             hot,
             tried: FastMap::default(),
-            tables: Vec::new(),
             graph_blocks: Vec::new(),
             single: false,
             last: None,
@@ -375,22 +392,18 @@ impl Engine {
             // Start over with an empty code area
             self.core.reset();
             self.tried.clear();
-            self.tables.clear();
             self.graph_blocks.clear();
             self.hot.fill(HOT_START);
         }
-        let mut entry = Entry { code: 0, body: 0, graph: Cell::new(0), block: block.clone(), table: None };
+        let mut entry = Entry { code: 0, body: 0, graph: Cell::new(0), block: block.clone() };
         profile::amount(Amount::Blocks, 1);
         profile::amount(Amount::Instructions, block.insns as u64);
         profile::amount(Amount::Operations, block.ops.len() as u64);
-        let table = self.opts.watch_taint.then(|| written_table(&block));
-        let table_addr = table.as_ref().map_or(0, |t| t.as_ptr().wrapping_add(1) as u64);
-        if let Some(unit) = scalar::compile(&mut self.work, &block, &self.opts, self.core.next(), self.core.links.len(), table_addr) {
+        if let Some(unit) = scalar::compile(&mut self.work, &block, &self.opts, self.core.next(), self.core.links.len()) {
             let _scope = profile::scope(if self.opts.trace == 0 { Activity::Install } else { Activity::TraceTranslate });
             let at = self.core.install(&self.work.a, &self.work.links, unit.cold, &mut self.work.marks, "translated code");
             entry.code = self.core.exec(at);
             entry.body = unit.body as u64;
-            entry.table = table;
         }
         if !self.core.caches.contains_key(&version) {
             self.hot.fill(HOT_START);
@@ -459,7 +472,7 @@ impl Engine {
                 continue;
             }
             emu().publish_taint();
-            emu().regs.set(RUN_TABLE, 0);
+            emu().regs.set(RUN_BLOCK, 0);
             emu().regs.set(TABLE, table);
             let source = emu().jump_source;
             emu().regs.set(JUMP_SOURCE, source);
@@ -527,7 +540,7 @@ impl Engine {
                 }
                 Reason::Stop => {
                     let operand = emu.regs.get(EXIT_ARG);
-                    return Err(Emulator::stopped(Stop::from(second), emu.pc(), operand));
+                    return Err(emu.stopped(Stop::from(second), emu.pc(), operand));
                 }
                 Reason::Error => return Err(emu.failure.take().expect("a helper failed")),
                 Reason::Split | Reason::Helpers => unreachable!("vector-only exit in scalar engine"),

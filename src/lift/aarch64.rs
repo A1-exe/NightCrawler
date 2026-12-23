@@ -7,6 +7,7 @@ use crate::il::fp::INT_ARM;
 use crate::il::{mask, sext, slots, Builder, Code, Equality, Helper, Stop, Val, KEEP_MODE};
 use crate::lift::nzcv::Flags;
 use crate::lift::{fetch, FrontEnd};
+use crate::machine::{self, NOWHERE};
 use crate::mmu::VirtAddr;
 use crate::state::{FP, FPCR, FPSR, MODE, NEXT_PC, RESERVED, RESERVED_SIZE, TLS};
 
@@ -15,6 +16,8 @@ const SP: usize = 31;
 pub struct Aarch64 {
     flags: Flags,
     mode: u64,
+    // Whether the code runs with the rights of a kernel
+    kernel: bool,
     // Rule for results that are no number
     nan: u64,
     nan_kind: u64,
@@ -40,6 +43,9 @@ fn bitmask(n: u32, immr: u32, imms: u32, w: u8) -> Option<u64> {
 
 fn read_system(emu: &mut Emulator, [register, rt, _]: [u64; 3]) -> Result<(), EmuExit> {
     let val = match register {
+        // An external snapshot has its own clock and its own numbers, except for the
+        // sizes of cache lines
+        _ if emu.machine.is_some() && !matches!(register, 0x5A20 | 0x5A21 | 0x5801 | machine::ZERO_SIZE) => emu.control(register)?,
         // CNTVCT_EL0 and CNTFRQ_EL0: a clock of 1 GHz
         0x5F02 => emu.instret,
         0x5F00 => 1_000_000_000,
@@ -62,8 +68,18 @@ fn write_system(emu: &mut Emulator, [register, rt, _]: [u64; 3]) -> Result<(), E
     match register {
         0x5A20 => fp::set_control(emu, val),
         0x5A21 => fp::set_status(emu, val),
+        _ if emu.machine.is_some() => emu.set_control(register, val)?,
         _ => return Err(emu.illegal(0xD518_0000 | (register as u32) << 5 | rt as u32)),
     }
+    Ok(())
+}
+
+// DC ZVA. Programs that ask DCZID_EL0 never use it, but a program from a snapshot
+// may have asked another processor.
+fn zero_block(emu: &mut Emulator, [rt, ..]: [u64; 3]) -> Result<(), EmuExit> {
+    let size = emu.control.get(machine::ZERO_SIZE).map_or(64, |words| 4 << (words & 15));
+    let start = if rt == 31 { 0 } else { emu.regs.get(rt as usize) } & !(size - 1);
+    for at in (start..start + size).step_by(8) { emu.memory.write(VirtAddr(at as usize), 0u64)?; }
     Ok(())
 }
 
@@ -161,9 +177,9 @@ pub fn reverse_bits(b: &mut Builder, w: u8, x: Val) -> Val {
 }
 
 impl Aarch64 {
-    pub fn new(mode: u64) -> Self {
+    pub fn new(emu: &Emulator, mode: u64) -> Self {
         let (nan, nan_kind) = fp::nan_rules(mode);
-        Self { flags: Flags::new(), mode, nan, nan_kind }
+        Self { flags: Flags::new(), mode, kernel: emu.privileged(), nan, nan_kind }
     }
 
     // General register, where 31 reads as zero
@@ -508,6 +524,11 @@ impl Aarch64 {
             }
             0b101011 if instr >> 31 != 0 && instr & 0x1F_FC1F == 0x1F_0000 => {
                 let kind = field(instr, 21, 4);
+                if kind == 4 && self.kernel {
+                    // ERET
+                    b.stop(Stop::Leave, 0);
+                    return Some(next);
+                }
                 if kind > 2 { return None; }
                 let target = self.x(b, field(instr, 5, 5));
                 if kind == 1 { b.set_c(30, next); }
@@ -518,7 +539,43 @@ impl Aarch64 {
         Some(next)
     }
 
+    // Instructions that only a kernel may run. Returns whether this is one of them.
+    fn kernel_system(&mut self, b: &mut Builder, instr: u32) -> bool {
+        // HVC and SMC
+        if instr >> 24 == 0xD4 && matches!(instr & 0xE0_001F, 2 | 3) {
+            b.stop(Stop::Leave, 0);
+            return true;
+        }
+        if instr >> 22 != 0xD500_0000 >> 22 { return false; }
+        let (op0, op1, op2) = (field(instr, 19, 2), field(instr, 16, 3), field(instr, 5, 3));
+        let (crn, crm) = (field(instr, 12, 4), field(instr, 8, 4) as u64);
+        let mut change = |id: u64, bits: u64, set: bool| {
+            machine::call(b, machine::change_control, [id, NOWHERE, bits | (set as u64) << 63], 0, 0);
+        };
+        match (field(instr, 21, 1), op0, crn) {
+            // MSR with a constant, which addresses a few bits of the state
+            (0, 0, 4) => match (op1, op2) {
+                (0, 0..=2) => return false,
+                (3, 6 | 7) => change(machine::DAIF, crm << 6, op2 == 6),
+                (0, 4) => change(machine::PAN, 1 << 22, crm & 1 != 0),
+                (0, 5) => b.stop(Stop::Leave, 0),
+                _ => {}
+            },
+            // WFI waits for an interrupt
+            (0, 0, 2) if instr == 0xD503_207F => b.stop(Stop::Leave, 0),
+            // AT asks for the page tables. The other instructions of this group
+            // concern caches.
+            (0, 1, 7) if crm >> 1 == 4 => b.stop(Stop::Leave, 0),
+            (0, 1, 7) if field(instr, 5, 14) == 0x1BA1 => return false,
+            (0, 1, 7 | 8 | 9) => {}
+            (_, 1, _) => b.stop(Stop::Leave, 0),
+            _ => return false,
+        }
+        true
+    }
+
     fn system(&mut self, b: &mut Builder, instr: u32, next: u64) -> bool {
+        if self.kernel && self.kernel_system(b, instr) { return true; }
         match instr >> 24 {
             0xD4 => match instr & 0xE0_001F {
                 0x00_0001 => {
@@ -540,6 +597,10 @@ impl Aarch64 {
                     // Maintenance of caches: the emulator notices changes to
                     // the code on its own
                     0 if matches!(register, 0x5BA9 | 0x5BD1 | 0x5BD9 | 0x5BE1 | 0x5BF1) => {}
+                    0 if register == 0x5BA1 => b.helper(Helper {
+                        run: zero_block, args: [rt as u64, 0, 0], reads: 0, writes: 0,
+                        addresses: if rt == 31 { 0 } else { 1 << rt }, exact: false,
+                    }),
                     // MRS and MSR of the thread pointer and the flags
                     3 if register == 0xDE82 => {
                         let val = b.get(TLS);
@@ -1499,6 +1560,8 @@ fn run_neon_memory_back(emu: &mut Emulator, [instr, bytes, _]: [u64; 3]) -> Resu
 }
 
 impl FrontEnd for Aarch64 {
+    fn size(&self) -> usize { 4 }
+
     fn lift(&mut self, emu: &Emulator, b: &mut Builder, pc: u64) -> Result<u64, EmuExit> {
         let instr = fetch(emu, pc, 4)? as u32;
         b.begin(pc);

@@ -44,6 +44,7 @@ activities! {
     Engine "engine loop",
     Syscall "system calls",
     HeapCall "heap calls",
+    Routine "memory and string functions",
     Event "events",
     Lift "lifting",
     Optimize "optimizing",
@@ -54,6 +55,7 @@ activities! {
     Mutate "mutation",
     Solve "solving comparisons",
     Corpus "corpus and coverage",
+    Differ "register coverage",
 }
 
 const COUNT: usize = ACTIVITIES.len();

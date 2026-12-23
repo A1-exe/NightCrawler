@@ -1,229 +1,305 @@
-# Idea: fuzzing from external snapshots
+# Snapshots of other machines
 
-**Status:** An idea for later. No code exists. Build it when a real target needs it, and answer the [questions about that target](#questions-to-answer-for-each-target) first, because they decide which parts matter.
+NightCrawler can start its cases from the state of a machine that another tool stopped: a process, a Linux or Windows kernel, a Windows program, or the firmware of a board. The debugger saves the registers and the memory at the first instruction of a function. NightCrawler then runs this function millions of times, with a new input in each case.
 
-Today, NightCrawler starts a program from its ELF file and takes its own snapshot, at the first use of the input or at a place that you choose ([harness.md](harness.md)). This document describes a second way in: load the memory and registers of a machine that another tool, usually QEMU, stopped at an interesting point, and fuzz from there. The goal covers every architecture that NightCrawler supports, for user programs and for kernel code.
+It does not emulate the rest of the machine. No devices work, no interrupts arrive, and no system call reaches the kernel behind a program. A case that needs one of them ends, and the session says so. Good targets therefore take a buffer, work on it and return: parsers, decoders, handlers of messages and control requests.
 
-The facts about NightCrawler below hold for commit `1ead212`. Those about QEMU and Linux come from their sources as of December 2026.
+If you have the program as an ELF file for Linux, you need none of this. NightCrawler starts it and takes its own snapshot ([harness.md](harness.md)).
 
-## When this pays off
-
-An external snapshot helps if a target needs state that a fresh start cannot produce cheaply: a long boot, a network session, a loaded driver, or data that only the kernel holds.
-
-Try the simpler way first. If you have the source of a function, compile it into an ordinary program and replace the kernel or library calls that it makes. NightCrawler fuzzes such a program today, with all heap checks.
-
-## What exists already
-
-The fuzzer works on snapshots now, so most of it stays as it is:
-
-| Part | Where | Use |
-| --- | --- | --- |
-| Fork, reset and dirty blocks | `src/emu.rs`, `src/mmu.rs` | Every case starts from a saved state |
-| Coverage, mutation, comparisons, reports | `src/fuzz.rs`, `src/coverage.rs`, `src/mutate.rs` | Nothing in them depends on an ELF file |
-| Permissions for each byte | `src/mmu.rs` | A snapshot supplies them for each page |
-| Hooks at the start of a function | `hook_heap_call` in `src/heap.rs` | The same mechanism can stop a case or replace a function |
-| Memory at scattered addresses | `reach` in `src/mmu.rs` | Holds pieces of 1 MiB, up to 256 MiB in total |
-
-## What is missing
-
-1. **A loader for the state.** `Emulator::load` reads ELF files only.
-2. **A place for the input.** Done since this document appeared: `--input` puts it at an address, and its length into a register or a memory word ([harness.md](harness.md)). An external snapshot can use the same option.
-3. **An end for each case.** Also done: `--until` ends a case at an address, or at the return of the function under test.
-4. **Replacements for functions.** A stub returns a fixed value, so the case can pass a call that would print, sleep or touch a device.
-5. **A report for missing memory.** If the guest touches a page that the snapshot lacks, NightCrawler must say so. A plain `ReadFault` would look like a bug in the target.
-6. **Fast access to scattered memory.** The section on [addresses](#addresses) explains why.
-7. **Kernel instructions.** The section on [kernel code](#kernel-code) lists them.
-
-## Capture
-
-QEMU will supply most snapshots. It runs every guest that we support, stops at any address, and can hide processor features. It does not show every register, though, and the gaps differ between architectures. The loader and the file format must therefore not depend on QEMU: a hardware debugger, a core file or a small kernel module could write the same files.
-
-### Choose an old enough processor
-
-Pick the processor with `-cpu` before the target starts. glibc chooses its string functions for the processor when a program starts, and Linux rewrites parts of its own code during boot. A snapshot from a modern processor can therefore contain instructions that NightCrawler rejects. I tested one instruction each from AVX, SVE, the ARM cryptography extension, pointer authentication (`retaa`) and memory tagging, and all five stop the run as illegal. The [README](../README.md#guests) lists what each front end lacks.
-
-### Read the state through the debugger interface
-
-For most of the state, a script connects to QEMU's gdb stub, waits for a breakpoint at the target function, and reads registers and memory. By default the stub translates virtual addresses with the page tables of the running code, so the same script works for a kernel function and for a process.
-
-QEMU's own dump command covers too little to replace the script:
-
-| Architecture | `dump-guest-memory` | Permissions of pages |
-| --- | --- | --- |
-| x86-64, i386 | Virtual addresses with `-p` | `info mem` prints them |
-| RISC-V | Physical memory only | `info mem` prints them |
-| AArch64, ARM | Physical memory only | The script must read the page tables |
-| MIPS | None | The script must read the TLB or the page tables |
-
-Even on x86, the dump leaves the permission field of each segment empty.
-
-### Fetch pages on demand
-
-Loading all memory of a virtual machine wastes space and would exceed the 256 MiB for scattered memory. A loop finds the few pages that the target needs:
-
-1. The script saves the registers, the stack and the code around the program counter. It also calls `savevm`, which allows a return to this exact moment.
-2. NightCrawler runs the target and stops at the first page that the snapshot lacks.
-3. The script reads that page from the stopped machine and adds it.
-4. Both repeat this until the case ends, and again whenever fuzzing reaches a new page.
-
-Some pages exist nowhere in memory yet. A process that has not touched a page of a mapped file has no entry for it in its page tables, and QEMU cannot read it. Run the target once before the capture, or lock the memory of the process with `mlockall`.
-
-### Registers to save
-
-`src/state.rs` keeps every register in a numbered slot. Beside the general registers and the program counter, a snapshot must hold:
-
-| Architecture | Further registers |
+| Target | Tool that saves the state |
 | --- | --- |
-| x86-64 | Flags, base of `fs` (`TLS`), base of `gs` (`TLS2`), XMM0 to XMM15, `mxcsr`, x87 unit |
-| i386 | The same with XMM0 to XMM7. User code uses the base of `gs`, and the kernel uses `fs` |
-| AArch64 | Stack pointer, condition flags, `tpidr_el0`, V0 to V31, `fpcr`, `fpsr` |
-| 32-bit ARM | Condition and GE flags, Thumb state (`MODE`), `TPIDRURO`, D0 to D15, `fpscr` |
-| RISC-V | F0 to F31, `fcsr`, V0 to V31 and the settings of the vector unit |
-| MIPS | `HI`, `LO`, thread pointer (`UserLocal`), floating-point registers with their mode and `fcsr` |
+| Linux program or core file | gdb with [`tools/capture.py`](../tools/capture.py) |
+| Linux kernel | QEMU, and gdb with the same script |
+| Firmware | QEMU or a debug probe, and gdb with the same script |
+| Windows program | WinDbg, cdb or procdump, then [`tools/windows_dump.py`](../tools/windows_dump.py) |
+| Windows kernel, or a program inside of a whole machine | WinDbg with bdump.js, then the same script |
 
-Kernel code needs the registers of the table under [Instructions](#instructions) as well.
+[What works](#what-works) says which of these I tested, and on what.
 
-### Fill the gaps that QEMU leaves
+## The steps
 
-The gdb stub shows only the registers that somebody added to it for each architecture. I compared its source with the lists above and tested nothing yet, so expect further gaps:
+1. **Capture.** Stop the machine at the first instruction of the function, and save its state into a directory.
+2. **Describe the case.** The file `target` in that directory says where the input goes. Uncomment or change its lines.
+3. **Try one input.** `nightcrawler run DIR < input` runs one case and says how it ends.
+4. **Fuzz.** `nightcrawler fuzz --output session DIR` starts a session. All options stand in front of the directory, and those for programs work here as well.
 
-| Architecture | Missing from the gdb stub | Effect |
-| --- | --- | --- |
-| MIPS | `UserLocal`, `KScratch`, `EntryHi`, `Context` and the DSP registers | User programs lose their thread pointer. Without it, thread-local variables such as `errno` have no address |
-| x86-64, i386 | Model-specific registers apart from the segment bases and `EFER`, and the upper halves of the YMM registers | Kernel code that reads such a register gets no value. Code with AVX cannot run here anyway |
-| AArch64, ARM | No gap found. The source passes on most system registers, `sp_el0`, `tpidr_el1` and `TPIDRPRW` among them | Confirm this on a running machine first, because kernel code depends on them |
-| RISC-V | No gap found. The source passes on the control registers that the chosen processor has | Confirm this as well |
+The examples below use the sources in [`demo/snapshots`](../demo/snapshots/README.md), whose page says how to build them. Each holds a few planted mistakes.
 
-Three ways lead to a missing register:
+### A Linux program
 
-1. **The migration stream.** QEMU writes the processor state to it to continue the machine elsewhere, including registers that the gdb stub hides, such as `UserLocal` and `KScratch` on MIPS. QEMU's `scripts/analyze-migration.py` turns the stream into JSON. This works for whole machines, not for `qemu-user`.
-2. **One instruction in the guest.** The script writes an instruction at the program counter that copies the register into a general one, steps once, reads the result and restores both. That works for each register that the code may read at its current privilege, for example with `rdhwr` for `UserLocal`.
-3. **A patch for QEMU.** A few lines in `gdbstub.c` of the target add a register for good.
+Stop the program with gdb, either on this machine or in QEMU, and load the script:
 
-A TCG plugin does not help, because it reads registers through the same list as the gdb stub.
-
-NightCrawler must never guess. The loader should name every register that the snapshot lacks, and a case that reads one should stop with a report. A silent zero in a thread pointer would look like a crash in the target.
-
-## Format
-
-One directory per snapshot keeps the parts readable and easy to change:
-
-- `registers` holds one `name value` pair per line. A register that the capture could not read stays out of the file, so that the loader can report it.
-- `memory` lists address, size, permissions and file offset of each range, and `pages` holds the contents.
-- `target` describes the experiment, and you write it by hand.
-
-A target file could look like this:
-
-```
-arch    x86_64
-kind    kernel
-stop    0xffffffffc0201410
-input   0xffff888004a31000 512
-length  rsi
-stub    _printk 0
+```sh
+qemu-aarch64 -L "$sysroot" -g 1234 ./server &
+gdb-multiarch -ex "set sysroot $sysroot" -ex 'target remote :1234' ./server
 ```
 
-`nightcrawler fuzz --snapshot <dir>` would then replace the program on the command line, and `nightcrawler run --snapshot <dir> < input` would repeat one case. A mode for kernel addresses makes no sense as an option of its own: `kind` says which rules apply, and the memory list says which addresses.
+```text
+(gdb) break *parse
+(gdb) continue
+(gdb) source tools/capture.py
+(gdb) capture state
+```
 
-## Addresses
+The star in `break *parse` matters. Without it, gdb stops behind the first instructions of the function. A core file works in the same way: open it with gdb and run `capture`. For a program that uses shared libraries, pass the same directory to NightCrawler with `--sysroot`, because the names of functions come from the files.
 
-Guests with 32 bits need no change. Their window covers all 4 GiB, so kernel addresses work too: small programs linked at `0xc0100000` for i386 and ARM, `0x80100000` for MIPS and `0xc0000000` for RISC-V run today.
+### A Linux kernel
 
-Guests with 64 bits have two problems.
+Boot the kernel in QEMU without random addresses, and with a processor that lacks what NightCrawler lacks:
 
-**The limit at 2^47.** The loader, `mmap` and `reach` reject every address from `MAX_FAR_ADDR` on, and all 64-bit kernels live above it:
+```sh
+qemu-system-x86_64 -enable-kvm -cpu Nehalem -m 512 -kernel vmlinuz -initrd initrd.gz \
+    -append "console=ttyS0 nokaslr" -nographic -gdb tcp::1234
+```
 
-| Architecture | Typical kernel addresses |
+Copy `/proc/kallsyms` out of the machine as root, so that addresses get names. Then stop at the function. For the module in [`demo/snapshots/linux`](../demo/snapshots/linux/records.c), a write to `/dev/records` leads there:
+
+```text
+(gdb) set architecture i386:x86-64
+(gdb) target remote :1234
+(gdb) hbreak *0xffffffffc0400040
+(gdb) continue
+(gdb) source tools/capture.py
+(gdb) capture state --kind kernel --symbols kallsyms
+capture: saved 100 KiB and 66 registers in state
+```
+
+A kernel maps too much memory to save all of it. `capture` therefore lists everything and saves only the pages near the registers. The next command supplies the rest while the machine stands still. It fuzzes, reads the pages that the cases missed, and repeats this until none is missing:
+
+```text
+(gdb) capture-fill state nightcrawler fuzz --cases 100000 state
+Left the snapshot: the snapshot lacks the page of 0xffff888003442000, which the code uses at pc …
+…
+capture-fill: added 712 KiB
+```
+
+Leave gdb after that. The directory holds all that later sessions need. If a longer session still misses a page, capture again and give `capture-fill` more cases.
+
+### Firmware
+
+Build the example for a Cortex-M3 and start its board:
+
+```sh
+arm-none-eabi-gcc -mcpu=cortex-m3 -mthumb -O1 -g -ffreestanding -nostdlib \
+    -T demo/snapshots/firmware/link.ld -o firmware.elf demo/snapshots/firmware/main.c
+qemu-system-arm -M lm3s6965evb -kernel firmware.elf -S -gdb tcp::1234 -display none &
+gdb-multiarch -ex 'target remote :1234' firmware.elf
+```
+
+```text
+(gdb) break *serve
+(gdb) continue
+(gdb) source tools/capture.py
+(gdb) capture board
+capture: saved 320 KiB and 23 registers in board
+```
+
+QEMU tells the script which memory the board has. Behind a debug probe, name it yourself: `capture board --kind firmware --range 0 0x40000 r-x --range 0x20000000 0x10000 rw-`.
+
+This firmware reads its input from a serial port, so the input comes from a device. `capture` writes one comment per device into `target`. Two of them matter here:
+
+```text
+arch    arm
+kind    firmware
+until   return
+device  0x4000C000 4 input:1    # each read takes one byte of the input
+device  0x4000C018 4 0          # the port is neither full nor empty
+crash   fail
+```
+
+```sh
+nightcrawler fuzz --max-len 64 --output session board
+```
+
+```text
+New fault: DivideError(VirtAddr(116)) at pc 0x116 (command+0xa6), input [1c, 64, 69, 76, 07, …
+```
+
+### A Windows program
+
+Take a minidump with all memory at the first instruction of the function. The first line does so with cdb from the Debugging Tools for Windows:
+
+```bat
+cdb -c "bu records!parse_records; g; .dump /ma records.dmp; q" program.exe
+```
+
+Any host with Python converts the file:
+
+```sh
+python3 tools/windows_dump.py records.dmp records
+```
+
+```text
+windows_dump: saved 22056 KiB and 5173 names in records
+windows_dump: cases start at 0x6ffffb9c1310 (records+0x1310)
+```
+
+Remove the comment signs in front of `input` and `until` in `records/target`, and fuzz:
+
+```text
+New fault: DoubleFree(VirtAddr(1000d0)) at pc 0x6fffffd0aac0 (ntdll!RtlFreeHeap+0x0), called from 0x6ffffb9c161d (records!parse_records+0x30d), input [57, 52, 45, 43, 01, 02, 03, 04, 37, 13, 03, 00]
+```
+
+A crash dump works too. Its cases start at the instruction that crashed, though, so it only helps to look at the crash. For a 32-bit program, use the 32-bit version of cdb or procdump.
+
+### A Windows kernel
+
+Connect WinDbg to the virtual machine, stop at the function of the driver, and let [bdump.js](https://github.com/yrp604/bdump) save the state:
+
+```text
+kd> bp driver!ParseMessage; g
+kd> .scriptload C:\bdump\bdump.js
+kd> !bdump_active_kernel "C:\\state"
+```
+
+It writes the memory to `mem.dmp` and the registers to `regs.json`. Both belong together, because a dump lacks registers such as the base of `gs`, which most functions of the kernel need. The script takes the names of `ntoskrnl` and of all drivers from the dump:
+
+```sh
+python3 tools/windows_dump.py mem.dmp state --registers regs.json \
+    --fill "nightcrawler fuzz --cases 100000 state"
+```
+
+`--fill` does what `capture-fill` does for gdb. It needs a `target` with an input, so convert once without it, edit `target`, and run the command again. If the machine stopped inside of a program, the snapshot covers that program instead of the kernel.
+
+## Prepare the machine
+
+- **Choose a modest processor.** Libraries and kernels pick instructions when they start, and NightCrawler lacks AVX on x86, SVE and cryptography on AArch64, and NEON on 32-bit ARM. `-cpu Nehalem` for x86-64 and `-cpu cortex-a57` for AArch64 suit QEMU. On Windows, `bcdedit /set xsavedisable 1` and a restart turn AVX off.
+- **Turn random addresses off** (`nokaslr` on Linux). A snapshot works with any address, but names and lines in `target` stay valid for the next capture.
+- **Let the function run once before you stop it.** The first call loads code and data from files. Pages that the system has not read yet, or has written to its paging file, are missing in every dump.
+- **Stop at the first instruction.** The registers and the stack then hold the arguments and the address of the caller, which `arg0` and `until return` need.
+
+## The directory
+
+| File | Contents |
 | --- | --- |
-| x86-64 | `0xffff888000000000` for all physical memory, `0xffffc90000000000` for `vmalloc` and stacks, `0xffffffff80000000` for the kernel, `0xffffffffa0000000` for modules |
-| AArch64, 48-bit addresses | `0xffff000000000000` for all physical memory, `0xffff800000000000` upwards for modules, the kernel and `vmalloc` |
-| RISC-V, Sv39 | `0xffffffc600000000` for `vmalloc`, `0xffffffd600000000` for all physical memory, `0xffffffff80000000` for the kernel |
-| MIPS64 | `0xffffffff80000000` (CKSEG0) for the kernel, `0x8000000000000000` upwards (XKPHYS) for physical memory |
+| `registers` | One `name value` pair per line, with the names of gdb |
+| `memory` | One range per line |
+| `pages` | The contents of these ranges |
+| `symbols` | Names of addresses, in the format of `nm` and `/proc/kallsyms`. You may leave this file out |
+| `target` | How to fuzz. The scripts write it once and never change it after that |
+| `missing` | The pages that cases missed. NightCrawler writes it, and the scripts read it |
 
-Random placement moves most of these regions at each boot. The table for scattered memory uses the upper bits of an address as its key, so it can hold these addresses once the limit goes. An access that ends exactly at 2^64 overflows in `Mmu::range` and needs a rule of its own.
+Every file but `pages` holds text, so another tool can write a snapshot as well. A line of `memory` has these fields:
 
-**The cost of scattered memory.** Only addresses near zero lie in the fast window. A program or library that QEMU ran sits at an address such as `0x7f0000000000`, so even snapshots of 64-bit user programs live outside it. There, each access takes a slow path through Rust code: a loop with 40 million accesses took 1.2 seconds, against 0.03 seconds inside the window.
+```text
+<address> <size> <permissions> <contents> [<offset in the file> <name of the file>]
+```
 
-Translated code for snapshots therefore needs an inline lookup: take the upper bits of the address, compare them with the tag in a small table, and add the offset that the table holds. In an earlier test loop, a lookup that always hits ran at 12.7 billion instructions per second, and flat memory at 18.6 billion ([roadmap.md](roadmap.md#5-memory)). Ordinary programs should keep the flat window and pay nothing. Moving the window to another base would not help, because a snapshot touches several regions that lie far apart.
+`contents` is an offset into `pages`, `<file>@<offset>` for another file of the directory, `zero`, or `-` for memory that the machine has and the snapshot lacks. Later lines replace earlier ones. The last two fields name the file that the machine mapped there, which gives the functions of Linux programs their names.
 
-Start with the scalar JIT. The [vector engine](vector.md) needs a lookup for four lanes and a review of how it treats addresses above 2^63.
+## The file `target`
 
-## User programs
+A `#` starts a comment. A place is an address or a symbol, with a constant added or subtracted if necessary. For Windows, `module!name`, the name alone and `module+0x1234` work.
 
-A process has state that memory and registers do not show. These parts need a decision for each target:
+| Line | Meaning |
+| --- | --- |
+| `arch <name>` | The architecture, such as `x86_64` or `mipsel` |
+| `kind user\|kernel\|firmware` | Which rules apply (default: `user`) |
+| `system linux\|windows\|none` | The calling convention and the usual names of functions (default: `linux`, or `none` for firmware) |
+| `input`, `until`, `snapshot` | The options of the same names ([harness.md](harness.md)). The command line wins |
+| `stub <place> [value] [pops=<n>]` | The function returns this value, or 0, and does nothing |
+| `crash <place>` | A case that gets here counts as a crash |
+| `heap <place> <kind> <arguments>` | The function belongs to an allocator (see [below](#heap)) |
+| `device <address> <size> [answer]` | Registers of a device (see [below](#devices)) |
+| `repairs <start> <end>` | A further exception table of a Linux kernel, for example that of a module |
+| `bugs <start> <end>` | A further table of `BUG` and `WARN`, for example that of a module |
+| `writes-code` | The code that a case writes may run (see [below](#code-in-writable-memory)) |
 
-- **Open files and sockets.** NightCrawler serves system calls itself and does not know the files that the process opened. The target file can name them, or a stub can replace the function that uses them.
-- **New memory.** `brk` and `mmap` need free addresses, so the loader must find the current end of the heap and keep clear of existing mappings.
-- **Threads.** The first version should run only the thread that stopped. A lock that another thread holds then never opens, and the case ends in a deadlock or at the instruction limit.
-- **Time.** On x86-64 and others, glibc reads the clock through the vDSO, which looks at pages that belong to the kernel. A stub for `clock_gettime` avoids them.
-- **Heap.** NightCrawler can replace `malloc` and `free` from the snapshot on, if symbols give their addresses. Blocks from before the snapshot have no record, so `free` reports `InvalidFree` for them now. The hook must pass such pointers to the original function.
+`pops=` tells how many bytes of arguments a function of 32-bit Windows removes from the stack.
 
-All memory from before the snapshot counts as written. Reports of uninitialized memory therefore cover new stack frames and new heap blocks only.
+`until return` applies by itself if the input goes to memory. If a device supplies the input, a case without `until` ends when the input runs out.
 
-## Kernel code
+### What NightCrawler knows by itself
 
-### Instructions
-
-Every kernel finds its current task and the data of its processor in its own way, and turns interrupts off with its own instructions. I ran the main ones on NightCrawler:
-
-| Architecture | Current task and processor data | Interrupts | Access to user memory |
+| System | Crash | Skipped | Heap |
 | --- | --- | --- | --- |
-| x86-64 | `gs`: works | `cli`, `sti`: illegal | `stac`, `clac`: illegal |
-| i386 | `fs`: works | `cli`, `sti`: illegal | `stac`, `clac`: illegal |
-| AArch64 | `sp_el0`, `tpidr_el1`: illegal | `msr daifset`: illegal | `ldtr`, `sttr`: work. `msr pan`: illegal |
-| 32-bit ARM | `TPIDRURO`: works. `TPIDRPRW`: illegal | `cpsid`, `cpsie`: illegal | `ldrt`, `strt`: work. Domain register: illegal |
-| RISC-V | `tp`: works | `csrsi sstatus`: illegal | `sstatus`: illegal |
-| MIPS | Register 28: works | `mfc0`, `mtc0`: illegal | Not tested |
+| Linux kernel | `panic`, `__stack_chk_fail`, `kasan_report`, `fortify_panic`, `__fortify_panic` | `_printk`, `printk`, `vprintk`, `__warn_printk` | `kmalloc`, `krealloc`, `kfree` and their relatives |
+| Windows | `KeBugCheck`, `KeBugCheckEx`, `RtlReportFatalFailure` | | `RtlAllocateHeap`, `RtlReAllocateHeap`, `RtlFreeHeap`, `RtlSizeHeap`, `ExAllocatePoolWithTag`, `ExAllocatePool2`, `ExFreePool`, `ExFreePoolWithTag` |
 
-Each illegal entry needs little: a slot for the register, or nothing at all for an interrupt mask, because no interrupts arrive. Instructions that change page tables, start devices or return to user mode should stay errors, since a case that reaches them has left the code that we can emulate.
+These rules need the names in `symbols`. A line in `target` for the same place wins.
 
-### What counts as a crash
-
-A fault in kernel code does not always mean a bug, and a trap does not always mean the end:
-
-- **`BUG()` and `WARN()`** use a trap on every architecture: `ud2` on x86, `brk #0x800` on AArch64, `ebreak` on RISC-V, an undefined instruction on ARM and `break` on MIPS. x86 uses `ud2` for both, and only the kernel's bug table tells them apart. A warning should produce a report and let the case continue.
-- **User memory.** Functions such as `copy_from_user` may fault on purpose. The kernel then looks the address up in its exception table and jumps to a repair routine, and NightCrawler must do the same.
-- **`panic`, `__stack_chk_fail` and the report functions of KASAN** should end the case as a crash.
+A Linux kernel also has tables for faults on purpose. `copy_from_user` may touch an address that does not exist, and the kernel then continues at a repair routine. NightCrawler reads the exception table and does the same. The bug table tells `BUG` apart from `WARN`: the first ends the case as a crash, and the second gives a report and lets the case go on. Both tables of the main kernel come from `symbols`. A module has tables of its own, whose addresses stand in `/sys/module/<name>/sections/__ex_table` and `__bug_table`.
 
 ### Heap
 
-Hooks for `kmalloc` and `kfree` would bring the byte-exact bounds and use-after-free checks to kernel objects. Three details make this harder than `malloc`:
+Blocks from the replaced functions have exact bounds, a gap behind them, and a late reuse, as in [ordinary programs](../README.md#memory-checks-and-uninitialized-memory). A block from before the snapshot stays with the original allocator, whose code runs unchanged. The kinds are:
 
-- **Names change.** The kernel on the development machine exports `__kmalloc_noprof` and `__kmalloc_cache_noprof`, where older ones have `__kmalloc`.
-- **Caches** from `kmem_cache_create` may run a constructor on each object, and some release memory only after a delay (RCU).
-- **Old objects** need the original `kfree`, like old blocks in a user program.
+```text
+heap <place> alloc size=<n> [zero | zero=<n>&<bits>]
+heap <place> realloc pointer=<n> size=<n> [zero | zero=<n>&<bits>]
+heap <place> free pointer=<n> [result=<value>]
+heap <place> size pointer=<n>
+```
 
-A kernel built with KASAN offers another way. Its checks run as ordinary code in the snapshot, at the price of more instructions and more memory.
+`n` counts arguments from 0. `zero` says that new blocks hold zeros, and `zero=1&0x100` says so if argument 1 has the bit `0x100`.
 
-### Out of scope
+One case causes false crashes. A kernel can compute the description of the page behind a pointer (`virt_to_page` on Linux), and none exists for the blocks of the emulator. Lists of buffers for the cryptographic code do so. `--heap off` runs the kernel's own allocator, which costs the exact bounds and avoids the problem.
 
-Code that sleeps, waits for an interrupt, talks to a device or races with another processor cannot run from such a snapshot. Good targets take a buffer and return: parsers, `ioctl` handlers, file system and packet code.
+### Devices
 
-## Order of work
+A read of a listed device returns the answer of its line, and a write has no effect:
 
-Each stage works on its own and ends with a check.
+| Answer | A read returns |
+| --- | --- |
+| None | 0 |
+| A number | This number |
+| `input` | As many bytes of the input as the instruction reads |
+| `input:1` | One byte of the input, whatever the width of the register is. 1 to 8 are possible |
 
-1. **Snapshots of 32-bit user programs.** Build the capture script, the loader, the input, the stop addresses and the report for missing pages. No change to addresses or to the JIT is necessary. *Check:* `tests/guest/crash.c`, captured at its `read`, shows the same faults as a normal session.
-2. **64-bit user programs.** Add the inline lookup. *Check:* the JSON parser of `bench/json.c` finds the same corpus from a snapshot as from its ELF file, `--engine verify` passes, and the loss of speed stands in [roadmap.md](roadmap.md).
-3. **Kernel addresses.** Lift the limit at 2^47. *Check:* programs linked at `0xffffffff80000000` for RISC-V and `0xffff800080000000` for AArch64 run. Both fail now with "segments lie too high".
-4. **Kernel code, one architecture at a time.** Add its registers, interrupt masks, trap rules and exception table. *Check:* a small module with a planted overflow crashes from a snapshot, and the saved input crashes the same module in QEMU.
-5. **Kernel heap.** Add the hooks. *Check:* a planted overflow by one byte and a use after free both produce reports.
+A case ends without a fault when a read asks for more input than there is. Code that waits for a change of a register that never changes runs into the instruction limit and counts as a timeout, so answer with the value for which it waits.
 
-Stage 4 costs work for each architecture, so take the one that the first real target uses. If that target runs on a 32-bit kernel, it needs neither stage 2 nor stage 3. For stage 1, i386 or ARM makes a better start than MIPS, whose thread pointer needs one of the detours above.
+### Code in writable memory
 
-## Questions to answer for each target
+Firmware often runs from memory that it may also write, and Linux on MIPS lets programs run their stacks. In such memory, NightCrawler lets the guest run what the snapshot held, and nothing else. A jump into data from the input therefore ends as an `ExecFault` and not as a series of random instructions. The report then says that the case wrote this code.
 
-- Which architecture, kernel or program version, and configuration does it use?
-- Does it run in the kernel or as a user program?
-- Where does the input enter? One buffer suits the plan above, while several buffers or a structure with pointers need a small routine that places them.
-- Which functions does the code call, and which of them need stubs?
-- Can it sleep, take a lock or touch a device before it returns?
-- Can QEMU run it on a processor without the features that NightCrawler lacks?
-- Which registers does the code read, and can the capture tool show all of them?
-- Do we have symbols for the heap functions, and does the kernel use KASAN?
-- What counts as a bug: memory errors, warnings, wrong results?
+Some targets load or generate code during a case, such as a JavaScript engine or a boot loader. Allow it with the line `writes-code`. Every store to such memory then costs more, because it may change the program.
 
-## Sources
+For firmware, the script marks memory as executable only if gdb knows a function there. Without any symbols, it marks all memory of the board.
 
-- Linux: memory layouts of [x86-64](https://github.com/torvalds/linux/blob/master/Documentation/arch/x86/x86_64/mm.rst), [AArch64](https://github.com/torvalds/linux/blob/master/arch/arm64/include/asm/memory.h) and [RISC-V](https://github.com/torvalds/linux/blob/master/Documentation/arch/riscv/vm-layout.rst), address ranges of [MIPS](https://github.com/torvalds/linux/blob/master/arch/mips/include/asm/addrspace.h), and `bug.h`, `current.h` and `percpu.h` of each architecture
-- QEMU: [gdb stub](https://github.com/qemu/qemu/blob/master/docs/system/gdb.rst), [`dump-guest-memory`](https://github.com/qemu/qemu/blob/master/qapi/dump.json) and [`dump.c`](https://github.com/qemu/qemu/blob/master/dump/dump.c), [monitor commands](https://github.com/qemu/qemu/blob/master/hmp-commands-info.hx), `gdbstub.c` and `machine.c` of each target, [`plugins/api.c`](https://github.com/qemu/qemu/blob/master/plugins/api.c), and [`analyze-migration.py`](https://github.com/qemu/qemu/blob/master/scripts/analyze-migration.py)
+## Cases that leave the snapshot
+
+The status line counts them as `left`, apart from crashes. They say nothing about the target, but each one is a part of the code that the session cannot reach:
+
+| Message | Cause | Remedy |
+| --- | --- | --- |
+| `the snapshot lacks the page of …` | The code uses memory that the machine has and nobody saved | Fill the snapshot. If the page belongs to a paging file, make the system read it before the capture |
+| `the snapshot lacks the register '…'` | The debugger did not show it | Add a line to `registers` |
+| `the code needs the rest of its machine` | A system call, a device, a wait for an interrupt, a switch of the address space, or a return to another privilege | Replace the function with `stub`, describe the device, or end the case earlier with `until` |
+| `the emulator does not know the instruction …` | An extension of the processor that NightCrawler lacks | Capture on an older processor |
+
+A session names the first 16 places. `run` shows the place of a single input.
+
+Time stands still at the moment of the capture and moves with the number of instructions, so equal inputs give equal cases.
+
+## Limits
+
+- **One thread and one processor.** A lock that another thread holds never opens, and the case ends as a timeout.
+- **The first fault ends a case.** A handler of the program, such as `__try` in Windows code or a handler for `SIGSEGV`, does not get to see it. Exceptions that a Windows program raises itself run through the code of `ntdll`.
+- **Reports about undefined memory cover new blocks and stack frames.** All memory from before the snapshot counts as written.
+- **Dumps of 32-bit Windows kernels and of Windows kernels on ARM64** have no support.
+- **2 GiB** is the most memory that a snapshot of a 64-bit machine may hold.
+
+## What works
+
+I tested these combinations in December 2026. All of them gave the same corpus, edges and faults on the scalar, the vector and the automatic engine, and the verification engines compared their cases with the interpreter. The speeds come from sessions of 30 seconds with the default engine, six at a time on a virtual machine with a Ryzen 7 5800X:
+
+| Target | Source of the state | Cases per second and core |
+| --- | --- | --- |
+| Module with planted mistakes, Linux 7.0 on x86-64 | QEMU with KVM | 272,000 |
+| The certificate parser `x509_cert_parse` in the kernels of Debian 13 | QEMU, AArch64 and RISC-V | 10,200 and 11,600 |
+| The board of the example, Cortex-M3 | QEMU | 81,000 |
+| Firmware that runs from RAM, AArch64 and RISC-V | QEMU | 194,000 and 35,000 |
+| The Windows library of the example, x64 and x86 | Wine 10, dumps from its `MiniDumpWriteDump` | 161,000 and 55,000 |
+| Dumps of a machine, types 1, 5, 8 and 10 | The state of the Linux machine above, written in the format of Windows | 202,000 to 214,000 |
+| Linux programs on all twelve guests | QEMU in user mode | Same as in [harness.md](harness.md) |
+
+Speeds fall during a session, because the corpus moves on to longer cases. The RISC-V firmware shows how much one kind of case can cost. It ran 137,000 cases per second in the first five seconds. Later, the session found inputs that overwrite a return address and lead into an endless loop, and 1,075 timeouts took most of its time.
+
+**No snapshot of a real Windows went through this yet.** Wine writes the same file format, but its `ntdll` differs from that of Microsoft. The converter for whole machines follows the layout in [kdmp-parser](https://github.com/0vercl0k/kdmp-parser) and bdump. If one of them fails on your dump, the message says at which point.
+
+## How it works
+
+- `src/snapshot.rs` reads the directory and builds an emulator from it. Memory of 64-bit guests lies in pieces of 1 MiB, which translated code finds through a small table. That costs about 29% more cycles per instruction than the flat window of ordinary programs, measured on libtiff. [roadmap.md](roadmap.md#snapshots-from-debuggers) explains the table.
+- `src/machine.rs` holds what belongs to a machine: control registers, devices, replaced functions, and the tables of the kernel. `Emulator::refine` gives every exit of the engines its meaning there.
+- `tools/snapshot_files.py` writes the directory for both scripts, and `tools/page_tables.py` walks the page tables of x86, AArch64, ARM and RISC-V.
+- The tests `windows_dumps_become_snapshots` and `debuggers_capture_programs` in `tests/guest.rs` build dumps and stop programs, convert them, and compare the faults. The unit tests in `src/snapshot.rs` and `src/machine.rs` cover the rules above.
